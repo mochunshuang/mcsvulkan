@@ -3,6 +3,7 @@
 #include <cassert>
 #include <optional>
 #include <utility>
+#include <ranges>
 #include "nsdms_of.hpp"
 
 namespace mcs::vulkan::ecs

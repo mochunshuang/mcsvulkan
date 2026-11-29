@@ -628,21 +628,25 @@ int main()
         // 2. 自动扩容的 make_soa_value
         {
             auto_vec vec;
-            std::vector<proxy_value<auto_vec>> proxies;
-            for (int i = 0; i < 10; ++i)
             {
-                proxies.push_back(vec.make_soa_value(i, i * 2.0, 'A' + i));
+                std::vector<proxy_value<auto_vec>> proxies;
+                for (int i = 0; i < 10; ++i)
+                {
+                    proxies.push_back(vec.make_soa_value(i, i * 2.0, 'A' + i));
+                }
+                CHECK(vec.size() == 10);
+                CHECK(vec.capacity() >= 10);
+                // 数据正确性
+                for (int i = 0; i < 10; ++i)
+                {
+                    auto [x, y, z] = *proxies[i];
+                    CHECK(x == i);
+                    CHECK(y == i * 2.0);
+                    CHECK(z == 'A' + i);
+                }
             }
-            CHECK(vec.size() == 10);
+            CHECK(vec.size() == 0); //NOTE: proxy_value 保证 raii 的
             CHECK(vec.capacity() >= 10);
-            // 数据正确性
-            for (int i = 0; i < 10; ++i)
-            {
-                auto [x, y, z] = *proxies[i];
-                CHECK(x == i);
-                CHECK(y == i * 2.0);
-                CHECK(z == 'A' + i);
-            }
         }
 
         // 3. 释放与重用（自动扩容不影响原有逻辑）
