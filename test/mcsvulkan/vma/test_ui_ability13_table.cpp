@@ -10612,6 +10612,33 @@ namespace table_ui
                                                                        screen);
         }
     };
+    namespace design
+    {
+        struct runtime_data
+        {
+            const void *type;
+            void *data;
+        };
+        struct cell
+        {
+            uint16_t row_id;
+            uint16_t colum_id;
+            runtime_data data;
+
+            using render_fn = void (*)(void *render, cell *self) noexcept;
+            using input_fn = void (*)(void *render, cell *self) noexcept;
+        };
+        struct colum
+        {
+        };
+        struct bar
+        {
+        };
+
+        struct table
+        {
+        };
+    }; // namespace design
 
     auto make_table()
     {
