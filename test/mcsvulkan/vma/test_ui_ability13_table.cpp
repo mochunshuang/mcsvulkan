@@ -11054,8 +11054,8 @@ namespace table_ui
                     out.reserve(storage.size());
                     for (std::size_t r = 0; r < storage.size(); ++r)
                         out.push_back({const_cast<void *>(static_cast<const void *>(
-                                          &(storage[r].*member))),
-                                      r, column_id});
+                                           &(storage[r].*member))),
+                                       r, column_id});
                     return out;
                 };
                 std::array<std::vector<cell>, 7> cells{
@@ -11068,22 +11068,20 @@ namespace table_ui
                     make_col_cells(&row_type::path, 6)};
 
                 // cell 背景：唯一使用 cell 自身 id 的地方（cell_data = 0）
-                const auto make_cell_bg = [&](const ui_dao::view &v, const cell &c, float x,
-                                              float y, float w, float h) {
+                const auto make_cell_bg = [&](const ui_dao::view &v, const cell &c,
+                                              float x, float y, float w, float h) {
                     Packed p{};
                     p.cell_data = 0U;
                     p.column = static_cast<std::uint32_t>(c.column_id + 1U);
                     p.row = static_cast<std::uint32_t>(c.row_id + 1U);
                     auto s = ui_dao::sdf_shape({x, y, w, h}, v, 0.0F,
-                                               {1.0F, 1.0F, 1.0F, 0.012F}, {},
-                                               0.0F, 0.0F, 1.0F,
-                                               Packed::to_value_type(p));
+                                               {1.0F, 1.0F, 1.0F, 0.012F}, {}, 0.0F, 0.0F,
+                                               1.0F, Packed::to_value_type(p));
                     s.hover_fn = self.hover_fn ? self.hover_fn.entity() : ~0U;
                     return s;
                 };
-                using CellBg =
-                    std::function<ShapeOp(const ui_dao::view &, const cell &, float, float,
-                                          float, float)>;
+                using CellBg = std::function<ShapeOp(const ui_dao::view &, const cell &,
+                                                     float, float, float, float)>;
                 const CellBg cell_bg = make_cell_bg;
 
                 // ── Canvas：ShapeOp / GlyphOp 的公共出口（内部只调 submit）──
@@ -11109,10 +11107,9 @@ namespace table_ui
                         float w = 0.0F;
                         for (char ch : s)
                         {
-                            const auto it = glyphs.find(static_cast<char32_t>(
-                                static_cast<unsigned char>(ch)));
-                            w += it == glyphs.end() ? px * 0.5F
-                                                    : it->second.advance * px;
+                            const auto it = glyphs.find(
+                                static_cast<char32_t>(static_cast<unsigned char>(ch)));
+                            w += it == glyphs.end() ? px * 0.5F : it->second.advance * px;
                         }
                         return w;
                     }
@@ -11141,8 +11138,8 @@ namespace table_ui
                     {
                         if (r.w <= 0.0F || r.h <= 0.0F)
                             return;
-                        ShapeOp s = ui_dao::sdf_shape(r, view, rad, color, {}, 0.0F,
-                                                      0.0F, 1.0F, entity);
+                        ShapeOp s = ui_dao::sdf_shape(r, view, rad, color, {}, 0.0F, 0.0F,
+                                                      1.0F, entity);
                         s.hover_fn = hover_entity;
                         submit(s);
                     }
@@ -11159,9 +11156,8 @@ namespace table_ui
 
                     // GlyphOp：一个字符一个 TexQuad，全部经 submit 出口。
                     void glyph_run(const Submit &submit, std::string_view text, float x,
-                                   float baseline, float px, glm::vec4 color,
-                                   float clip0, float clip1,
-                                   std::uint32_t entity) const
+                                   float baseline, float px, glm::vec4 color, float clip0,
+                                   float clip1, std::uint32_t entity) const
                     {
                         const auto &glyphs = uiAsciiGlyphs();
                         float pen = x;
@@ -11169,8 +11165,8 @@ namespace table_ui
                         {
                             if (pen > clip1)
                                 break;
-                            const auto it = glyphs.find(static_cast<char32_t>(
-                                static_cast<unsigned char>(ch)));
+                            const auto it = glyphs.find(
+                                static_cast<char32_t>(static_cast<unsigned char>(ch)));
                             if (it == glyphs.end())
                             {
                                 pen += px * 0.5F;
@@ -11202,9 +11198,9 @@ namespace table_ui
                             }
                             if (r.w > 0.0F && r.h > 0.0F)
                             {
-                                GlyphOp q = ui_dao::glyph_quad(
-                                    r, view, g.tex, g.samp, g.shaderFont, g.pxRange,
-                                    color, uv, entity);
+                                GlyphOp q = ui_dao::glyph_quad(r, view, g.tex, g.samp,
+                                                               g.shaderFont, g.pxRange,
+                                                               color, uv, entity);
                                 q.hover_fn = hover_entity;
                                 submit(q);
                             }
@@ -11212,8 +11208,7 @@ namespace table_ui
                         }
                     }
                 };
-                const Canvas canvas{view,
-                                    self.hover_fn ? self.hover_fn.entity() : ~0U};
+                const Canvas canvas{view, self.hover_fn ? self.hover_fn.entity() : ~0U};
 
                 // ── ColumnContext：列对象持有的布局/绘制上下文 ──────────
                 struct ColumnContext
@@ -11230,16 +11225,14 @@ namespace table_ui
 
                     [[nodiscard]] float row_y(std::size_t row) const noexcept
                     {
-                        return L.body_y +
-                               static_cast<float>(row) * (M.row_h + M.row_gap);
+                        return L.body_y + static_cast<float>(row) * (M.row_h + M.row_gap);
                     }
                     [[nodiscard]] bool row_visible(std::size_t row) const noexcept
                     {
                         return row < visible &&
                                row_y(row) + M.row_h <= L.body_y + L.body_h;
                     }
-                    [[nodiscard]] static std::uint32_t cell_column(
-                        const cell &c) noexcept
+                    [[nodiscard]] static std::uint32_t cell_column(const cell &c) noexcept
                     {
                         return static_cast<std::uint32_t>(c.column_id + 1U);
                     }
@@ -11270,8 +11263,7 @@ namespace table_ui
                             tx = l + (text_r - l - tw) * 0.5F;
                         canvas.glyph_run(submit, shown, tx,
                                          L.title_y + M.header_h * 0.5F + 5.0F, 14.0F,
-                                         C.text, l, text_r,
-                                         Canvas::id(0U, 1U + uc, 0U));
+                                         C.text, l, text_r, Canvas::id(0U, 1U + uc, 0U));
                         const float fx = r - M.pad - 14.0F;
                         for (int k = 0; k < 3; ++k)
                             canvas.shape(
@@ -11286,8 +11278,8 @@ namespace table_ui
                     // cell 背景：cell 自己的 (row_id, column_id) 决定 id。
                     void draw_body_bg(const Submit &submit, const cell &c) const
                     {
-                        submit(cell_bg(canvas.view, c, x, row_y(c.row_id),
-                                       column.width, M.row_h));
+                        submit(cell_bg(canvas.view, c, x, row_y(c.row_id), column.width,
+                                       M.row_h));
                     }
 
                     // cell 文本：调用者先解引用 cell.data，再按列对齐裁剪。
@@ -11302,9 +11294,8 @@ namespace table_ui
                         float tx = x + M.pad;
                         if (align == 2)
                             tx = x + w - M.pad - canvas.text_width(shown, 14.0F);
-                        canvas.glyph_run(submit, shown, tx,
-                                         y + M.row_h * 0.5F + 5.0F, 14.0F, color, x,
-                                         x + w,
+                        canvas.glyph_run(submit, shown, tx, y + M.row_h * 0.5F + 5.0F,
+                                         14.0F, color, x, x + w,
                                          Canvas::id(1U, cell_column(c), cell_row(c)));
                     }
 
@@ -11363,8 +11354,7 @@ namespace table_ui
                         {
                             if (!ctx.row_visible(c.row_id))
                                 break;
-                            const auto &value =
-                                *static_cast<const std::string *>(c.data);
+                            const auto &value = *static_cast<const std::string *>(c.data);
                             ctx.draw_body_bg(submit, c);
                             ctx.draw_body_text(submit, c, value, ctx.C.text, 0);
                         }
@@ -11383,8 +11373,7 @@ namespace table_ui
                                 break;
                             const auto &value = *static_cast<const Status *>(c.data);
                             const std::string_view text = status_name(value);
-                            const glm::vec4 color =
-                                ColumnContext::status_color(text);
+                            const glm::vec4 color = ColumnContext::status_color(text);
                             const float y = ctx.row_y(c.row_id);
                             const float tw = ctx.canvas.text_width(text, 13.0F);
                             const float pillw = tw + 18.0F;
@@ -11392,16 +11381,13 @@ namespace table_ui
                             const float px0 = ctx.x + ctx.M.pad;
                             const float py = y + (ctx.M.row_h - pillh) * 0.5F;
                             ctx.draw_body_bg(submit, c);
-                            ctx.canvas.shape(
-                                submit, {px0, py, pillw, pillh},
-                                {color.r, color.g, color.b, 0.22F}, 10.0F,
-                                Canvas::id(1U, ColumnContext::cell_column(c),
-                                           ColumnContext::cell_row(c)));
+                            ctx.canvas.shape(submit, {px0, py, pillw, pillh},
+                                             {color.r, color.g, color.b, 0.22F}, 10.0F,
+                                             Canvas::id(1U, ColumnContext::cell_column(c),
+                                                        ColumnContext::cell_row(c)));
                             ctx.canvas.glyph_run(
-                                submit, text, px0 + 9.0F,
-                                py + pillh * 0.5F + 4.5F, 13.0F,
-                                {color.r, color.g, color.b, 1.0F}, px0,
-                                px0 + pillw,
+                                submit, text, px0 + 9.0F, py + pillh * 0.5F + 4.5F, 13.0F,
+                                {color.r, color.g, color.b, 1.0F}, px0, px0 + pillw,
                                 Canvas::id(2U, ColumnContext::cell_column(c),
                                            ColumnContext::cell_row(c)));
                         }
@@ -11438,8 +11424,7 @@ namespace table_ui
                         {
                             if (!ctx.row_visible(c.row_id))
                                 break;
-                            const auto &value =
-                                *static_cast<const std::string *>(c.data);
+                            const auto &value = *static_cast<const std::string *>(c.data);
                             ctx.draw_body_bg(submit, c);
                             ctx.draw_body_text(submit, c, value, ctx.C.text, 0);
                         }
@@ -11462,20 +11447,19 @@ namespace table_ui
                             const float y = ctx.row_y(c.row_id);
                             const float w = ctx.column.width;
                             ctx.draw_body_bg(submit, c);
-                            ctx.canvas.shape(
-                                submit,
-                                {ctx.x + ctx.M.pad,
-                                 y + (ctx.M.row_h - 8.0F) * 0.5F, 8.0F, 8.0F},
-                                color, 4.0F,
-                                Canvas::id(1U, ColumnContext::cell_column(c),
-                                           ColumnContext::cell_row(c)));
+                            ctx.canvas.shape(submit,
+                                             {ctx.x + ctx.M.pad,
+                                              y + (ctx.M.row_h - 8.0F) * 0.5F, 8.0F,
+                                              8.0F},
+                                             color, 4.0F,
+                                             Canvas::id(1U, ColumnContext::cell_column(c),
+                                                        ColumnContext::cell_row(c)));
                             ctx.canvas.glyph_run(
                                 submit,
-                                ctx.canvas.fit_text(
-                                    text, w - 2.0F * ctx.M.pad - 18.0F, 14.0F),
-                                ctx.x + ctx.M.pad + 18.0F,
-                                y + ctx.M.row_h * 0.5F + 5.0F, 14.0F, ctx.C.text,
-                                ctx.x, ctx.x + w,
+                                ctx.canvas.fit_text(text, w - 2.0F * ctx.M.pad - 18.0F,
+                                                    14.0F),
+                                ctx.x + ctx.M.pad + 18.0F, y + ctx.M.row_h * 0.5F + 5.0F,
+                                14.0F, ctx.C.text, ctx.x, ctx.x + w,
                                 Canvas::id(2U, ColumnContext::cell_column(c),
                                            ColumnContext::cell_row(c)));
                         }
@@ -11492,8 +11476,7 @@ namespace table_ui
                         {
                             if (!ctx.row_visible(c.row_id))
                                 break;
-                            const auto &value =
-                                *static_cast<const std::string *>(c.data);
+                            const auto &value = *static_cast<const std::string *>(c.data);
                             ctx.draw_body_bg(submit, c);
                             ctx.draw_body_text(submit, c, value, ctx.C.text, 0);
                         }
@@ -11510,22 +11493,22 @@ namespace table_ui
                         cx += data[i].width;
                     }
                 }
-                std::array<ColumnContext, 7> column_contexts{{
-                    {canvas, L, M, C, data[0], cell_bg, 0, visible, column_x[0]},
-                    {canvas, L, M, C, data[1], cell_bg, 1, visible, column_x[1]},
-                    {canvas, L, M, C, data[2], cell_bg, 2, visible, column_x[2]},
-                    {canvas, L, M, C, data[3], cell_bg, 3, visible, column_x[3]},
-                    {canvas, L, M, C, data[4], cell_bg, 4, visible, column_x[4]},
-                    {canvas, L, M, C, data[5], cell_bg, 5, visible, column_x[5]},
-                    {canvas, L, M, C, data[6], cell_bg, 6, visible, column_x[6]}}};
-                auto column_render_objects = std::make_tuple(
-                    IdColumnRender{column_contexts[0]},
-                    NameColumnRender{column_contexts[1]},
-                    StatusColumnRender{column_contexts[2]},
-                    SizeColumnRender{column_contexts[3]},
-                    ModifiedColumnRender{column_contexts[4]},
-                    KindColumnRender{column_contexts[5]},
-                    PathColumnRender{column_contexts[6]});
+                std::array<ColumnContext, 7> column_contexts{
+                    {{canvas, L, M, C, data[0], cell_bg, 0, visible, column_x[0]},
+                     {canvas, L, M, C, data[1], cell_bg, 1, visible, column_x[1]},
+                     {canvas, L, M, C, data[2], cell_bg, 2, visible, column_x[2]},
+                     {canvas, L, M, C, data[3], cell_bg, 3, visible, column_x[3]},
+                     {canvas, L, M, C, data[4], cell_bg, 4, visible, column_x[4]},
+                     {canvas, L, M, C, data[5], cell_bg, 5, visible, column_x[5]},
+                     {canvas, L, M, C, data[6], cell_bg, 6, visible, column_x[6]}}};
+                auto column_render_objects =
+                    std::make_tuple(IdColumnRender{column_contexts[0]},
+                                    NameColumnRender{column_contexts[1]},
+                                    StatusColumnRender{column_contexts[2]},
+                                    SizeColumnRender{column_contexts[3]},
+                                    ModifiedColumnRender{column_contexts[4]},
+                                    KindColumnRender{column_contexts[5]},
+                                    PathColumnRender{column_contexts[6]});
 
                 // ── chrome：页/行/分组/表头/分隔/滚动条（全部走 Submit）──
                 struct ChromeRender
@@ -11543,9 +11526,8 @@ namespace table_ui
                     {
                         canvas.shape(submit, {0.0F, 0.0F, canvas.view.w, canvas.view.h},
                                      C.page, 0.0F, Canvas::id(0U, 0xFFFU, 0xFFFFU));
-                        canvas.shape(submit, {L.x0, L.y0, L.table_w, L.table_h},
-                                     C.panel, M.radius,
-                                     Canvas::id(0U, 0xFFFU, 0xFFFEU));
+                        canvas.shape(submit, {L.x0, L.y0, L.table_w, L.table_h}, C.panel,
+                                     M.radius, Canvas::id(0U, 0xFFFU, 0xFFFEU));
                         canvas.border(submit, {L.x0, L.y0, L.table_w, L.table_h},
                                       {1.0F, 1.0F, 1.0F, 0.08F}, M.radius, 1.0F,
                                       Canvas::id(1U, 0xFFFU, 0xFFFEU));
@@ -11556,20 +11538,17 @@ namespace table_ui
                         for (std::size_t i = 0; i < std::min(row_count, visible); ++i)
                         {
                             const float ry =
-                                L.body_y +
-                                static_cast<float>(i) * (M.row_h + M.row_gap);
+                                L.body_y + static_cast<float>(i) * (M.row_h + M.row_gap);
                             if (ry + M.row_h > L.body_y + L.body_h)
                                 break;
-                            canvas.shape(submit,
-                                         {L.body_x, ry, L.body_w, M.row_h},
+                            canvas.shape(submit, {L.body_x, ry, L.body_w, M.row_h},
                                          (i % 2U) ? C.row1 : C.row0, 0.0F, 0U);
                             canvas.border(
                                 submit,
                                 {L.body_x + (M.gutter - 14.0F) * 0.5F,
                                  ry + (M.row_h - 14.0F) * 0.5F, 14.0F, 14.0F},
                                 {0.55F, 0.60F, 0.70F, 0.55F}, 3.0F, 1.0F,
-                                Canvas::id(0U, 0U,
-                                           1U + static_cast<std::uint32_t>(i)));
+                                Canvas::id(0U, 0U, 1U + static_cast<std::uint32_t>(i)));
                         }
                     }
 
@@ -11599,32 +11578,28 @@ namespace table_ui
                             if (r <= l)
                                 continue;
                             canvas.shape(
-                                submit, {l, L.group_y, r - l, M.group_h}, C.group,
-                                0.0F,
-                                Canvas::id(
-                                    2U, 1U + static_cast<std::uint32_t>(first),
-                                    0U));
+                                submit, {l, L.group_y, r - l, M.group_h}, C.group, 0.0F,
+                                Canvas::id(2U, 1U + static_cast<std::uint32_t>(first),
+                                           0U));
                             const std::string_view label =
                                 group_names[static_cast<std::size_t>(g)];
                             const float tw = canvas.text_width(label, 11.0F);
                             canvas.glyph_run(
                                 submit, label, l + (r - l - tw) * 0.5F,
-                                L.group_y + M.group_h * 0.5F + 4.0F, 11.0F, C.dim,
-                                l, r,
-                                Canvas::id(
-                                    3U, 1U + static_cast<std::uint32_t>(first),
-                                    0U));
+                                L.group_y + M.group_h * 0.5F + 4.0F, 11.0F, C.dim, l, r,
+                                Canvas::id(3U, 1U + static_cast<std::uint32_t>(first),
+                                           0U));
                         }
                     }
 
                     void header_checkbox(const Submit &submit) const
                     {
-                        canvas.border(
-                            submit,
-                            {L.body_x + (M.gutter - 14.0F) * 0.5F,
-                             L.title_y + (M.header_h - 14.0F) * 0.5F, 14.0F, 14.0F},
-                            {0.55F, 0.60F, 0.70F, 0.55F}, 3.0F, 1.0F,
-                            Canvas::id(1U, 0U, 0U));
+                        canvas.border(submit,
+                                      {L.body_x + (M.gutter - 14.0F) * 0.5F,
+                                       L.title_y + (M.header_h - 14.0F) * 0.5F, 14.0F,
+                                       14.0F},
+                                      {0.55F, 0.60F, 0.70F, 0.55F}, 3.0F, 1.0F,
+                                      Canvas::id(1U, 0U, 0U));
                     }
 
                     void separators(const Submit &submit) const
@@ -11634,13 +11609,11 @@ namespace table_ui
                         {
                             if (sx < L.body_x1)
                             {
-                                canvas.shape(submit,
-                                             {sx, L.title_y, 1.0F, M.header_h},
+                                canvas.shape(submit, {sx, L.title_y, 1.0F, M.header_h},
                                              C.sep, 0.0F,
                                              Canvas::id(0U, 0xFFFU, 0xFFFDU));
-                                canvas.shape(submit,
-                                             {sx, L.body_y, 1.0F, L.body_h}, C.sep,
-                                             0.0F,
+                                canvas.shape(submit, {sx, L.body_y, 1.0F, L.body_h},
+                                             C.sep, 0.0F,
                                              Canvas::id(0U, 0xFFFU, 0xFFFDU));
                             }
                             sx += data[static_cast<std::size_t>(c)].width;
@@ -11655,32 +11628,27 @@ namespace table_ui
                         if (content_h > L.body_h)
                         {
                             const float tx = L.body_x + L.body_w + 2.0F;
-                            canvas.shape(submit, {tx, L.body_y, M.bar, L.body_h},
-                                         C.track, M.bar * 0.5F,
-                                         Canvas::id(0U, 9U, 0U));
+                            canvas.shape(submit, {tx, L.body_y, M.bar, L.body_h}, C.track,
+                                         M.bar * 0.5F, Canvas::id(0U, 9U, 0U));
                             const float th =
                                 std::max(24.0F, L.body_h * L.body_h / content_h);
-                            canvas.shape(submit, {tx, L.body_y, M.bar, th},
-                                         C.accent, M.bar * 0.5F,
-                                         Canvas::id(1U, 9U, 0U));
+                            canvas.shape(submit, {tx, L.body_y, M.bar, th}, C.accent,
+                                         M.bar * 0.5F, Canvas::id(1U, 9U, 0U));
                         }
                         if (L.content_w > L.body_w)
                         {
                             const float ty = L.body_y + L.body_h + 2.0F;
-                            canvas.shape(submit, {L.body_x, ty, L.body_w, M.bar},
-                                         C.track, M.bar * 0.5F,
-                                         Canvas::id(
-                                             0U, 0U,
-                                             static_cast<std::uint32_t>(visible) +
-                                                 2U));
-                            const float tw = std::max(
-                                24.0F, L.body_w * L.body_w / L.content_w);
-                            canvas.shape(submit, {L.body_x, ty, tw, M.bar},
-                                         C.accent, M.bar * 0.5F,
-                                         Canvas::id(
-                                             1U, 0U,
-                                             static_cast<std::uint32_t>(visible) +
-                                                 2U));
+                            canvas.shape(
+                                submit, {L.body_x, ty, L.body_w, M.bar}, C.track,
+                                M.bar * 0.5F,
+                                Canvas::id(0U, 0U,
+                                           static_cast<std::uint32_t>(visible) + 2U));
+                            const float tw =
+                                std::max(24.0F, L.body_w * L.body_w / L.content_w);
+                            canvas.shape(
+                                submit, {L.body_x, ty, tw, M.bar}, C.accent, M.bar * 0.5F,
+                                Canvas::id(1U, 0U,
+                                           static_cast<std::uint32_t>(visible) + 2U));
                         }
                     }
 
@@ -11693,8 +11661,8 @@ namespace table_ui
                     }
                 };
 
-                const ChromeRender chrome{
-                    canvas, L, M, C, data, group_names, row_count, visible};
+                const ChromeRender chrome{canvas, L,           M,         C,
+                                          data,   group_names, row_count, visible};
 
                 // 顺序：页 → 行 → 分组/表头 → 每列(head + 全列 body) → chrome
                 chrome.page(submit);
@@ -11726,9 +11694,8 @@ namespace table_ui
                 using Self = std::remove_cvref_t<decltype(self)>;
                 return static_cast<Protocol<Self> *>(nullptr);
             }),
-            method<"hover_handler">([](
-                                        auto &&self, picking_result r, InputCtx &input,
-                                        ui_new::ScreenWidget *screen) noexcept {
+            method<"hover_handler">([](auto &&self, picking_result r, InputCtx &input,
+                                       ui_new::ScreenWidget *screen) noexcept {
                 struct table_layout_t
                 {
                     float group_h = 26.0F;
@@ -11744,7 +11711,8 @@ namespace table_ui
                     {
                         const float table_h = std::min(440.0F, H - 120.0F);
                         const float body_h = table_h - 2.0F - group_h - header_h - bar;
-                        return static_cast<std::uint32_t>((body_h + row_gap) / (row_h + row_gap));
+                        return static_cast<std::uint32_t>((body_h + row_gap) /
+                                                          (row_h + row_gap));
                     }
                 };
                 constexpr table_layout_t table_layout{};
@@ -11762,18 +11730,17 @@ namespace table_ui
                 std::string_view where = "cell";
                 const auto emit = [&](std::string_view part, bool has_model) {
                     if (has_model)
-                        std::println(
-                            "[table] hover {} raw=0x{:08X} gpu=(r={},c={}) "
-                            "model=(r={},c={}) column={} part={} cell_data={} "
-                            "user_type={} obj_ent={} prim={} ver={}",
-                            where, r.key.entity_index, p.row, p.column,
-                            (p.row - 1U), (p.column - 1U),
-                            p.column >= 1U &&
-                                    p.column <= 7U
-                                ? col_name[(p.column - 1U)]
-                                : std::string_view{"M.gutter"},
-                            part, p.cell_data, r.key.object_type, r.object_entity,
-                            r.primitive_id(), r.render_version());
+                        std::println("[table] hover {} raw=0x{:08X} gpu=(r={},c={}) "
+                                     "model=(r={},c={}) column={} part={} cell_data={} "
+                                     "user_type={} obj_ent={} prim={} ver={}",
+                                     where, r.key.entity_index, p.row, p.column,
+                                     (p.row - 1U), (p.column - 1U),
+                                     p.column >= 1U && p.column <= 7U
+                                         ? col_name[(p.column - 1U)]
+                                         : std::string_view{"M.gutter"},
+                                     part, p.cell_data, r.key.object_type,
+                                     r.object_entity, r.primitive_id(),
+                                     r.render_version());
                     else
                         std::println("[table] hover {} raw=0x{:08X} gpu=(r={},c={}) "
                                      "part={} cell_data={} user_type={} obj_ent={} "
