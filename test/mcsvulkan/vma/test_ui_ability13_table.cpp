@@ -10613,35 +10613,6 @@ namespace table_ui
         }
     };
 
-    enum class type_id : std::uint8_t
-    {
-        background,
-        header,
-        body,
-        right_scroll_bar,
-        bottom_scroll_bar
-    };
-    struct Packed
-    {
-        std::uint32_t cell_data : 4; //最大值是 16
-        std::uint32_t column : 12;
-        std::uint32_t row : 16; //最大值 65535
-
-        // ============ 3. 打包 / 解包辅助函数 ============
-        static constexpr std::uint32_t to_value_type(const Packed &p) noexcept
-        {
-            return std::bit_cast<std::uint32_t>(p); // 编译期保证 sizeof 相等
-        }
-        static constexpr Packed from_value_type(std::uint32_t raw) noexcept
-        {
-            return std::bit_cast<Packed>(raw);
-        }
-    };
-    static_assert(std::is_trivially_copyable_v<Packed>,
-                  "bit_cast / memcpy 要求 trivially copyable");
-    static_assert(std::is_standard_layout_v<Packed>, "布局语义要求 standard layout");
-    static_assert(sizeof(Packed) == sizeof(std::uint32_t));
-
     inline constexpr std::string_view kBackendResponseJson = R"json(
     {
     "columns": [
@@ -10910,6 +10881,140 @@ namespace table_ui
 {
 
     // ═════════════════════════════════════════════════════════════════════
+    // ═════════════════════════════════════════════════════════════════════
+    // table_pick：GPU 拾取 id 的协议（写入 / 解析必须成对）
+    //
+    //   raw 32bit = [ reserved 4 | row 16 | column 4 | part 4 | region 4 ]
+    //   column/row 都是 0-based；no_column/no_row 表示该字段无意义。
+    // ═════════════════════════════════════════════════════════════════════
+    namespace table_pick
+    {
+        enum class Region : std::uint8_t
+        {
+            page, panel, border, row, group, header,
+            gutter, cell, separator, vbar, hbar, corner
+        };
+
+        enum class Part : std::uint8_t
+        {
+            background, border, line, band, label, checkbox,
+            title, sort, text, tag, icon, track, thumb
+        };
+
+        inline constexpr std::uint8_t no_column = 0xFU;
+        inline constexpr std::uint16_t no_row = 0xFFFFU;
+
+        struct Pick
+        {
+            Region region{};
+            Part part{};
+            std::uint8_t column{no_column};
+            std::uint16_t row{no_row};
+        };
+
+        inline constexpr std::uint32_t region_shift = 0;
+        inline constexpr std::uint32_t part_shift = 4;
+        inline constexpr std::uint32_t column_shift = 8;
+        inline constexpr std::uint32_t row_shift = 12;
+        inline constexpr std::uint32_t field_mask = 0xFU;
+        inline constexpr std::uint32_t row_mask = 0xFFFFU;
+
+        static_assert(static_cast<std::uint8_t>(Region::corner) < 16);
+        static_assert(static_cast<std::uint8_t>(Part::thumb) < 16);
+
+        [[nodiscard]] constexpr std::uint32_t encode(const Pick &pick) noexcept
+        {
+            return (static_cast<std::uint32_t>(pick.region) & field_mask) |
+                   ((static_cast<std::uint32_t>(pick.part) & field_mask)
+                    << part_shift) |
+                   ((static_cast<std::uint32_t>(pick.column) & field_mask)
+                    << column_shift) |
+                   ((static_cast<std::uint32_t>(pick.row) & row_mask) << row_shift);
+        }
+
+        [[nodiscard]] constexpr Pick decode(std::uint32_t raw) noexcept
+        {
+            Pick pick{};
+            pick.region = static_cast<Region>((raw >> region_shift) & field_mask);
+            pick.part = static_cast<Part>((raw >> part_shift) & field_mask);
+            pick.column =
+                static_cast<std::uint8_t>((raw >> column_shift) & field_mask);
+            pick.row = static_cast<std::uint16_t>((raw >> row_shift) & row_mask);
+            return pick;
+        }
+
+        [[nodiscard]] constexpr std::uint32_t id(
+            Region region, Part part, std::uint8_t column = no_column,
+            std::uint16_t row = no_row) noexcept
+        {
+            return encode({region, part, column, row});
+        }
+
+        [[nodiscard]] constexpr std::string_view region_name(Region region) noexcept
+        {
+            switch (region)
+            {
+            case Region::page: return "page";
+            case Region::panel: return "panel";
+            case Region::border: return "border";
+            case Region::row: return "row";
+            case Region::group: return "group";
+            case Region::header: return "header";
+            case Region::gutter: return "gutter";
+            case Region::cell: return "cell";
+            case Region::separator: return "separator";
+            case Region::vbar: return "vbar";
+            case Region::hbar: return "hbar";
+            case Region::corner: return "corner";
+            }
+            return "?";
+        }
+
+        [[nodiscard]] constexpr std::string_view part_name(Part part) noexcept
+        {
+            switch (part)
+            {
+            case Part::background: return "background";
+            case Part::border: return "border";
+            case Part::line: return "line";
+            case Part::band: return "band";
+            case Part::label: return "label";
+            case Part::checkbox: return "checkbox";
+            case Part::title: return "title";
+            case Part::sort: return "sort";
+            case Part::text: return "text";
+            case Part::tag: return "tag";
+            case Part::icon: return "icon";
+            case Part::track: return "track";
+            case Part::thumb: return "thumb";
+            }
+            return "?";
+        }
+    } // namespace table_pick
+
+    inline constexpr std::array<std::string_view, 7> kColumnNames{
+        "ID", "Name", "Status", "Size", "Modified", "Kind", "Path"};
+    static_assert(kColumnNames.size() == 7);
+    inline constexpr std::array<std::string_view, 3> kGroupNames{
+        "IDENTITY", "METRICS", "SOURCE"};
+
+    inline std::string cell_value(const row_type &row, std::size_t column)
+    {
+        switch (column)
+        {
+        case 0: return std::format("{}", row.id);
+        case 1: return row.name;
+        case 2: return std::string(status_name(row.status));
+        case 3:
+            return std::format("{:.1f} KB",
+                               static_cast<double>(row.size_bytes) / 1024.0);
+        case 4: return row.modified_at;
+        case 5: return std::string(kind_name(row.kind));
+        case 6: return row.path;
+        }
+        return {};
+    }
+
     auto make_table()
     {
         using input::Trait_click;
@@ -10944,32 +11049,24 @@ namespace table_ui
             field<"owner">(static_cast<ui_new::Widget *>(nullptr)),
             method<"render">([storage](auto &&self, ui_new::ScreenWidget *screen,
                                        ui_new::Widget *owner, render_context &ctx) {
-                // ═════════════════════════════════════════════════════════
-                // 渲染边界（数据流）：
-                //   cell[] -> column_render_object.handle_cells(...)
-                //          -> *static_cast<T*>(cell.data)（真实后端值）
-                //          -> ShapeOp / GlyphOp（图元字段，shader 直接消费）
-                //          -> Submit（唯一 GPU 出口）
+                // 渲染只做三件事：约束 → 布局（纯数字）→ 组件按顺序 paint。
                 //
-                // 渲染顺序（硬流程，逐段展开）：
-                // 1) page/panel  : 整页底色 + 面板 + 外框
-                // 2) 行级 chrome : row band + gutter
-                // 3) 列级 chrome : group band
-                // 4) 列级 chrome : header checkbox
-                // 5) body        : 按列 column-major，一列 head + 该列所有 row 连续
-                // 6) 分隔线
-                // 7) 滚动条
-                // 8) 右下角
-                // ═════════════════════════════════════════════════════════
+                // 数据分两界：
+                //   配置（列宽/标题/对齐/分组/度量/调色板）：所有组件可读；
+                //   后端行数据（storage 的 row）：只有单元格组件读，rect + cell 直达。
                 self.owner = owner;
 
-                // ── 固定协议：cell / 图元 / submit ─────────────────────
-                struct cell
-                {
-                    void *data{};
-                    std::size_t row_id{};
-                    std::size_t column_id{};
-                };
+                // 区域契约（TableLayout 唯一负责，组件不再互相猜位置）：
+                //   table    = 外框，含 1px 边框
+                //   inner    = table 去掉 1px 边框
+                //   body     = inner 去掉 group_h、header_h、右 bar、下 bar
+                //   gutter   = body 左侧固定列，不随 scroll_x 移动
+                //   viewport = body 去掉 gutter；列与单元格只在这里裁剪
+                //   group    = 只覆盖 viewport；gutter 顶部留空（行头列上方无组）
+                //   header   = 覆盖 body 全宽：viewport 上方是列头，gutter 上方是 corner
+                //   vbar/hbar= 贴 body 右/下，起点是 body 边界，终点是 inner 边界
+
+                // ── 图元出口 ────────────────────────────────────────
                 using ShapeOp = shader_data::Shape;
                 using GlyphOp = shader_data::TexQuad;
                 struct Submit
@@ -10986,125 +11083,293 @@ namespace table_ui
                 };
                 const Submit submit{&ctx};
 
-                auto [screen_w, screen_h] = screen->size();
-                const float W = static_cast<float>(screen_w);
-                const float H = static_cast<float>(screen_h);
-                const ui_dao::view view{.w = W, .h = H};
+                // ═════════════════════════════════════════════════════
+                // 1. 配置：与视口、与后端行数据都无关
+                // ═════════════════════════════════════════════════════
+                struct Rect
+                {
+                    float x{}, y{}, w{}, h{};
+                };
 
-                // ── 静态布局（写死；列宽/对齐/分组全部在这里）────────────
-                struct ColumnData
+                enum class CellType
+                {
+                    id,
+                    name,
+                    status,
+                    size_kb,
+                    modified,
+                    kind,
+                    path
+                };
+
+                // 一列 = 表头文字 + 宽度 + 对齐 + 分组 + 单元格类型
+                struct Column
                 {
                     std::string_view title;
                     float width;
-                    int align;
+                    bool right;
                     int group;
+                    CellType type;
                 };
-                std::array<ColumnData, 7> data{{{"ID", 64.0F, 2, 0},
-                                                {"Name", 220.0F, 0, 0},
-                                                {"Status", 116.0F, 0, 0},
-                                                {"Size", 100.0F, 2, 1},
-                                                {"Modified", 160.0F, 0, 1},
-                                                {"Kind", 140.0F, 0, 2},
-                                                {"Path", 420.0F, 0, 2}}};
-                const std::array<std::string_view, 3> group_names{"IDENTITY", "METRICS",
-                                                                  "SOURCE"};
 
-                struct Metrics
+                const std::array<Column, 7> columns{{
+                    {kColumnNames[0], 64.0F, true, 0, CellType::id},
+                    {kColumnNames[1], 220.0F, false, 0, CellType::name},
+                    {kColumnNames[2], 116.0F, false, 0, CellType::status},
+                    {kColumnNames[3], 100.0F, true, 1, CellType::size_kb},
+                    {kColumnNames[4], 160.0F, false, 1, CellType::modified},
+                    {kColumnNames[5], 140.0F, false, 2, CellType::kind},
+                    {kColumnNames[6], 420.0F, false, 2, CellType::path},
+                }};
+                
+
+                struct TableMetrics
                 {
-                    float group_h, header_h, row_h, row_gap, gutter, pad, bar, radius;
+                    float group_h = 26.0F;
+                    float header_h = 40.0F;
+                    float row_h = 30.0F;
+                    float row_gap = 2.0F;
+                    float gutter = 30.0F;
+                    float pad = 10.0F;
+                    float bar = 8.0F;
+                    float radius = 12.0F;
                 };
-                constexpr Metrics M{26.0F, 40.0F, 30.0F, 2.0F, 30.0F, 10.0F, 8.0F, 12.0F};
+                const TableMetrics metrics{};
+
                 struct Palette
                 {
                     glm::vec4 page, panel, group, head, row0, row1, text, dim, sep,
                         accent, track;
                 };
-                const Palette C{
+                const Palette palette{
                     {0.055F, 0.060F, 0.075F, 1.0F}, {0.105F, 0.115F, 0.145F, 0.98F},
                     {0.135F, 0.150F, 0.190F, 1.0F}, {0.165F, 0.185F, 0.235F, 1.0F},
                     {0.120F, 0.132F, 0.166F, 1.0F}, {0.140F, 0.153F, 0.192F, 1.0F},
                     {0.870F, 0.885F, 0.930F, 1.0F}, {0.640F, 0.670F, 0.730F, 1.0F},
                     {1.0F, 1.0F, 1.0F, 0.065F},     {0.430F, 0.680F, 0.980F, 1.0F},
                     {1.0F, 1.0F, 1.0F, 0.075F}};
-                struct Layout
+
+                struct TableStyle
                 {
-                    float table_w, table_h, x0, y0;
-                    float body_x, group_y, title_y, body_y;
-                    float body_w, body_h, body_x1, content_w;
+                    TableMetrics metrics;
+                    Palette palette;
                 };
-                const Layout L = [&] {
-                    Layout v{};
-                    v.table_w = std::min(1100.0F, W - 80.0F);
-                    v.table_h = std::min(440.0F, H - 120.0F);
-                    v.x0 = (W - v.table_w) * 0.5F;
-                    v.y0 = std::max(40.0F, (H - v.table_h) * 0.35F);
-                    v.body_x = v.x0 + 1.0F;
-                    v.group_y = v.y0 + 1.0F;
-                    v.title_y = v.group_y + M.group_h;
-                    v.body_y = v.title_y + M.header_h;
-                    v.body_w = v.table_w - 2.0F - M.bar;
-                    v.body_h = v.table_h - 2.0F - M.group_h - M.header_h - M.bar;
-                    v.body_x1 = v.body_x + v.body_w;
-                    v.content_w = M.gutter + 1220.0F;
-                    return v;
-                }();
+                const TableStyle style{metrics, palette};
 
-                const std::size_t row_count = storage.size();
-                const std::size_t visible = static_cast<std::size_t>(
-                    (L.body_h + M.row_gap) / (M.row_h + M.row_gap));
-
-                // step1: storage -> 每列 cells（data 指向真实成员）
-                auto make_col_cells = [&](auto member, std::uint32_t column_id) {
-                    std::vector<cell> out;
-                    out.reserve(storage.size());
-                    for (std::size_t r = 0; r < storage.size(); ++r)
-                        out.push_back({const_cast<void *>(static_cast<const void *>(
-                                           &(storage[r].*member))),
-                                       r, column_id});
-                    return out;
+                struct Viewport
+                {
+                    float w{}, h{};
                 };
-                std::array<std::vector<cell>, 7> cells{
-                    make_col_cells(&row_type::id, 0),
-                    make_col_cells(&row_type::name, 1),
-                    make_col_cells(&row_type::status, 2),
-                    make_col_cells(&row_type::size_bytes, 3),
-                    make_col_cells(&row_type::modified_at, 4),
-                    make_col_cells(&row_type::kind, 5),
-                    make_col_cells(&row_type::path, 6)};
-
-                // cell 背景：唯一使用 cell 自身 id 的地方（cell_data = 0）
-                const auto make_cell_bg = [&](const ui_dao::view &v, const cell &c,
-                                              float x, float y, float w, float h) {
-                    Packed p{};
-                    p.cell_data = 0U;
-                    p.column = static_cast<std::uint32_t>(c.column_id + 1U);
-                    p.row = static_cast<std::uint32_t>(c.row_id + 1U);
-                    auto s = ui_dao::sdf_shape({x, y, w, h}, v, 0.0F,
-                                               {1.0F, 1.0F, 1.0F, 0.012F}, {}, 0.0F, 0.0F,
-                                               1.0F, Packed::to_value_type(p));
-                    s.hover_fn = self.hover_fn ? self.hover_fn.entity() : ~0U;
-                    return s;
+                struct Scroll
+                {
+                    float x{}, y{};
                 };
-                using CellBg = std::function<ShapeOp(const ui_dao::view &, const cell &,
-                                                     float, float, float, float)>;
-                const CellBg cell_bg = make_cell_bg;
 
-                // ── Canvas：ShapeOp / GlyphOp 的公共出口（内部只调 submit）──
+                struct TableSpec
+                {
+                    std::span<const Column> columns;
+                    std::array<std::string_view, 3> groups;
+                    TableMetrics metrics;
+                    std::size_t row_count;
+                    float content_w;
+                    float max_w = 1100.0F;
+                    float max_h = 440.0F;
+                    float page_x = 80.0F;
+                    float page_y = 120.0F;
+                };
+
+                float content_w = metrics.gutter;
+                for (const Column &column : columns)
+                    content_w += column.width;
+                const TableSpec spec{columns, kGroupNames, metrics, storage.size(), content_w};
+
+                // ═════════════════════════════════════════════════════
+                // 2. 布局：纯数字，只吃配置 + 视口 + 滚动（+ 行数）
+                // ═════════════════════════════════════════════════════
+                struct ColumnBox
+                {
+                    float x{}, w{};
+                    bool visible{};
+                };
+                struct GroupBox
+                {
+                    Rect rect{};
+                    bool visible{};
+                    int first_column{};
+                };
+                struct ScrollBarBox
+                {
+                    bool visible{};
+                    Rect track{};
+                    Rect thumb{};
+                };
+                struct TableLayout
+                {
+                    Rect table{};
+                    Rect body{};
+                    float group_y{}, header_y{};
+                    float content_w{}, content_h{};
+                    float scroll_x{}, scroll_y{};
+                    float row_h{}, row_gap{};
+                    std::size_t row_count{}, first_row{}, visible_rows{};
+                    std::array<ColumnBox, 7> columns{};
+                    std::array<GroupBox, 3> groups{};
+                    ScrollBarBox vbar{}, hbar{};
+
+                    [[nodiscard]] float row_y(std::size_t row) const noexcept
+                    {
+                        return body.y +
+                               static_cast<float>(row - first_row) * (row_h + row_gap);
+                    }
+                    [[nodiscard]] bool row_visible(std::size_t row) const noexcept
+                    {
+                        return row >= first_row && row < first_row + visible_rows &&
+                               row_y(row) + row_h <= body.y + body.h;
+                    }
+                };
+
+                struct TableSolver
+                {
+                    static TableLayout solve(const TableSpec &spec, Viewport viewport,
+                                             Scroll scroll)
+                    {
+                        const TableMetrics &m = spec.metrics;
+                        TableLayout L{};
+                        L.row_count = spec.row_count;
+                        L.row_h = m.row_h;
+                        L.row_gap = m.row_gap;
+
+                        // 表格外框：页面留白 + 尺寸上限；水平居中
+                        const float table_w = std::max(
+                            0.0F, std::min(spec.max_w, viewport.w - spec.page_x));
+                        const float table_h = std::max(
+                            0.0F, std::min(spec.max_h, viewport.h - spec.page_y));
+                        const float x0 = (viewport.w - table_w) * 0.5F;
+                        const float y0 = std::max(40.0F, (viewport.h - table_h) * 0.35F);
+
+                        L.table = {x0, y0, table_w, table_h};
+                        L.group_y = y0 + 1.0F;
+                        L.header_y = L.group_y + m.group_h;
+                        L.body = {x0 + 1.0F, L.header_y + m.header_h,
+                                  table_w - 2.0F - m.bar,
+                                  table_h - 2.0F - m.group_h - m.header_h - m.bar};
+
+                        L.content_w = spec.content_w;
+                        L.content_h = spec.row_count == 0
+                                          ? 0.0F
+                                          : static_cast<float>(spec.row_count) *
+                                                    (m.row_h + m.row_gap) -
+                                                m.row_gap;
+                        L.visible_rows = static_cast<std::size_t>((L.body.h + m.row_gap) /
+                                                                  (m.row_h + m.row_gap));
+
+                        // 滚动：夹到内容范围；纵向按整行吸附
+                        const float step = m.row_h + m.row_gap;
+                        const float max_x = std::max(0.0F, L.content_w - L.body.w);
+                        const float max_y = std::max(0.0F, L.content_h - L.body.h);
+                        L.scroll_x = std::clamp(scroll.x, 0.0F, max_x);
+                        L.scroll_y = std::clamp(scroll.y, 0.0F, max_y);
+                        L.first_row = static_cast<std::size_t>(L.scroll_y / step);
+
+                        // 列：gutter 固定，列内容随 scroll_x 平移；列宽紧密累加
+                        float x = L.body.x + m.gutter - L.scroll_x;
+                        for (std::size_t i = 0; i < spec.columns.size(); ++i)
+                        {
+                            const float w = spec.columns[i].width;
+                            ColumnBox box{};
+                            box.x = x;
+                            box.w = w;
+                            box.visible =
+                                x < L.body.x + L.body.w && x + w > L.body.x + m.gutter;
+                            L.columns[i] = box;
+                            x += w;
+                        }
+
+                        // 分组：组内列并集，裁到 body
+                        for (int g = 0; g < 3; ++g)
+                        {
+                            int first = -1;
+                            int last = -1;
+                            for (int c = 0; c < 7; ++c)
+                                if (spec.columns[static_cast<std::size_t>(c)].group == g)
+                                {
+                                    if (first < 0)
+                                        first = c;
+                                    last = c;
+                                }
+                            if (first < 0)
+                                continue;
+                            const float gx = L.columns[static_cast<std::size_t>(first)].x;
+                            float gw = 0.0F;
+                            for (int c = first; c <= last; ++c)
+                                gw += spec.columns[static_cast<std::size_t>(c)].width;
+                            const float left = std::max(gx, L.body.x + m.gutter);
+                            const float right = std::min(gx + gw, L.body.x + L.body.w);
+                            L.groups[static_cast<std::size_t>(g)] = {
+                                {left, L.group_y, right - left, m.group_h},
+                                right > left,
+                                first};
+                        }
+
+                        // 滚动条：轨道固定，滑块位置 = 滚动比例
+                        if (L.content_h > L.body.h)
+                        {
+                            const float tx = L.body.x + L.body.w;
+                            const float th =
+                                std::max(24.0F, L.body.h * L.body.h / L.content_h);
+                            const float t = max_y > 0.0F ? L.scroll_y / max_y : 0.0F;
+                            L.vbar.visible = true;
+                            L.vbar.track = {tx, L.body.y, m.bar, L.body.h};
+                            L.vbar.thumb = {tx, L.body.y + (L.body.h - th) * t, m.bar,
+                                            th};
+                        }
+                        if (L.content_w > L.body.w)
+                        {
+                            const float ty = L.body.y + L.body.h;
+                            const float tw =
+                                std::max(24.0F, L.body.w * L.body.w / L.content_w);
+                            const float t = max_x > 0.0F ? L.scroll_x / max_x : 0.0F;
+                            L.hbar.visible = true;
+                            L.hbar.track = {L.body.x, ty, L.body.w, m.bar};
+                            L.hbar.thumb = {L.body.x + (L.body.w - tw) * t, ty, tw,
+                                            m.bar};
+                        }
+                        return L;
+                    }
+                };
+
+                // ═════════════════════════════════════════════════════
+                // 3. TableWidget：constraints -> solve -> Size
+                // ═════════════════════════════════════════════════════
+                struct TableWidget
+                {
+                    const TableSpec &spec;
+                    Scroll scroll{};
+                    TableLayout resolved{};
+
+                    ui_new::Size layout(const ui_new::BoxConstraints &c)
+                    {
+                        const ui_new::Size available = c.biggest();
+                        resolved =
+                            TableSolver::solve(spec,
+                                               {static_cast<float>(available.width),
+                                                static_cast<float>(available.height)},
+                                               scroll);
+                        return {static_cast<double>(resolved.table.w),
+                                static_cast<double>(resolved.table.h)};
+                    }
+                };
+
+                // ═════════════════════════════════════════════════════
+                // 4. Canvas：ShapeOp / GlyphOp 的唯一出口
+                //
+                // 拾取 id 一律通过 table_pick::id(...) 写入；
+                // 位布局、解析、命名统一见文件上方的 table_pick 协议。
                 struct Canvas
                 {
                     ui_dao::view view;
-                    std::uint32_t hover_entity{~0U};
-
-                    // chrome / 列头的 Packed id 入口；cell 自身 id 由 make_cell_bg 生成。
-                    static std::uint32_t id(std::uint32_t part, std::uint32_t column,
-                                            std::uint32_t row) noexcept
-                    {
-                        Packed p{};
-                        p.cell_data = part & 0xFU;
-                        p.column = column & 0xFFFU;
-                        p.row = row & 0xFFFFU;
-                        return Packed::to_value_type(p);
-                    }
+                    const Submit &submit;
+                    std::uint32_t hover{~0U};
 
                     float text_width(std::string_view s, float px) const
                     {
@@ -11119,7 +11384,7 @@ namespace table_ui
                         return w;
                     }
 
-                    std::string fit_text(std::string_view s, float maxw, float px) const
+                    std::string fit(std::string_view s, float maxw, float px) const
                     {
                         if (text_width(s, px) <= maxw)
                             return std::string(s);
@@ -11138,35 +11403,36 @@ namespace table_ui
                         return out;
                     }
 
-                    void shape(const Submit &submit, ui_dao::rect_px r, glm::vec4 color,
-                               float rad, std::uint32_t entity) const
+                    void shape(Rect r, glm::vec4 color, float radius,
+                               std::uint32_t entity) const
                     {
                         if (r.w <= 0.0F || r.h <= 0.0F)
                             return;
-                        ShapeOp s = ui_dao::sdf_shape(r, view, rad, color, {}, 0.0F, 0.0F,
-                                                      1.0F, entity);
-                        s.hover_fn = hover_entity;
+                        ShapeOp s =
+                            ui_dao::sdf_shape({r.x, r.y, r.w, r.h}, view, radius, color,
+                                              {}, 0.0F, 0.0F, 1.0F, entity);
+                        s.hover_fn = hover;
                         submit(s);
                     }
 
-                    void border(const Submit &submit, ui_dao::rect_px r, glm::vec4 color,
-                                float rad, float w, std::uint32_t entity) const
+                    void border(Rect r, glm::vec4 color, float radius, float width,
+                                std::uint32_t entity) const
                     {
                         if (r.w <= 0.0F || r.h <= 0.0F)
                             return;
-                        ShapeOp s = ui_dao::shape_border(r, view, rad, color, w, entity);
-                        s.hover_fn = hover_entity;
+                        ShapeOp s = ui_dao::shape_border({r.x, r.y, r.w, r.h}, view,
+                                                         radius, color, width, entity);
+                        s.hover_fn = hover;
                         submit(s);
                     }
 
-                    // GlyphOp：一个字符一个 TexQuad，全部经 submit 出口。
-                    void glyph_run(const Submit &submit, std::string_view text, float x,
-                                   float baseline, float px, glm::vec4 color, float clip0,
-                                   float clip1, std::uint32_t entity) const
+                    void text(std::string_view s, float x, float baseline, float px,
+                              glm::vec4 color, float clip0, float clip1,
+                              std::uint32_t entity) const
                     {
                         const auto &glyphs = uiAsciiGlyphs();
                         float pen = x;
-                        for (char ch : text)
+                        for (char ch : s)
                         {
                             if (pen > clip1)
                                 break;
@@ -11183,7 +11449,7 @@ namespace table_ui
                             float right = pen + g.plane.z * px;
                             float top = baseline + ydir * g.plane.y * px;
                             float bottom = baseline + ydir * g.plane.w * px;
-                            ui_dao::rect_px r{left, top, right - left, bottom - top};
+                            Rect r{left, top, right - left, bottom - top};
                             UvTransform uv{};
                             uv.scale = {g.uv.z - g.uv.x, g.uv.w - g.uv.y};
                             uv.offset = {g.uv.x, g.uv.y};
@@ -11203,109 +11469,299 @@ namespace table_ui
                             }
                             if (r.w > 0.0F && r.h > 0.0F)
                             {
-                                GlyphOp q = ui_dao::glyph_quad(r, view, g.tex, g.samp,
-                                                               g.shaderFont, g.pxRange,
-                                                               color, uv, entity);
-                                q.hover_fn = hover_entity;
+                                GlyphOp q = ui_dao::glyph_quad(
+                                    {r.x, r.y, r.w, r.h}, view, g.tex, g.samp,
+                                    g.shaderFont, g.pxRange, color, uv, entity);
+                                q.hover_fn = hover;
                                 submit(q);
                             }
                             pen += g.advance * px;
                         }
                     }
                 };
-                const Canvas canvas{view, self.hover_fn ? self.hover_fn.entity() : ~0U};
 
-                // ── ColumnContext：XXColumnRender 消费数据的载体 ─────────
-                //    【公共数据】canvas / L / M / C / cell_bg（全表共享）
-                //    【列数据】  column / column_id / x / visible（本列）
-                //    【公共算法】row_y / row_visible / draw_head /
-                //                draw_body_bg / draw_body_text
-                struct ColumnContext
+                // ═════════════════════════════════════════════════════
+                // 5. 组件：每个组件只暴露 paint；参数就是依赖
+                //    C++ 不能在函数内定义自由函数，本地 struct 只当命名空间用。
+                // ═════════════════════════════════════════════════════
+                struct Paint
                 {
-                    const Canvas &canvas;
-                    const Layout &L;
-                    const Metrics &M;
-                    const Palette &C;
-                    const ColumnData &column;
-                    const CellBg &cell_bg;
-                    std::size_t column_id{};
-                    std::size_t visible{};
-                    float x{};
-
-                    [[nodiscard]] float row_y(std::size_t row) const noexcept
+                    static Rect intersect(Rect a, Rect b)
                     {
-                        return L.body_y + static_cast<float>(row) * (M.row_h + M.row_gap);
-                    }
-                    [[nodiscard]] bool row_visible(std::size_t row) const noexcept
-                    {
-                        return row < visible &&
-                               row_y(row) + M.row_h <= L.body_y + L.body_h;
-                    }
-                    [[nodiscard]] static std::uint32_t cell_column(const cell &c) noexcept
-                    {
-                        return static_cast<std::uint32_t>(c.column_id + 1U);
-                    }
-                    [[nodiscard]] static std::uint32_t cell_row(const cell &c) noexcept
-                    {
-                        return static_cast<std::uint32_t>(c.row_id + 1U);
+                        const float x0 = std::max(a.x, b.x);
+                        const float y0 = std::max(a.y, b.y);
+                        const float x1 = std::min(a.x + a.w, b.x + b.w);
+                        const float y1 = std::min(a.y + a.h, b.y + b.h);
+                        return {x0, y0, std::max(0.0F, x1 - x0), std::max(0.0F, y1 - y0)};
                     }
 
-                    // 列头：header band + title + funnel，全部属于本列。
-                    void draw_head(const Submit &submit) const
+                    // 容器：底板 + 外框（只读布局/样式，不碰行数据）
+                    static void container(Canvas &c, const TableLayout &L,
+                                          const TableStyle &S)
                     {
-                        const float l = std::max(x, L.body_x);
-                        const float r = std::min(x + column.width, L.body_x1);
-                        if (r <= l)
+                        c.shape({0.0F, 0.0F, c.view.w, c.view.h}, S.palette.page, 0.0F,
+                                table_pick::id(table_pick::Region::page,
+                                               table_pick::Part::background));
+                        c.shape(L.table, S.palette.panel, S.metrics.radius,
+                                table_pick::id(table_pick::Region::panel,
+                                               table_pick::Part::background));
+                        c.border(L.table, {1.0F, 1.0F, 1.0F, 0.08F}, S.metrics.radius,
+                                 1.0F,
+                                 table_pick::id(table_pick::Region::border,
+                                                table_pick::Part::border));
+                    }
+
+                    // 行带 + gutter 勾选框（只读布局/样式）
+                    static void row_bands(Canvas &c, const TableLayout &L,
+                                          const TableStyle &S)
+                    {
+                        for (std::size_t i = 0; i < std::min(L.row_count, L.visible_rows);
+                             ++i)
+                        {
+                            const std::size_t row = L.first_row + i;
+                            if (row >= L.row_count)
+                                break;
+                            const float y = L.row_y(row);
+                            if (y + L.row_h > L.body.y + L.body.h)
+                                break;
+                            c.shape({L.body.x, y, L.body.w, L.row_h},
+                                    (row % 2U) ? S.palette.row1 : S.palette.row0, 0.0F,
+                                    table_pick::id(table_pick::Region::row,
+                                                   table_pick::Part::band,
+                                                   table_pick::no_column,
+                                                   static_cast<std::uint16_t>(row)));
+                            c.border({L.body.x + (S.metrics.gutter - 14.0F) * 0.5F,
+                                      y + (L.row_h - 14.0F) * 0.5F, 14.0F, 14.0F},
+                                     {0.55F, 0.60F, 0.70F, 0.55F}, 3.0F, 1.0F,
+                                     table_pick::id(table_pick::Region::gutter,
+                                                    table_pick::Part::checkbox,
+                                                    table_pick::no_column,
+                                                    static_cast<std::uint16_t>(row)));
+                        }
+                    }
+
+                    // 分组头（只读布局 + 分组配置）
+                    static void group_header(Canvas &c, const TableLayout &L,
+                                             const TableStyle &S, const TableSpec &spec)
+                    {
+                        for (std::size_t g = 0; g < L.groups.size(); ++g)
+                        {
+                            const GroupBox &box = L.groups[g];
+                            if (!box.visible)
+                                continue;
+                            const auto group_index = static_cast<std::uint8_t>(g);
+                            c.shape(box.rect, S.palette.group, 0.0F,
+                                    table_pick::id(table_pick::Region::group,
+                                                   table_pick::Part::band, group_index));
+                            const std::string_view label = spec.groups[g];
+                            const float tw = c.text_width(label, 11.0F);
+                            c.text(label, box.rect.x + (box.rect.w - tw) * 0.5F,
+                                   box.rect.y + box.rect.h * 0.5F + 4.0F, 11.0F,
+                                   S.palette.dim, box.rect.x, box.rect.x + box.rect.w,
+                                   table_pick::id(table_pick::Region::group,
+                                                  table_pick::Part::label, group_index));
+                        }
+                    }
+
+                    // 表头 gutter 勾选框（只读布局/样式）
+                    static void header_gutter(Canvas &c, const TableLayout &L,
+                                              const TableStyle &S)
+                    {
+                        // 整个 gutter×header 是 header checkbox 的命中区；
+                        // 与勾选框共用同一 table_pick（region=header, part=checkbox）。
+                        c.shape(
+                            {L.body.x, L.header_y, S.metrics.gutter, S.metrics.header_h},
+                            S.palette.head, 0.0F,
+                            table_pick::id(table_pick::Region::header,
+                                           table_pick::Part::checkbox));
+                        c.border({L.body.x + (S.metrics.gutter - 14.0F) * 0.5F,
+                                  L.header_y + (S.metrics.header_h - 14.0F) * 0.5F, 14.0F,
+                                  14.0F},
+                                 {0.55F, 0.60F, 0.70F, 0.55F}, 3.0F, 1.0F,
+                                 table_pick::id(table_pick::Region::header,
+                                                table_pick::Part::checkbox));
+                    }
+
+                    // 列绘制：每一列 = 表头 + 该列所有可见单元格
+                    static void columns(Canvas &c, const TableLayout &L,
+                                        const TableStyle &S,
+                                        std::span<const Column> columns,
+                                        std::span<const row_type> rows)
+                    {
+                        for (std::size_t i = 0; i < columns.size(); ++i)
+                            if (L.columns[i].visible)
+                                column(c, L, S, columns[i], L.columns[i], rows, i);
+                    }
+
+                    static void column(Canvas &c, const TableLayout &L,
+                                       const TableStyle &S, const Column &col,
+                                       const ColumnBox &box,
+                                       std::span<const row_type> rows, std::size_t index)
+                    {
+                        // 列的可见范围：gutter 固定，列在 viewport 里裁剪
+                        const Rect header_clip{L.body.x + S.metrics.gutter, L.header_y,
+                                               L.body.w - S.metrics.gutter,
+                                               S.metrics.header_h};
+                        const Rect body_clip{L.body.x + S.metrics.gutter, L.body.y,
+                                             L.body.w - S.metrics.gutter, L.body.h};
+
+                        header(c, header_clip,
+                               {box.x, L.header_y, box.w, S.metrics.header_h}, col, index,
+                               S);
+                        for (std::size_t i = 0; i < L.visible_rows; ++i)
+                        {
+                            const std::size_t row = L.first_row + i;
+                            if (row >= L.row_count || !L.row_visible(row))
+                                break;
+                            cell(c, body_clip, {box.x, L.row_y(row), box.w, L.row_h}, col,
+                                 index, row, rows[row], S);
+                        }
+                    }
+
+                    // 表头单元格：完整列矩形 + 可见 clip；没有后端行数据
+                    // 表头单元格：完整列矩形 + 可见 clip；没有后端行数据
+                    static void header(Canvas &c, Rect clip, Rect full, const Column &col,
+                                       std::size_t index, const TableStyle &S)
+                    {
+                        const Rect vis = intersect(full, clip);
+                        if (vis.w <= 0.0F || vis.h <= 0.0F)
                             return;
-                        const auto uc = static_cast<std::uint32_t>(column_id);
-                        canvas.shape(submit, {l, L.title_y, r - l, M.header_h}, C.head,
-                                     0.0F, Canvas::id(4U, 1U + uc, 0U));
-                        const float funnel_w = 18.0F;
-                        const float text_r = r - M.pad - funnel_w;
-                        const std::string shown =
-                            canvas.fit_text(column.title, text_r - l - M.pad, 14.0F);
-                        const float tw = canvas.text_width(shown, 14.0F);
-                        float tx = l + M.pad;
-                        if (column.align == 2)
-                            tx = text_r - tw;
-                        else if (column.align == 1)
-                            tx = l + (text_r - l - tw) * 0.5F;
-                        canvas.glyph_run(submit, shown, tx,
-                                         L.title_y + M.header_h * 0.5F + 5.0F, 14.0F,
-                                         C.text, l, text_r, Canvas::id(0U, 1U + uc, 0U));
-                        const float fx = r - M.pad - 14.0F;
-                        for (int k = 0; k < 3; ++k)
-                            canvas.shape(
-                                submit,
-                                {fx + static_cast<float>(k) * 2.0F,
-                                 L.title_y + 13.0F + static_cast<float>(k) * 5.0F,
-                                 12.0F - static_cast<float>(k) * 3.0F, 2.0F},
-                                {0.75F, 0.78F, 0.85F, 0.40F}, 0.0F,
-                                Canvas::id(1U, 1U + uc, 0U));
+                        const auto column = static_cast<std::uint8_t>(index);
+                        c.shape(vis, S.palette.head, 0.0F,
+                                table_pick::id(table_pick::Region::header,
+                                               table_pick::Part::background, column));
+
+                        // 文字与正文共用同一条对齐边；排序图标放在对齐边的反侧
+                        const float pad = S.metrics.pad;
+                        const float content_x = full.x + pad;
+                        const float content_r = full.x + full.w - pad;
+                        constexpr float sort_w = 12.0F;
+                        constexpr float sort_gap = 6.0F;
+                        const std::string shown = c.fit(
+                            col.title, content_r - content_x - sort_w - sort_gap, 14.0F);
+                        const float tw = c.text_width(shown, 14.0F);
+                        const float label_x = col.right ? content_r - tw : content_x;
+                        const float sort_x = col.right ? label_x - sort_gap - sort_w
+                                                       : label_x + tw + sort_gap;
+
+                        const float c0 = std::max(vis.x, content_x);
+                        const float c1 = std::min(vis.x + vis.w, content_r);
+                        if (c1 > c0)
+                            c.text(shown, label_x, full.y + full.h * 0.5F + 5.0F, 14.0F,
+                                   S.palette.text, c0, c1,
+                                   table_pick::id(table_pick::Region::header,
+                                                  table_pick::Part::title, column));
+
+                        // 图标只在完整可见时画，避免被视口裁成半截
+                        if (sort_x >= vis.x && sort_x + sort_w <= vis.x + vis.w)
+                            for (int k = 0; k < 3; ++k)
+                                c.shape({sort_x + static_cast<float>(k) * 2.0F,
+                                         full.y + 13.0F + static_cast<float>(k) * 5.0F,
+                                         12.0F - static_cast<float>(k) * 3.0F, 2.0F},
+                                        {0.75F, 0.78F, 0.85F, 0.40F}, 0.0F,
+                                        table_pick::id(table_pick::Region::header,
+                                                       table_pick::Part::sort, column));
                     }
 
-                    // cell 背景：cell 自己的 (row_id, column_id) 决定 id。
-                    void draw_body_bg(const Submit &submit, const cell &c) const
+                    // 单元格：完整格子矩形 + 可见 clip；rect + cell 直达
+                    static void cell(Canvas &c, Rect clip, Rect full, const Column &col,
+                                     std::size_t index, std::size_t row,
+                                     const row_type &data, const TableStyle &S)
                     {
-                        submit(cell_bg(canvas.view, c, x, row_y(c.row_id), column.width,
-                                       M.row_h));
+                        const Rect vis = intersect(full, clip);
+                        if (vis.w <= 0.0F || vis.h <= 0.0F)
+                            return;
+                        const auto column = static_cast<std::uint8_t>(index);
+                        const auto row_id = static_cast<std::uint16_t>(row);
+
+                        // 背景裁到 viewport：不画到表格外
+                        c.shape(vis, {1.0F, 1.0F, 1.0F, 0.012F}, 0.0F,
+                                table_pick::id(table_pick::Region::cell,
+                                               table_pick::Part::background, column,
+                                               row_id));
+
+                        switch (col.type)
+                        {
+                        case CellType::status: {
+                            const std::string_view text = status_name(data.status);
+                            const glm::vec4 color = status_color(text);
+                            const float pill_w = c.text_width(text, 13.0F) + 18.0F;
+                            constexpr float pill_h = 20.0F;
+                            const float x0 = full.x + S.metrics.pad;
+                            const float y0 = full.y + (full.h - pill_h) * 0.5F;
+                            const Rect pill = intersect({x0, y0, pill_w, pill_h}, vis);
+                            if (pill.w > 0.0F && pill.h > 0.0F)
+                                c.shape(pill, {color.r, color.g, color.b, 0.22F}, 10.0F,
+                                        table_pick::id(table_pick::Region::cell,
+                                                       table_pick::Part::tag, column,
+                                                       row_id));
+                            const float c0 = std::max(vis.x, x0);
+                            const float c1 = std::min(vis.x + vis.w, x0 + pill_w);
+                            if (c1 > c0)
+                                c.text(text, x0 + 9.0F, y0 + pill_h * 0.5F + 4.5F, 13.0F,
+                                       {color.r, color.g, color.b, 1.0F}, c0, c1,
+                                       table_pick::id(
+                                           table_pick::Region::cell,
+                                           table_pick::Part::text, column,
+                                           row_id));
+                            break;
+                        }
+                        case CellType::kind: {
+                            const std::string_view text = kind_name(data.kind);
+                            const glm::vec4 color = kind_color(text);
+                            const Rect dot =
+                                intersect({full.x + S.metrics.pad,
+                                           full.y + (full.h - 8.0F) * 0.5F, 8.0F, 8.0F},
+                                          vis);
+                            if (dot.w > 0.0F && dot.h > 0.0F)
+                                c.shape(dot, color, 4.0F,
+                                        table_pick::id(table_pick::Region::cell,
+                                                       table_pick::Part::icon, column,
+                                                       row_id));
+                            const std::string shown =
+                                c.fit(text, full.w - 2.0F * S.metrics.pad - 18.0F, 14.0F);
+                            const float tx = full.x + S.metrics.pad + 18.0F;
+                            const float c0 = std::max(vis.x, full.x);
+                            const float c1 = std::min(vis.x + vis.w, full.x + full.w);
+                            if (c1 > c0)
+                                c.text(shown, tx, full.y + full.h * 0.5F + 5.0F, 14.0F,
+                                       S.palette.text, c0, c1,
+                                       table_pick::id(table_pick::Region::cell,
+                                                      table_pick::Part::text, column,
+                                                      row_id));
+                            break;
+                        }
+                        default:
+                            plain_text(c, full, vis, col, text_of(col.type, data), S,
+                                       index, row);
+                            break;
+                        }
                     }
 
-                    // cell 文本：调用者先解引用 cell.data，再按列对齐裁剪。
-                    void draw_body_text(const Submit &submit, const cell &c,
-                                        std::string_view text, glm::vec4 color,
-                                        int align) const
+                    static void plain_text(Canvas &c, Rect full, Rect vis,
+                                           const Column &col, std::string_view text,
+                                           const TableStyle &S, std::size_t index,
+                                           std::size_t row)
                     {
-                        const float y = row_y(c.row_id);
-                        const float w = column.width;
                         const std::string shown =
-                            canvas.fit_text(text, w - 2.0F * M.pad, 14.0F);
-                        float tx = x + M.pad;
-                        if (align == 2)
-                            tx = x + w - M.pad - canvas.text_width(shown, 14.0F);
-                        canvas.glyph_run(submit, shown, tx, y + M.row_h * 0.5F + 5.0F,
-                                         14.0F, color, x, x + w,
-                                         Canvas::id(1U, cell_column(c), cell_row(c)));
+                            c.fit(text, full.w - 2.0F * S.metrics.pad, 14.0F);
+                        float tx = full.x + S.metrics.pad;
+                        if (col.right)
+                            tx = full.x + full.w - S.metrics.pad -
+                                 c.text_width(shown, 14.0F);
+                        c.text(shown, tx, full.y + full.h * 0.5F + 5.0F, 14.0F,
+                               S.palette.text, vis.x, vis.x + vis.w,
+                               table_pick::id(table_pick::Region::cell,
+                                              table_pick::Part::text,
+                                              static_cast<std::uint8_t>(index),
+                                              static_cast<std::uint16_t>(row)));
+                    }
+
+                    static std::string text_of(CellType type, const row_type &row)
+                    {
+                        // CellType 的顺序就是数据列顺序：统一走 cell_value，
+                        // 保证渲染与 hover 看到的“真实数据”是同一份格式化结果。
+                        return cell_value(row, static_cast<std::size_t>(type));
                     }
 
                     static glm::vec4 status_color(std::string_view s)
@@ -11318,6 +11774,7 @@ namespace table_ui
                             return {0.88F, 0.35F, 0.32F, 1.0F};
                         return {0.60F, 0.60F, 0.60F, 1.0F};
                     }
+
                     static glm::vec4 kind_color(std::string_view s)
                     {
                         if (s == "gltf")
@@ -11330,346 +11787,97 @@ namespace table_ui
                             return {0.45F, 0.85F, 0.62F, 1.0F};
                         return {0.70F, 0.70F, 0.70F, 1.0F};
                     }
-                };
 
-                // ── 7 列渲染对象：每个对象持有自己的 ColumnContext& ─────
-                struct IdColumnRender
-                {
-                    const ColumnContext &ctx;
-                    void handle_cells(std::span<const cell> cells,
-                                      const Submit &submit) const
+                    // 分隔线（只读布局/样式）
+                    static void separators(Canvas &c, const TableLayout &L,
+                                           const TableStyle &S)
                     {
-                        ctx.draw_head(submit);
-                        for (const cell &c : cells)
+                        const float gutter_x = L.body.x + S.metrics.gutter;
+                        c.shape({gutter_x, L.header_y, 1.0F, S.metrics.header_h},
+                                S.palette.sep, 0.0F,
+                                table_pick::id(table_pick::Region::separator,
+                                               table_pick::Part::line, 0U));
+                        c.shape({gutter_x, L.body.y, 1.0F, L.body.h}, S.palette.sep,
+                                0.0F,
+                                table_pick::id(table_pick::Region::separator,
+                                               table_pick::Part::line, 0U));
+
+                        for (std::size_t i = 1; i < L.columns.size(); ++i)
                         {
-                            if (!ctx.row_visible(c.row_id))
-                                break;
-                            const auto &value =
-                                *static_cast<const std::int64_t *>(c.data);
-                            const std::string text = std::format("{}", value);
-                            ctx.draw_body_bg(submit, c);
-                            ctx.draw_body_text(submit, c, text, ctx.C.text, 2);
+                            const float x = L.columns[i].x;
+                            if (x < L.body.x + S.metrics.gutter ||
+                                x >= L.body.x + L.body.w)
+                                continue;
+                            const auto boundary = static_cast<std::uint8_t>(i);
+                            const auto pick = table_pick::id(
+                                table_pick::Region::separator,
+                                table_pick::Part::line, boundary);
+                            c.shape({x, L.header_y, 1.0F, S.metrics.header_h},
+                                    S.palette.sep, 0.0F, pick);
+                            c.shape({x, L.body.y, 1.0F, L.body.h}, S.palette.sep,
+                                    0.0F, pick);
                         }
                     }
-                };
-                struct NameColumnRender
-                {
-                    const ColumnContext &ctx;
-                    void handle_cells(std::span<const cell> cells,
-                                      const Submit &submit) const
+
+                    static void scroll_handles(Canvas &c, const TableLayout &L,
+                                               const TableStyle &S)
                     {
-                        ctx.draw_head(submit);
-                        for (const cell &c : cells)
+                        if (L.vbar.visible)
                         {
-                            if (!ctx.row_visible(c.row_id))
-                                break;
-                            const auto &value = *static_cast<const std::string *>(c.data);
-                            ctx.draw_body_bg(submit, c);
-                            ctx.draw_body_text(submit, c, value, ctx.C.text, 0);
+                            c.shape(L.vbar.track, S.palette.track, S.metrics.bar * 0.5F,
+                                    table_pick::id(table_pick::Region::vbar,
+                                                   table_pick::Part::track));
+                            c.shape(L.vbar.thumb, S.palette.accent, S.metrics.bar * 0.5F,
+                                    table_pick::id(table_pick::Region::vbar,
+                                                   table_pick::Part::thumb));
+                        }
+                        if (L.hbar.visible)
+                        {
+                            c.shape(L.hbar.track, S.palette.track, S.metrics.bar * 0.5F,
+                                    table_pick::id(table_pick::Region::hbar,
+                                                   table_pick::Part::track));
+                            c.shape(L.hbar.thumb, S.palette.accent, S.metrics.bar * 0.5F,
+                                    table_pick::id(table_pick::Region::hbar,
+                                                   table_pick::Part::thumb));
                         }
                     }
-                };
-                struct StatusColumnRender
-                {
-                    const ColumnContext &ctx;
-                    void handle_cells(std::span<const cell> cells,
-                                      const Submit &submit) const
+
+                    static void corner(Canvas &c, const TableLayout &L,
+                                       const TableStyle &S)
                     {
-                        ctx.draw_head(submit);
-                        for (const cell &c : cells)
-                        {
-                            if (!ctx.row_visible(c.row_id))
-                                break;
-                            const auto &value = *static_cast<const Status *>(c.data);
-                            const std::string_view text = status_name(value);
-                            const glm::vec4 color = ColumnContext::status_color(text);
-                            const float y = ctx.row_y(c.row_id);
-                            const float tw = ctx.canvas.text_width(text, 13.0F);
-                            const float pillw = tw + 18.0F;
-                            const float pillh = 20.0F;
-                            const float px0 = ctx.x + ctx.M.pad;
-                            const float py = y + (ctx.M.row_h - pillh) * 0.5F;
-                            ctx.draw_body_bg(submit, c);
-                            ctx.canvas.shape(submit, {px0, py, pillw, pillh},
-                                             {color.r, color.g, color.b, 0.22F}, 10.0F,
-                                             Canvas::id(1U, ColumnContext::cell_column(c),
-                                                        ColumnContext::cell_row(c)));
-                            ctx.canvas.glyph_run(
-                                submit, text, px0 + 9.0F, py + pillh * 0.5F + 4.5F, 13.0F,
-                                {color.r, color.g, color.b, 1.0F}, px0, px0 + pillw,
-                                Canvas::id(2U, ColumnContext::cell_column(c),
-                                           ColumnContext::cell_row(c)));
-                        }
-                    }
-                };
-                struct SizeColumnRender
-                {
-                    const ColumnContext &ctx;
-                    void handle_cells(std::span<const cell> cells,
-                                      const Submit &submit) const
-                    {
-                        ctx.draw_head(submit);
-                        for (const cell &c : cells)
-                        {
-                            if (!ctx.row_visible(c.row_id))
-                                break;
-                            const auto &value =
-                                *static_cast<const std::int64_t *>(c.data);
-                            const std::string text = std::format(
-                                "{:.1f} KB", static_cast<double>(value) / 1024.0);
-                            ctx.draw_body_bg(submit, c);
-                            ctx.draw_body_text(submit, c, text, ctx.C.text, 2);
-                        }
-                    }
-                };
-                struct ModifiedColumnRender
-                {
-                    const ColumnContext &ctx;
-                    void handle_cells(std::span<const cell> cells,
-                                      const Submit &submit) const
-                    {
-                        ctx.draw_head(submit);
-                        for (const cell &c : cells)
-                        {
-                            if (!ctx.row_visible(c.row_id))
-                                break;
-                            const auto &value = *static_cast<const std::string *>(c.data);
-                            ctx.draw_body_bg(submit, c);
-                            ctx.draw_body_text(submit, c, value, ctx.C.text, 0);
-                        }
-                    }
-                };
-                struct KindColumnRender
-                {
-                    const ColumnContext &ctx;
-                    void handle_cells(std::span<const cell> cells,
-                                      const Submit &submit) const
-                    {
-                        ctx.draw_head(submit);
-                        for (const cell &c : cells)
-                        {
-                            if (!ctx.row_visible(c.row_id))
-                                break;
-                            const auto &value = *static_cast<const Kind *>(c.data);
-                            const std::string_view text = kind_name(value);
-                            const glm::vec4 color = ColumnContext::kind_color(text);
-                            const float y = ctx.row_y(c.row_id);
-                            const float w = ctx.column.width;
-                            ctx.draw_body_bg(submit, c);
-                            ctx.canvas.shape(submit,
-                                             {ctx.x + ctx.M.pad,
-                                              y + (ctx.M.row_h - 8.0F) * 0.5F, 8.0F,
-                                              8.0F},
-                                             color, 4.0F,
-                                             Canvas::id(1U, ColumnContext::cell_column(c),
-                                                        ColumnContext::cell_row(c)));
-                            ctx.canvas.glyph_run(
-                                submit,
-                                ctx.canvas.fit_text(text, w - 2.0F * ctx.M.pad - 18.0F,
-                                                    14.0F),
-                                ctx.x + ctx.M.pad + 18.0F, y + ctx.M.row_h * 0.5F + 5.0F,
-                                14.0F, ctx.C.text, ctx.x, ctx.x + w,
-                                Canvas::id(2U, ColumnContext::cell_column(c),
-                                           ColumnContext::cell_row(c)));
-                        }
-                    }
-                };
-                struct PathColumnRender
-                {
-                    const ColumnContext &ctx;
-                    void handle_cells(std::span<const cell> cells,
-                                      const Submit &submit) const
-                    {
-                        ctx.draw_head(submit);
-                        for (const cell &c : cells)
-                        {
-                            if (!ctx.row_visible(c.row_id))
-                                break;
-                            const auto &value = *static_cast<const std::string *>(c.data);
-                            ctx.draw_body_bg(submit, c);
-                            ctx.draw_body_text(submit, c, value, ctx.C.text, 0);
-                        }
+                        c.shape({L.body.x + L.body.w, L.body.y + L.body.h, S.metrics.bar,
+                                 S.metrics.bar},
+                                S.palette.panel, 2.0F, 0U);
                     }
                 };
 
-                // 每列 x 由列宽前缀和得到；ColumnContext 绑定本列 ColumnData。
-                std::array<float, 7> column_x{};
-                {
-                    float cx = L.body_x + M.gutter;
-                    for (std::size_t i = 0; i < data.size(); ++i)
-                    {
-                        column_x[i] = cx;
-                        cx += data[i].width;
-                    }
-                }
-                std::array<ColumnContext, 7> column_contexts{
-                    {{canvas, L, M, C, data[0], cell_bg, 0, visible, column_x[0]},
-                     {canvas, L, M, C, data[1], cell_bg, 1, visible, column_x[1]},
-                     {canvas, L, M, C, data[2], cell_bg, 2, visible, column_x[2]},
-                     {canvas, L, M, C, data[3], cell_bg, 3, visible, column_x[3]},
-                     {canvas, L, M, C, data[4], cell_bg, 4, visible, column_x[4]},
-                     {canvas, L, M, C, data[5], cell_bg, 5, visible, column_x[5]},
-                     {canvas, L, M, C, data[6], cell_bg, 6, visible, column_x[6]}}};
-                auto column_render_objects =
-                    std::make_tuple(IdColumnRender{column_contexts[0]},
-                                    NameColumnRender{column_contexts[1]},
-                                    StatusColumnRender{column_contexts[2]},
-                                    SizeColumnRender{column_contexts[3]},
-                                    ModifiedColumnRender{column_contexts[4]},
-                                    KindColumnRender{column_contexts[5]},
-                                    PathColumnRender{column_contexts[6]});
+                // ═════════════════════════════════════════════════════
+                // 6. 入口：约束 -> 布局 -> 组件按顺序绘制
+                // ═════════════════════════════════════════════════════
+                const auto [screen_w, screen_h] = screen->size();
 
-                // ── chrome 硬流程：逐段展开，不经过任何 chrome 对象 ─────────
-                // 每一段都直接描述“画什么”，顺序即数据流。
+                TableWidget table{spec};
+                table.layout(ui_new::BoxConstraints{0.0, screen_w, 0.0, screen_h});
+                const TableLayout &L = table.resolved;
 
-                // 1) page/panel：整页底色 → 表格面板 → 1px 外框
-                {
-                    canvas.shape(submit, {0.0F, 0.0F, canvas.view.w, canvas.view.h},
-                                 C.page, 0.0F, Canvas::id(0U, 0xFFFU, 0xFFFFU));
-                    canvas.shape(submit, {L.x0, L.y0, L.table_w, L.table_h}, C.panel,
-                                 M.radius, Canvas::id(0U, 0xFFFU, 0xFFFEU));
-                    canvas.border(submit, {L.x0, L.y0, L.table_w, L.table_h},
-                                  {1.0F, 1.0F, 1.0F, 0.08F}, M.radius, 1.0F,
-                                  Canvas::id(1U, 0xFFFU, 0xFFFEU));
-                }
+                Canvas canvas{
+                    {static_cast<float>(screen_w), static_cast<float>(screen_h)},
+                    submit,
+                    self.hover_fn ? self.hover_fn.entity() : ~0U};
 
-                // 2) 行级 chrome：隔行 row band + gutter checkbox
-                //    先铺行带，列体（5）再覆盖其上。
-                {
-                    for (std::size_t i = 0; i < std::min(row_count, visible); ++i)
-                    {
-                        const float ry =
-                            L.body_y + static_cast<float>(i) * (M.row_h + M.row_gap);
-                        if (ry + M.row_h > L.body_y + L.body_h)
-                            break;
-                        canvas.shape(submit, {L.body_x, ry, L.body_w, M.row_h},
-                                     (i % 2U) ? C.row1 : C.row0, 0.0F, 0U);
-                        canvas.border(
-                            submit,
-                            {L.body_x + (M.gutter - 14.0F) * 0.5F,
-                             ry + (M.row_h - 14.0F) * 0.5F, 14.0F, 14.0F},
-                            {0.55F, 0.60F, 0.70F, 0.55F}, 3.0F, 1.0F,
-                            Canvas::id(0U, 0U, 1U + static_cast<std::uint32_t>(i)));
-                    }
-                }
+                std::span<const row_type> rows{storage};
 
-                // 3) 列级 chrome：group band + 组名
-                //    组范围扫描 data[].group（公共数据），x/width 走列宽前缀和。
-                {
-                    for (int g = 0; g < 3; ++g)
-                    {
-                        int first = -1;
-                        int last = -1;
-                        for (int c = 0; c < 7; ++c)
-                            if (data[static_cast<std::size_t>(c)].group == g)
-                            {
-                                if (first < 0)
-                                    first = c;
-                                last = c;
-                            }
-                        if (first < 0)
-                            continue;
-                        float gx = L.body_x + M.gutter;
-                        for (int c = 0; c < first; ++c)
-                            gx += data[static_cast<std::size_t>(c)].width;
-                        float gw = 0.0F;
-                        for (int c = first; c <= last; ++c)
-                            gw += data[static_cast<std::size_t>(c)].width;
-                        const float l = std::max(gx, L.body_x + M.gutter);
-                        const float r = std::min(gx + gw, L.body_x1);
-                        if (r <= l)
-                            continue;
-                        canvas.shape(
-                            submit, {l, L.group_y, r - l, M.group_h}, C.group, 0.0F,
-                            Canvas::id(2U, 1U + static_cast<std::uint32_t>(first), 0U));
-                        const std::string_view label =
-                            group_names[static_cast<std::size_t>(g)];
-                        const float tw = canvas.text_width(label, 11.0F);
-                        canvas.glyph_run(
-                            submit, label, l + (r - l - tw) * 0.5F,
-                            L.group_y + M.group_h * 0.5F + 4.0F, 11.0F, C.dim, l, r,
-                            Canvas::id(3U, 1U + static_cast<std::uint32_t>(first), 0U));
-                    }
-                }
-
-                // 4) 列级 chrome：表头 gutter checkbox
-                {
-                    canvas.border(submit,
-                                  {L.body_x + (M.gutter - 14.0F) * 0.5F,
-                                   L.title_y + (M.header_h - 14.0F) * 0.5F, 14.0F, 14.0F},
-                                  {0.55F, 0.60F, 0.70F, 0.55F}, 3.0F, 1.0F,
-                                  Canvas::id(1U, 0U, 0U));
-                }
-
-                // 5) body 按列渲染（column-major）：一列 head + 该列所有 row 连续
-                //    每个 XXColumnRender 消费三层数据：
-                //      公共数据：data / column_x / cells / L / M / C
-                //      列数据  ：cells[I]（cell.data -> 真实 row_type 成员）
-                //                + data[I]（title / width / align / group）
-                //      公共算法：ColumnContext::draw_head / draw_body_bg /
-                //                draw_body_text（内部只调 canvas + submit）
-                {
-                    template for (constexpr auto I : std::views::indices(7))
-                    {
-                        const float x = column_x[I];
-                        const float w = data[I].width;
-                        if (x < L.body_x1 && x + w > L.body_x + M.gutter)
-                            std::get<I>(column_render_objects)
-                                .handle_cells(std::span<const cell>{cells[I]}, submit);
-                    }
-                }
-
-                // 6) 列分隔线：header 与 body 各一段
-                {
-                    float sx = L.body_x + M.gutter + data[0].width;
-                    for (int c = 1; c < 7; ++c)
-                    {
-                        if (sx < L.body_x1)
-                        {
-                            canvas.shape(submit, {sx, L.title_y, 1.0F, M.header_h}, C.sep,
-                                         0.0F, Canvas::id(0U, 0xFFFU, 0xFFFDU));
-                            canvas.shape(submit, {sx, L.body_y, 1.0F, L.body_h}, C.sep,
-                                         0.0F, Canvas::id(0U, 0xFFFU, 0xFFFDU));
-                        }
-                        sx += data[static_cast<std::size_t>(c)].width;
-                    }
-                }
-
-                // 7) 滚动条：右侧（行数）/ 底部（列宽）
-                {
-                    const float content_h =
-                        static_cast<float>(row_count) * (M.row_h + M.row_gap) - M.row_gap;
-                    if (content_h > L.body_h)
-                    {
-                        const float tx = L.body_x + L.body_w + 2.0F;
-                        canvas.shape(submit, {tx, L.body_y, M.bar, L.body_h}, C.track,
-                                     M.bar * 0.5F, Canvas::id(0U, 9U, 0U));
-                        const float th = std::max(24.0F, L.body_h * L.body_h / content_h);
-                        canvas.shape(submit, {tx, L.body_y, M.bar, th}, C.accent,
-                                     M.bar * 0.5F, Canvas::id(1U, 9U, 0U));
-                    }
-                    if (L.content_w > L.body_w)
-                    {
-                        const float ty = L.body_y + L.body_h + 2.0F;
-                        canvas.shape(
-                            submit, {L.body_x, ty, L.body_w, M.bar}, C.track,
-                            M.bar * 0.5F,
-                            Canvas::id(0U, 0U, static_cast<std::uint32_t>(visible) + 2U));
-                        const float tw =
-                            std::max(24.0F, L.body_w * L.body_w / L.content_w);
-                        canvas.shape(
-                            submit, {L.body_x, ty, tw, M.bar}, C.accent, M.bar * 0.5F,
-                            Canvas::id(1U, 0U, static_cast<std::uint32_t>(visible) + 2U));
-                    }
-                }
-
-                // 8) 右下角：盖住两条滚动条交汇处
-                {
-                    canvas.shape(submit,
-                                 {L.body_x + L.body_w + 2.0F, L.body_y + L.body_h + 2.0F,
-                                  M.bar, M.bar},
-                                 C.panel, 2.0F, 0U);
-                }
+                // 画家算法（back-to-front）：UI pipeline depthTest=false +
+                // 预乘 alpha blend，提交顺序就是 z 顺序，先画的在下面。
+                Paint::container(canvas, L, style);          // z0 页面/面板/外框
+                Paint::row_bands(canvas, L, style);          // z1 行带 + gutter
+                Paint::group_header(canvas, L, style, spec); // z2 分组带
+                Paint::header_gutter(canvas, L, style);      // z3 header 左角
+                Paint::columns(canvas, L, style, spec.columns,
+                               rows);                    // z4 列（表头+单元格）
+                Paint::separators(canvas, L, style);     // z5 分隔线
+                Paint::scroll_handles(canvas, L, style); // z6 滚动条
+                Paint::corner(canvas, L, style);         // z7 右下角
             }),
             method<"tick">([](auto &&self, ui_new::ScreenWidget *screen,
                               ui_new::Widget *owner, render_context &ctx) {}),
@@ -11681,127 +11889,51 @@ namespace table_ui
                 using Self = std::remove_cvref_t<decltype(self)>;
                 return static_cast<Protocol<Self> *>(nullptr);
             }),
-            method<"hover_handler">([](auto &&self, picking_result r, InputCtx &input,
-                                       ui_new::ScreenWidget *screen) noexcept {
-                struct table_layout_t
-                {
-                    float group_h = 26.0F;
-                    float header_h = 40.0F;
-                    float row_h = 30.0F;
-                    float row_gap = 2.0F;
-                    float gutter = 30.0F;
-                    float pad = 10.0F;
-                    float bar = 8.0F;
-                    float radius = 12.0F;
-
-                    std::uint32_t visible_rows(float H) const noexcept
-                    {
-                        const float table_h = std::min(440.0F, H - 120.0F);
-                        const float body_h = table_h - 2.0F - group_h - header_h - bar;
-                        return static_cast<std::uint32_t>((body_h + row_gap) /
-                                                          (row_h + row_gap));
-                    }
-                };
-                constexpr table_layout_t table_layout{};
+            method<"hover_handler">([storage](auto &&self, picking_result r,
+                                              InputCtx &input,
+                                              ui_new::ScreenWidget *screen) noexcept {
+                (void)self;
+                (void)input;
+                (void)screen;
                 if (r.key.entity_index == 0U)
-                    return; // 背景/装饰：不是可 hover 的 GPU 对象
-
-                const Packed p = Packed::from_value_type(r.key.entity_index);
-                auto [sw, sh] = screen->size();
-                const std::uint32_t visible =
-                    table_layout.visible_rows(static_cast<float>(sh));
-
-                constexpr std::array<std::string_view, 7> col_name{
-                    "ID", "Name", "Status", "Size", "Modified", "Kind", "Path"};
-
-                std::string_view where = "cell";
-                const auto emit = [&](std::string_view part, bool has_model) {
-                    if (has_model)
-                        std::println("[table] hover {} raw=0x{:08X} gpu=(r={},c={}) "
-                                     "model=(r={},c={}) column={} part={} cell_data={} "
-                                     "user_type={} obj_ent={} prim={} ver={}",
-                                     where, r.key.entity_index, p.row, p.column,
-                                     (p.row - 1U), (p.column - 1U),
-                                     p.column >= 1U && p.column <= 7U
-                                         ? col_name[(p.column - 1U)]
-                                         : std::string_view{"M.gutter"},
-                                     part, p.cell_data, r.key.object_type,
-                                     r.object_entity, r.primitive_id(),
-                                     r.render_version());
-                    else
-                        std::println("[table] hover {} raw=0x{:08X} gpu=(r={},c={}) "
-                                     "part={} cell_data={} user_type={} obj_ent={} "
-                                     "prim={} ver={}",
-                                     where, r.key.entity_index, p.row, p.column, part,
-                                     p.cell_data, r.key.object_type, r.object_entity,
-                                     r.primitive_id(), r.render_version());
-                };
-
-                // page/frame/separator：装饰，不是 cell，不打印（避免刷屏）
-                if (p.column == 0xFFFU)
                     return;
 
-                if (p.column == 9U)
+                const auto pick = table_pick::decode(r.key.entity_index);
+
+                std::string column = "-";
+                if (pick.region == table_pick::Region::group)
                 {
-                    where = "right_bar";
-                    emit(p.cell_data == 0 ? "track" : "thumb", false);
-                    return;
+                    if (pick.column < kGroupNames.size())
+                        column = std::string(kGroupNames[pick.column]);
                 }
-                if (p.column == 0U)
-                {
-                    where = p.row == 0U
-                                ? "header_checkbox"
-                                : (p.row == visible + 2U ? "bottom_bar" : "M.gutter");
-                    if (p.row == 0U)
-                        emit("checkbox", false);
-                    else if (p.row == visible + 2U)
-                        emit(p.cell_data == 0 ? "track" : "thumb", false);
-                    else
-                        emit(p.cell_data == 0 ? "checkbox.unchecked" : "checkbox.checked",
-                             true);
-                    return;
-                }
-                if (p.column < 1U || p.column > 7U)
-                    return;
+                else if ((pick.region == table_pick::Region::header ||
+                          pick.region == table_pick::Region::cell) &&
+                         pick.column < kColumnNames.size())
+                    column = std::string(kColumnNames[pick.column]);
+                else if (pick.region == table_pick::Region::separator)
+                    column = std::format("boundary={}", pick.column);
 
-                if (p.row == 0U)
-                {
-                    where = "header";
-                    switch (p.cell_data)
-                    {
-                    case 0:
-                        emit("title", false);
-                        break;
-                    case 1:
-                        emit("funnel", false);
-                        break;
-                    case 2:
-                        emit("group", false);
-                        break;
-                    case 3:
-                        emit("group_label", false);
-                        break;
-                    case 4:
-                        emit("background", false);
-                        break;
-                    default:
-                        emit("?", false);
-                        break;
-                    }
-                    return;
-                }
+                std::string value = "-";
+                const bool row_valid =
+                    pick.row != table_pick::no_row && pick.row < storage.size();
+                if (pick.region == table_pick::Region::cell && row_valid &&
+                    pick.column < kColumnNames.size())
+                    value = cell_value(storage[pick.row], pick.column);
+                else if ((pick.region == table_pick::Region::row ||
+                          pick.region == table_pick::Region::gutter) &&
+                         row_valid)
+                    value = std::format("id={} name={}", storage[pick.row].id,
+                                        storage[pick.row].name);
 
-                const std::uint32_t mc = (p.column - 1U);
-                std::string_view part = "?";
-                if (mc == 2U)
-                    part = p.cell_data == 0 ? "background"
-                                            : (p.cell_data == 1 ? "tag_bg" : "text");
-                else if (mc == 5U)
-                    part = p.cell_data == 0 ? "background"
-                                            : (p.cell_data == 1 ? "icon" : "text");
-                else
-                    part = p.cell_data == 0 ? "background" : "text";
-                emit(part, true);
+                const int row_index =
+                    pick.row == table_pick::no_row ? -1 : static_cast<int>(pick.row);
+                std::println("[table] pick raw=0x{:08X} region={} part={} "
+                             "column={} row={} value={} user_type={} obj_ent={} "
+                             "prim={} ver={}",
+                             r.key.entity_index, table_pick::region_name(pick.region),
+                             table_pick::part_name(pick.part), column, row_index, value,
+                             r.key.object_type, r.object_entity, r.primitive_id(),
+                             r.render_version());
             }),
             // gpu callback end
 
