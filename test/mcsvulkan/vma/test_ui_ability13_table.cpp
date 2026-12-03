@@ -10951,10 +10951,15 @@ namespace table_ui
                 //          -> ShapeOp / GlyphOp（图元字段，shader 直接消费）
                 //          -> Submit（唯一 GPU 出口）
                 //
-                // 1) 行级 chrome : row band + gutter
-                // 2) 列级 chrome : group band + header
-                // 3) body        : 按列 column-major，一列 head + 该列所有 row 连续
-                // 4) chrome      : separator + bar + frame（最后）
+                // 渲染顺序（硬流程，逐段展开）：
+                // 1) page/panel  : 整页底色 + 面板 + 外框
+                // 2) 行级 chrome : row band + gutter
+                // 3) 列级 chrome : group band
+                // 4) 列级 chrome : header checkbox
+                // 5) body        : 按列 column-major，一列 head + 该列所有 row 连续
+                // 6) 分隔线
+                // 7) 滚动条
+                // 8) 右下角
                 // ═════════════════════════════════════════════════════════
                 self.owner = owner;
 
@@ -11210,7 +11215,11 @@ namespace table_ui
                 };
                 const Canvas canvas{view, self.hover_fn ? self.hover_fn.entity() : ~0U};
 
-                // ── ColumnContext：列对象持有的布局/绘制上下文 ──────────
+                // ── ColumnContext：XXColumnRender 消费数据的载体 ─────────
+                //    【公共数据】canvas / L / M / C / cell_bg（全表共享）
+                //    【列数据】  column / column_id / x / visible（本列）
+                //    【公共算法】row_y / row_visible / draw_head /
+                //                draw_body_bg / draw_body_text
                 struct ColumnContext
                 {
                     const Canvas &canvas;
@@ -11510,179 +11519,157 @@ namespace table_ui
                                     KindColumnRender{column_contexts[5]},
                                     PathColumnRender{column_contexts[6]});
 
-                // ── chrome：页/行/分组/表头/分隔/滚动条（全部走 Submit）──
-                struct ChromeRender
+                // ── chrome 硬流程：逐段展开，不经过任何 chrome 对象 ─────────
+                // 每一段都直接描述“画什么”，顺序即数据流。
+
+                // 1) page/panel：整页底色 → 表格面板 → 1px 外框
                 {
-                    const Canvas &canvas;
-                    const Layout &L;
-                    const Metrics &M;
-                    const Palette &C;
-                    const std::array<ColumnData, 7> &data;
-                    const std::array<std::string_view, 3> &group_names;
-                    std::size_t row_count{};
-                    std::size_t visible{};
-
-                    void page(const Submit &submit) const
-                    {
-                        canvas.shape(submit, {0.0F, 0.0F, canvas.view.w, canvas.view.h},
-                                     C.page, 0.0F, Canvas::id(0U, 0xFFFU, 0xFFFFU));
-                        canvas.shape(submit, {L.x0, L.y0, L.table_w, L.table_h}, C.panel,
-                                     M.radius, Canvas::id(0U, 0xFFFU, 0xFFFEU));
-                        canvas.border(submit, {L.x0, L.y0, L.table_w, L.table_h},
-                                      {1.0F, 1.0F, 1.0F, 0.08F}, M.radius, 1.0F,
-                                      Canvas::id(1U, 0xFFFU, 0xFFFEU));
-                    }
-
-                    void rows(const Submit &submit) const
-                    {
-                        for (std::size_t i = 0; i < std::min(row_count, visible); ++i)
-                        {
-                            const float ry =
-                                L.body_y + static_cast<float>(i) * (M.row_h + M.row_gap);
-                            if (ry + M.row_h > L.body_y + L.body_h)
-                                break;
-                            canvas.shape(submit, {L.body_x, ry, L.body_w, M.row_h},
-                                         (i % 2U) ? C.row1 : C.row0, 0.0F, 0U);
-                            canvas.border(
-                                submit,
-                                {L.body_x + (M.gutter - 14.0F) * 0.5F,
-                                 ry + (M.row_h - 14.0F) * 0.5F, 14.0F, 14.0F},
-                                {0.55F, 0.60F, 0.70F, 0.55F}, 3.0F, 1.0F,
-                                Canvas::id(0U, 0U, 1U + static_cast<std::uint32_t>(i)));
-                        }
-                    }
-
-                    void groups(const Submit &submit) const
-                    {
-                        for (int g = 0; g < 3; ++g)
-                        {
-                            int first = -1;
-                            int last = -1;
-                            for (int c = 0; c < 7; ++c)
-                                if (data[static_cast<std::size_t>(c)].group == g)
-                                {
-                                    if (first < 0)
-                                        first = c;
-                                    last = c;
-                                }
-                            if (first < 0)
-                                continue;
-                            float gx = L.body_x + M.gutter;
-                            for (int c = 0; c < first; ++c)
-                                gx += data[static_cast<std::size_t>(c)].width;
-                            float gw = 0.0F;
-                            for (int c = first; c <= last; ++c)
-                                gw += data[static_cast<std::size_t>(c)].width;
-                            const float l = std::max(gx, L.body_x + M.gutter);
-                            const float r = std::min(gx + gw, L.body_x1);
-                            if (r <= l)
-                                continue;
-                            canvas.shape(
-                                submit, {l, L.group_y, r - l, M.group_h}, C.group, 0.0F,
-                                Canvas::id(2U, 1U + static_cast<std::uint32_t>(first),
-                                           0U));
-                            const std::string_view label =
-                                group_names[static_cast<std::size_t>(g)];
-                            const float tw = canvas.text_width(label, 11.0F);
-                            canvas.glyph_run(
-                                submit, label, l + (r - l - tw) * 0.5F,
-                                L.group_y + M.group_h * 0.5F + 4.0F, 11.0F, C.dim, l, r,
-                                Canvas::id(3U, 1U + static_cast<std::uint32_t>(first),
-                                           0U));
-                        }
-                    }
-
-                    void header_checkbox(const Submit &submit) const
-                    {
-                        canvas.border(submit,
-                                      {L.body_x + (M.gutter - 14.0F) * 0.5F,
-                                       L.title_y + (M.header_h - 14.0F) * 0.5F, 14.0F,
-                                       14.0F},
-                                      {0.55F, 0.60F, 0.70F, 0.55F}, 3.0F, 1.0F,
-                                      Canvas::id(1U, 0U, 0U));
-                    }
-
-                    void separators(const Submit &submit) const
-                    {
-                        float sx = L.body_x + M.gutter + data[0].width;
-                        for (int c = 1; c < 7; ++c)
-                        {
-                            if (sx < L.body_x1)
-                            {
-                                canvas.shape(submit, {sx, L.title_y, 1.0F, M.header_h},
-                                             C.sep, 0.0F,
-                                             Canvas::id(0U, 0xFFFU, 0xFFFDU));
-                                canvas.shape(submit, {sx, L.body_y, 1.0F, L.body_h},
-                                             C.sep, 0.0F,
-                                             Canvas::id(0U, 0xFFFU, 0xFFFDU));
-                            }
-                            sx += data[static_cast<std::size_t>(c)].width;
-                        }
-                    }
-
-                    void scrollbars(const Submit &submit) const
-                    {
-                        const float content_h =
-                            static_cast<float>(row_count) * (M.row_h + M.row_gap) -
-                            M.row_gap;
-                        if (content_h > L.body_h)
-                        {
-                            const float tx = L.body_x + L.body_w + 2.0F;
-                            canvas.shape(submit, {tx, L.body_y, M.bar, L.body_h}, C.track,
-                                         M.bar * 0.5F, Canvas::id(0U, 9U, 0U));
-                            const float th =
-                                std::max(24.0F, L.body_h * L.body_h / content_h);
-                            canvas.shape(submit, {tx, L.body_y, M.bar, th}, C.accent,
-                                         M.bar * 0.5F, Canvas::id(1U, 9U, 0U));
-                        }
-                        if (L.content_w > L.body_w)
-                        {
-                            const float ty = L.body_y + L.body_h + 2.0F;
-                            canvas.shape(
-                                submit, {L.body_x, ty, L.body_w, M.bar}, C.track,
-                                M.bar * 0.5F,
-                                Canvas::id(0U, 0U,
-                                           static_cast<std::uint32_t>(visible) + 2U));
-                            const float tw =
-                                std::max(24.0F, L.body_w * L.body_w / L.content_w);
-                            canvas.shape(
-                                submit, {L.body_x, ty, tw, M.bar}, C.accent, M.bar * 0.5F,
-                                Canvas::id(1U, 0U,
-                                           static_cast<std::uint32_t>(visible) + 2U));
-                        }
-                    }
-
-                    void corner(const Submit &submit) const
-                    {
-                        canvas.shape(submit,
-                                     {L.body_x + L.body_w + 2.0F,
-                                      L.body_y + L.body_h + 2.0F, M.bar, M.bar},
-                                     C.panel, 2.0F, 0U);
-                    }
-                };
-
-                const ChromeRender chrome{canvas, L,           M,         C,
-                                          data,   group_names, row_count, visible};
-
-                // 顺序：页 → 行 → 分组/表头 → 每列(head + 全列 body) → chrome
-                chrome.page(submit);
-                chrome.rows(submit);
-                chrome.groups(submit);
-                chrome.header_checkbox(submit);
-
-                // 3) body 按列渲染（column-major）：一列 head + 该列所有 row 连续
-                template for (constexpr auto I : std::views::indices(7))
-                {
-                    const float x = column_x[I];
-                    const float w = data[I].width;
-                    if (x < L.body_x1 && x + w > L.body_x + M.gutter)
-                        std::get<I>(column_render_objects)
-                            .handle_cells(std::span<const cell>{cells[I]}, submit);
+                    canvas.shape(submit, {0.0F, 0.0F, canvas.view.w, canvas.view.h},
+                                 C.page, 0.0F, Canvas::id(0U, 0xFFFU, 0xFFFFU));
+                    canvas.shape(submit, {L.x0, L.y0, L.table_w, L.table_h}, C.panel,
+                                 M.radius, Canvas::id(0U, 0xFFFU, 0xFFFEU));
+                    canvas.border(submit, {L.x0, L.y0, L.table_w, L.table_h},
+                                  {1.0F, 1.0F, 1.0F, 0.08F}, M.radius, 1.0F,
+                                  Canvas::id(1U, 0xFFFU, 0xFFFEU));
                 }
 
-                chrome.separators(submit);
-                chrome.scrollbars(submit);
-                chrome.corner(submit);
+                // 2) 行级 chrome：隔行 row band + gutter checkbox
+                //    先铺行带，列体（5）再覆盖其上。
+                {
+                    for (std::size_t i = 0; i < std::min(row_count, visible); ++i)
+                    {
+                        const float ry =
+                            L.body_y + static_cast<float>(i) * (M.row_h + M.row_gap);
+                        if (ry + M.row_h > L.body_y + L.body_h)
+                            break;
+                        canvas.shape(submit, {L.body_x, ry, L.body_w, M.row_h},
+                                     (i % 2U) ? C.row1 : C.row0, 0.0F, 0U);
+                        canvas.border(
+                            submit,
+                            {L.body_x + (M.gutter - 14.0F) * 0.5F,
+                             ry + (M.row_h - 14.0F) * 0.5F, 14.0F, 14.0F},
+                            {0.55F, 0.60F, 0.70F, 0.55F}, 3.0F, 1.0F,
+                            Canvas::id(0U, 0U, 1U + static_cast<std::uint32_t>(i)));
+                    }
+                }
+
+                // 3) 列级 chrome：group band + 组名
+                //    组范围扫描 data[].group（公共数据），x/width 走列宽前缀和。
+                {
+                    for (int g = 0; g < 3; ++g)
+                    {
+                        int first = -1;
+                        int last = -1;
+                        for (int c = 0; c < 7; ++c)
+                            if (data[static_cast<std::size_t>(c)].group == g)
+                            {
+                                if (first < 0)
+                                    first = c;
+                                last = c;
+                            }
+                        if (first < 0)
+                            continue;
+                        float gx = L.body_x + M.gutter;
+                        for (int c = 0; c < first; ++c)
+                            gx += data[static_cast<std::size_t>(c)].width;
+                        float gw = 0.0F;
+                        for (int c = first; c <= last; ++c)
+                            gw += data[static_cast<std::size_t>(c)].width;
+                        const float l = std::max(gx, L.body_x + M.gutter);
+                        const float r = std::min(gx + gw, L.body_x1);
+                        if (r <= l)
+                            continue;
+                        canvas.shape(
+                            submit, {l, L.group_y, r - l, M.group_h}, C.group, 0.0F,
+                            Canvas::id(2U, 1U + static_cast<std::uint32_t>(first), 0U));
+                        const std::string_view label =
+                            group_names[static_cast<std::size_t>(g)];
+                        const float tw = canvas.text_width(label, 11.0F);
+                        canvas.glyph_run(
+                            submit, label, l + (r - l - tw) * 0.5F,
+                            L.group_y + M.group_h * 0.5F + 4.0F, 11.0F, C.dim, l, r,
+                            Canvas::id(3U, 1U + static_cast<std::uint32_t>(first), 0U));
+                    }
+                }
+
+                // 4) 列级 chrome：表头 gutter checkbox
+                {
+                    canvas.border(submit,
+                                  {L.body_x + (M.gutter - 14.0F) * 0.5F,
+                                   L.title_y + (M.header_h - 14.0F) * 0.5F, 14.0F, 14.0F},
+                                  {0.55F, 0.60F, 0.70F, 0.55F}, 3.0F, 1.0F,
+                                  Canvas::id(1U, 0U, 0U));
+                }
+
+                // 5) body 按列渲染（column-major）：一列 head + 该列所有 row 连续
+                //    每个 XXColumnRender 消费三层数据：
+                //      公共数据：data / column_x / cells / L / M / C
+                //      列数据  ：cells[I]（cell.data -> 真实 row_type 成员）
+                //                + data[I]（title / width / align / group）
+                //      公共算法：ColumnContext::draw_head / draw_body_bg /
+                //                draw_body_text（内部只调 canvas + submit）
+                {
+                    template for (constexpr auto I : std::views::indices(7))
+                    {
+                        const float x = column_x[I];
+                        const float w = data[I].width;
+                        if (x < L.body_x1 && x + w > L.body_x + M.gutter)
+                            std::get<I>(column_render_objects)
+                                .handle_cells(std::span<const cell>{cells[I]}, submit);
+                    }
+                }
+
+                // 6) 列分隔线：header 与 body 各一段
+                {
+                    float sx = L.body_x + M.gutter + data[0].width;
+                    for (int c = 1; c < 7; ++c)
+                    {
+                        if (sx < L.body_x1)
+                        {
+                            canvas.shape(submit, {sx, L.title_y, 1.0F, M.header_h}, C.sep,
+                                         0.0F, Canvas::id(0U, 0xFFFU, 0xFFFDU));
+                            canvas.shape(submit, {sx, L.body_y, 1.0F, L.body_h}, C.sep,
+                                         0.0F, Canvas::id(0U, 0xFFFU, 0xFFFDU));
+                        }
+                        sx += data[static_cast<std::size_t>(c)].width;
+                    }
+                }
+
+                // 7) 滚动条：右侧（行数）/ 底部（列宽）
+                {
+                    const float content_h =
+                        static_cast<float>(row_count) * (M.row_h + M.row_gap) - M.row_gap;
+                    if (content_h > L.body_h)
+                    {
+                        const float tx = L.body_x + L.body_w + 2.0F;
+                        canvas.shape(submit, {tx, L.body_y, M.bar, L.body_h}, C.track,
+                                     M.bar * 0.5F, Canvas::id(0U, 9U, 0U));
+                        const float th = std::max(24.0F, L.body_h * L.body_h / content_h);
+                        canvas.shape(submit, {tx, L.body_y, M.bar, th}, C.accent,
+                                     M.bar * 0.5F, Canvas::id(1U, 9U, 0U));
+                    }
+                    if (L.content_w > L.body_w)
+                    {
+                        const float ty = L.body_y + L.body_h + 2.0F;
+                        canvas.shape(
+                            submit, {L.body_x, ty, L.body_w, M.bar}, C.track,
+                            M.bar * 0.5F,
+                            Canvas::id(0U, 0U, static_cast<std::uint32_t>(visible) + 2U));
+                        const float tw =
+                            std::max(24.0F, L.body_w * L.body_w / L.content_w);
+                        canvas.shape(
+                            submit, {L.body_x, ty, tw, M.bar}, C.accent, M.bar * 0.5F,
+                            Canvas::id(1U, 0U, static_cast<std::uint32_t>(visible) + 2U));
+                    }
+                }
+
+                // 8) 右下角：盖住两条滚动条交汇处
+                {
+                    canvas.shape(submit,
+                                 {L.body_x + L.body_w + 2.0F, L.body_y + L.body_h + 2.0F,
+                                  M.bar, M.bar},
+                                 C.panel, 2.0F, 0U);
+                }
             }),
             method<"tick">([](auto &&self, ui_new::ScreenWidget *screen,
                               ui_new::Widget *owner, render_context &ctx) {}),
