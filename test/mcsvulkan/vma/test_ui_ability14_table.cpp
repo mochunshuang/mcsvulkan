@@ -11003,6 +11003,24 @@ namespace table_ui
                     pen += column_w[c];
                 }
 
+                // views 只把选中的列放进 columns；未选中的列不参与布局，
+                // 所以 column_w[col] == 0。固定算法仍会调用每一列，
+                // 函数内部用 is_selected 判断是否真正提交。
+                enum : std::uint32_t
+                {
+                    column_id = 0,
+                    column_name = 1,
+                    column_status = 2,
+                    column_size = 3,
+                    column_modified = 4,
+                    column_kind = 5,
+                    column_path = 6,
+                };
+                static constexpr auto is_selected =
+                    [](const auto &w, std::uint32_t column) {
+                        return w[column] > 0.0F;
+                    };
+
                 static constexpr auto status_color = [](Status s) -> glm::vec4 {
                     switch (s)
                     {
@@ -11086,13 +11104,16 @@ namespace table_ui
                              static_cast<std::size_t>(std::max(
                                  1.0F, (table_h - header_h) / row_h)));
 
+                // views 只决定 columns 和 column_w；
+                // 下面的固定算法始终存在，每个函数入口用 is_selected 判断。
                 // 公共渲染片段，仍然无捕获。
                 static constexpr auto header_render =
                     [](auto &submit, auto &view, const auto &x,
                        const auto &w, std::uint32_t col, float y0, int pass,
                        std::string_view title) {
-                        if (w[col] <= 0.0F)
+                        if (!is_selected(w, col))
                             return;
+                        // pass 0：背景 Shape；pass 1：标题 TexQuad。
                         if (pass == 0)
                             submit(ui_dao::sdf_shape(
                                 {x[col], y0, w[col], 36.0F}, view, 0.0F,
@@ -11107,8 +11128,9 @@ namespace table_ui
                        const auto &w, std::uint32_t col, float y0,
                        std::size_t rows, const auto &values,
                        glm::vec4 color, bool right, auto format) {
-                        if (w[col] <= 0.0F)
+                        if (!is_selected(w, col))
                             return;
+                        // 文本列：values[row] -> 对齐 -> TexQuad。
                         for (std::size_t r = 0; r < rows; ++r)
                         {
                             const std::string s = format(values[r]);
@@ -11145,7 +11167,7 @@ namespace table_ui
                     [](auto &&, auto &submit, auto &view, const auto &x,
                        const auto &w, const auto &status, float y0,
                        std::size_t rows) {
-                        if (w[2] <= 0.0F)
+                        if (!is_selected(w, column_status))
                             return;
                         for (std::size_t r = 0; r < rows; ++r)
                         {
@@ -11155,7 +11177,7 @@ namespace table_ui
                                 y0 + static_cast<float>(r) * 30.0F;
                             const auto c = status_color(status[r]);
                             submit(ui_dao::sdf_shape(
-                                {x[2] + 10.0F, y + 5.0F, pw, 20.0F}, view,
+                                {x[column_status] + 10.0F, y + 5.0F, pw, 20.0F}, view,
                                 10.0F, {c.r, c.g, c.b, 0.25F}));
                         }
                     },
@@ -11163,11 +11185,11 @@ namespace table_ui
                     [](auto &&, auto &submit, auto &view, const auto &x,
                        const auto &w, const auto &kind, float y0,
                        std::size_t rows) {
-                        if (w[5] <= 0.0F)
+                        if (!is_selected(w, column_kind))
                             return;
                         for (std::size_t r = 0; r < rows; ++r)
                             submit(ui_dao::sdf_shape(
-                                {x[5] + 10.0F,
+                                {x[column_kind] + 10.0F,
                                  y0 + static_cast<float>(r) * 30.0F + 11.0F,
                                  8.0F, 8.0F},
                                 view, 4.0F, kind_color(kind[r])));
@@ -11176,7 +11198,7 @@ namespace table_ui
                     [](auto &&, auto &submit, auto &view, const auto &x,
                        const auto &w, const auto &id, float y0,
                        std::size_t rows) {
-                        text_column(submit, view, x, w, 0, y0, rows, id,
+                        text_column(submit, view, x, w, column_id, y0, rows, id,
                                     {0.90F, 0.92F, 0.96F, 1.0F}, true,
                                     [](std::int64_t v) {
                                         return std::format("{}", v);
@@ -11186,7 +11208,7 @@ namespace table_ui
                     [](auto &&, auto &submit, auto &view, const auto &x,
                        const auto &w, const auto &name, float y0,
                        std::size_t rows) {
-                        text_column(submit, view, x, w, 1, y0, rows, name,
+                        text_column(submit, view, x, w, column_name, y0, rows, name,
                                     {0.90F, 0.92F, 0.96F, 1.0F}, false,
                                     [](const std::string &v) { return v; });
                     },
@@ -11194,15 +11216,15 @@ namespace table_ui
                     [](auto &&, auto &submit, auto &view, const auto &x,
                        const auto &w, const auto &status, float y0,
                        std::size_t rows) {
-                        if (w[2] <= 0.0F)
+                        if (!is_selected(w, column_status))
                             return;
                         for (std::size_t r = 0; r < rows; ++r)
                         {
                             const auto c = status_color(status[r]);
                             draw_text(
-                                submit, view, x[2],
-                                y0 + static_cast<float>(r) * 30.0F, w[2],
-                                30.0F, x[2] + 19.0F,
+                                submit, view, x[column_status],
+                                y0 + static_cast<float>(r) * 30.0F, w[column_status],
+                                30.0F, x[column_status] + 19.0F,
                                 std::string{status_name(status[r])}, 13.0F, c);
                         }
                     },
@@ -11210,7 +11232,7 @@ namespace table_ui
                     [](auto &&, auto &submit, auto &view, const auto &x,
                        const auto &w, const auto &size, float y0,
                        std::size_t rows) {
-                        text_column(submit, view, x, w, 3, y0, rows, size,
+                        text_column(submit, view, x, w, column_size, y0, rows, size,
                                     {0.90F, 0.92F, 0.96F, 1.0F}, true,
                                     [](std::int64_t v) {
                                         return std::format(
@@ -11222,7 +11244,7 @@ namespace table_ui
                     [](auto &&, auto &submit, auto &view, const auto &x,
                        const auto &w, const auto &modified, float y0,
                        std::size_t rows) {
-                        text_column(submit, view, x, w, 4, y0, rows, modified,
+                        text_column(submit, view, x, w, column_modified, y0, rows, modified,
                                     {0.90F, 0.92F, 0.96F, 1.0F}, false,
                                     [](const std::string &v) { return v; });
                     },
@@ -11230,12 +11252,12 @@ namespace table_ui
                     [](auto &&, auto &submit, auto &view, const auto &x,
                        const auto &w, const auto &kind, float y0,
                        std::size_t rows) {
-                        if (w[5] <= 0.0F)
+                        if (!is_selected(w, column_kind))
                             return;
                         for (std::size_t r = 0; r < rows; ++r)
-                            draw_text(submit, view, x[5],
+                            draw_text(submit, view, x[column_kind],
                                       y0 + static_cast<float>(r) * 30.0F,
-                                      w[5], 30.0F, x[5] + 28.0F,
+                                      w[column_kind], 30.0F, x[column_kind] + 28.0F,
                                       std::string{kind_name(kind[r])}, 14.0F,
                                       kind_color(kind[r]));
                     },
@@ -11243,53 +11265,56 @@ namespace table_ui
                     [](auto &&, auto &submit, auto &view, const auto &x,
                        const auto &w, const auto &path, float y0,
                        std::size_t rows) {
-                        text_column(submit, view, x, w, 6, y0, rows, path,
+                        text_column(submit, view, x, w, column_path, y0, rows, path,
                                     {0.62F, 0.68F, 0.78F, 1.0F}, false,
                                     [](const std::string &v) { return v; });
                     },
                     // id_header
                     [](auto &&, auto &submit, auto &view, const auto &x,
                        const auto &w, float y0, int pass) {
-                        header_render(submit, view, x, w, 0, y0, pass, "id");
+                        header_render(submit, view, x, w, column_id, y0, pass, "id");
                     },
                     // name_header
                     [](auto &&, auto &submit, auto &view, const auto &x,
                        const auto &w, float y0, int pass) {
-                        header_render(submit, view, x, w, 1, y0, pass, "name");
+                        header_render(submit, view, x, w, column_name, y0, pass, "name");
                     },
                     // status_header
                     [](auto &&, auto &submit, auto &view, const auto &x,
                        const auto &w, float y0, int pass) {
-                        header_render(submit, view, x, w, 2, y0, pass,
+                        header_render(submit, view, x, w, column_status, y0, pass,
                                       "status");
                     },
                     // size_header
                     [](auto &&, auto &submit, auto &view, const auto &x,
                        const auto &w, float y0, int pass) {
-                        header_render(submit, view, x, w, 3, y0, pass,
+                        header_render(submit, view, x, w, column_size, y0, pass,
                                       "size_bytes");
                     },
                     // modified_header
                     [](auto &&, auto &submit, auto &view, const auto &x,
                        const auto &w, float y0, int pass) {
-                        header_render(submit, view, x, w, 4, y0, pass,
+                        header_render(submit, view, x, w, column_modified, y0, pass,
                                       "modified_at");
                     },
                     // kind_header
                     [](auto &&, auto &submit, auto &view, const auto &x,
                        const auto &w, float y0, int pass) {
-                        header_render(submit, view, x, w, 5, y0, pass,
+                        header_render(submit, view, x, w, column_kind, y0, pass,
                                       "kind");
                     },
                     // path_header
                     [](auto &&, auto &submit, auto &view, const auto &x,
                        const auto &w, float y0, int pass) {
-                        header_render(submit, view, x, w, 6, y0, pass,
+                        header_render(submit, view, x, w, column_path, y0, pass,
                                       "path");
                     });
 
                 const float body_y = table_y + header_h;
 
+                // 图静态固定算法：
+                // Shape pass 先提交全部 Shape，Text pass 再提交全部 TexQuad。
+                // 每个 render function 自己判断是否被 views 选中。
                 // Shape 趟：9 个 Shape。
                 render_function.template invoke<"status_button">(
                     submit, dao_view, column_x, column_w, status, body_y,
