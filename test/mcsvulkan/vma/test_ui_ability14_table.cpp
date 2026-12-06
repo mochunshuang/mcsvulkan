@@ -32,6 +32,7 @@
 #include <memory_resource> // pmr 内存资源
 
 #include "../head.hpp"
+#include "../meta/soa_view.hpp"
 
 // IME 预编辑需要真正的 Win32 HWND（GLFWwindow* 不是 HWND）
 #define GLFW_EXPOSE_NATIVE_WIN32
@@ -10911,14 +10912,574 @@ namespace table_ui
             return {};
         };
 
-        auto resepose = parse_rows<row_type>(kBackendResponseJson);
+        auto parsed = parse_rows<row_type>(kBackendResponseJson);
+        auto storage =
+            std::make_shared<mcs::vulkan::table::soa_table<row_type>>();
+        storage->reserve(parsed.size());
+        for (auto &row : parsed)
+            storage->push_back(std::move(row));
 
         return make_aggregate<"table">(
             // widget part start
             field<"owner">(static_cast<ui_new::Widget *>(nullptr)),
-            method<"render">([](auto &&self, ui_new::ScreenWidget *screen,
-                                ui_new::Widget *owner,
-                                render_context &ctx) { self.owner = owner; }),
+            method<"render">([storage](auto &&self, ui_new::ScreenWidget *screen,
+                                       ui_new::Widget *owner,
+                                       render_context &ctx) {
+                self.owner = owner;
+
+                using namespace mcs::vulkan::table;
+                using namespace mcs::vulkan::table::ops_views;
+                using views_type = table_views<row_type>;
+                using ShapeOp = shader_data::Shape;
+                using GlyphOp = shader_data::TexQuad;
+
+                // 每 2 秒切一次 views 组合
+                static std::size_t phase = 0;
+                static auto last_switch = std::chrono::steady_clock::now();
+                const auto now = std::chrono::steady_clock::now();
+                if (now - last_switch >= std::chrono::seconds(2))
+                {
+                    phase = (phase + 1) % 6;
+                    last_switch = now;
+                }
+
+                // 原始 table -> views -> 子集
+                views_type view(*storage);
+                std::vector<std::uint32_t> columns;
+                std::string caption;
+                switch (phase)
+                {
+                case 0:
+                    columns = {0, 1, 2, 3, 4, 5, 6};
+                    caption = "all rows | 7 cols | no filter | no sort";
+                    break;
+                case 1:
+                {
+                    filter_eq<"status", Status> ready{Status::ready};
+                    sort_by<"size_bytes"> desc{false};
+                    run_views(view, ready, desc);
+                    columns = {0, 1, 2, 3};
+                    caption = "status == ready | 4 cols | size DESC";
+                    break;
+                }
+                case 2:
+                {
+                    filter_eq<"kind", Kind> png{Kind::png};
+                    sort_by<"name"> asc{true};
+                    run_views(view, png, asc);
+                    columns = {0, 1, 5, 6};
+                    caption = "kind == png | 4 cols | name ASC";
+                    break;
+                }
+                case 3:
+                {
+                    filter_between<"size_bytes"> range{20000, 60000};
+                    sort_by<"size_bytes"> desc{false};
+                    sort_by<"status"> status{true};
+                    run_views(view, range, desc, status);
+                    columns = {0, 3, 2};
+                    caption = "size 20K..60K | 3 cols | status ASC + size DESC";
+                    break;
+                }
+                case 4:
+                {
+                    filter_in<"status", Status::ready, Status::error> in;
+                    sort_by<"id"> desc{false};
+                    limit page{0, 4};
+                    run_views(view, in, desc, page);
+                    columns = {0, 1, 6};
+                    caption = "status in {ready,error} | 3 cols | id DESC | first 4";
+                    break;
+                }
+                case 5:
+                {
+                    filter_text_any_contains<"name", "path"> search{"a"};
+                    sort_by<"size_bytes"> asc{true};
+                    limit page{0, 3};
+                    run_views(view, search, asc, page);
+                    columns = {0, 1, 3};
+                    caption = "name/path contains 'a' | 3 cols | size ASC | first 3";
+                    break;
+                }
+                }
+
+                const auto [screen_w, screen_h] = screen->size();
+                const ui_dao::view dao_view{static_cast<float>(screen_w),
+                                             static_cast<float>(screen_h)};
+
+                struct Submit
+                {
+                    render_context *ctx{};
+                    void operator()(const ShapeOp &s) const
+                    {
+                        ctx->cmdBuilder->addInsteance(s);
+                    }
+                    void operator()(const GlyphOp &q) const
+                    {
+                        ctx->cmdBuilder->addInsteance(q);
+                    }
+                } submit{&ctx};
+
+                struct Rect
+                {
+                    float x{}, y{}, w{}, h{};
+                };
+
+                // 列 / 单元格共享文本度量，不重复实现 text_width / fit
+                struct TextMetrics
+                {
+                    float text_width(std::string_view s, float px) const
+                    {
+                        const auto &glyphs = uiAsciiGlyphs();
+                        float w = 0.0F;
+                        for (char ch : s)
+                        {
+                            const auto it = glyphs.find(static_cast<char32_t>(
+                                static_cast<unsigned char>(ch)));
+                            w += it == glyphs.end() ? px * 0.5F
+                                                    : it->second.advance * px;
+                        }
+                        return w;
+                    }
+
+                    std::string fit(std::string_view s, float maxw, float px) const
+                    {
+                        if (text_width(s, px) <= maxw)
+                            return std::string(s);
+
+                        const auto &glyphs = uiAsciiGlyphs();
+                        const auto advance_of = [&](char ch) {
+                            const auto it = glyphs.find(static_cast<char32_t>(
+                                static_cast<unsigned char>(ch)));
+                            return it == glyphs.end() ? px * 0.5F
+                                                      : it->second.advance * px;
+                        };
+                        const float dots = text_width("...", px);
+                        std::string out;
+                        out.reserve(s.size());
+                        float w = 0.0F;
+                        for (char ch : s)
+                        {
+                            const float adv = advance_of(ch);
+                            if (w + adv + dots > maxw)
+                                break;
+                            out += ch;
+                            w += adv;
+                        }
+                        if (!out.empty())
+                            out += "...";
+                        return out;
+                    }
+                };
+
+                // 单元格：只负责内容，不负责背景和网格线
+                struct CellCanvas : TextMetrics
+                {
+                    ui_dao::view view;
+                    const Submit &submit;
+                    Rect r{};
+                    bool right{};
+
+                    CellCanvas(ui_dao::view v, const Submit &s, Rect rect,
+                               bool rgt)
+                        : view(v), submit(s), r(rect), right(rgt)
+                    {
+                    }
+
+                    void pill(std::string_view s, float px, glm::vec4 color) const
+                    {
+                        const float w = this->text_width(s, px) + 18.0F;
+                        submit(ui_dao::sdf_shape(
+                            {r.x + 10.0F, r.y + (r.h - 20.0F) * 0.5F, w, 20.0F},
+                            view, 10.0F,
+                            {color.r, color.g, color.b, 0.22F}));
+                    }
+
+                    void dot(glm::vec4 color) const
+                    {
+                        submit(ui_dao::sdf_shape(
+                            {r.x + 10.0F, r.y + (r.h - 8.0F) * 0.5F, 8.0F, 8.0F},
+                            view, 4.0F, color));
+                    }
+
+                    void text(std::string_view s, float px, glm::vec4 color) const
+                    {
+                        const float w = this->text_width(s, px);
+                        const float x =
+                            right ? r.x + r.w - 10.0F - w : r.x + 10.0F;
+                        text_at(s, x, px, color);
+                    }
+
+                    void text_at(std::string_view s, float x, float px,
+                                 glm::vec4 color) const
+                    {
+                        const auto &glyphs = uiAsciiGlyphs();
+                        const float baseline = r.y + r.h * 0.5F + 5.0F;
+                        float pen = x;
+                        for (char ch : s)
+                        {
+                            if (pen > r.x + r.w)
+                                break;
+                            const auto it = glyphs.find(static_cast<char32_t>(
+                                static_cast<unsigned char>(ch)));
+                            if (it == glyphs.end())
+                            {
+                                pen += px * 0.5F;
+                                continue;
+                            }
+                            const text_glyph &g = it->second;
+                            const float ydir = g.yDown ? 1.0F : -1.0F;
+                            float left = pen + g.plane.x * px;
+                            float right_px = pen + g.plane.z * px;
+                            float top = baseline + ydir * g.plane.y * px;
+                            float bottom = baseline + ydir * g.plane.w * px;
+                            Rect g_r{left, top, right_px - left, bottom - top};
+                            UvTransform uv{};
+                            uv.scale = {g.uv.z - g.uv.x, g.uv.w - g.uv.y};
+                            uv.offset = {g.uv.x, g.uv.y};
+                            if (g_r.x < r.x)
+                            {
+                                const float d = (r.x - g_r.x) / g_r.w;
+                                uv.offset.x += d * uv.scale.x;
+                                uv.scale.x *= (1.0F - d);
+                                g_r.w -= r.x - g_r.x;
+                                g_r.x = r.x;
+                            }
+                            if (g_r.x + g_r.w > r.x + r.w)
+                            {
+                                const float d =
+                                    (r.x + r.w - g_r.x) / g_r.w;
+                                uv.scale.x *= d;
+                                g_r.w = r.x + r.w - g_r.x;
+                            }
+                            if (g_r.w > 0.0F && g_r.h > 0.0F)
+                                submit(ui_dao::glyph_quad(
+                                    {g_r.x, g_r.y, g_r.w, g_r.h}, view, g.tex,
+                                    g.samp, g.shaderFont, g.pxRange, color, uv));
+                            pen += g.advance * px;
+                        }
+                    }
+                };
+
+                // 列：持有这一列自己的输入（列号、x、宽、对齐），
+                // 提供 header/cell 两个 CellCanvas。
+                struct ColumnCanvas
+                {
+                    ui_dao::view view;
+                    const Submit &submit;
+                    std::uint32_t col{};
+                    float x{}, w{};
+                    bool right{};
+
+                    ColumnCanvas(ui_dao::view v, const Submit &s, std::uint32_t c,
+                                 float xx, float ww, bool rgt)
+                        : view(v), submit(s), col(c), x(xx), w(ww), right(rgt)
+                    {
+                    }
+
+                    CellCanvas header(float y, float h) const
+                    {
+                        return {view, submit, {x, y, w, h}, false};
+                    }
+                    CellCanvas cell(float y, float h) const
+                    {
+                        return {view, submit, {x, y, w, h}, right};
+                    }
+                };
+
+                const float margin = 48.0F;
+                const float table_x = margin;
+                const float table_y = 86.0F;
+                const float header_h = 36.0F;
+                const float row_h = 30.0F;
+                const float table_w = std::min(
+                    static_cast<float>(screen_w) - 2.0F * margin, 1500.0F);
+                const std::array<float, 7> base_width{64.0F, 200.0F, 100.0F,
+                                                      100.0F, 190.0F, 90.0F,
+                                                      300.0F};
+                float total_w = 0.0F;
+                for (auto c : columns)
+                    total_w += base_width[c];
+                const float scale =
+                    total_w > 0.0F ? std::min(1.0F, table_w / total_w) : 1.0F;
+                const float grid_w = total_w * scale;
+                const std::size_t max_rows = std::max<std::size_t>(
+                    1, static_cast<std::size_t>(
+                           (static_cast<float>(screen_h) - table_y - header_h -
+                            margin) /
+                           row_h));
+                const std::size_t rows = std::min(view.size(), max_rows);
+
+                auto status_color = [](Status s) -> glm::vec4 {
+                    switch (s)
+                    {
+                    case Status::ready: return {0.30F, 0.72F, 0.48F, 1.0F};
+                    case Status::busy: return {0.88F, 0.66F, 0.26F, 1.0F};
+                    case Status::error: return {0.88F, 0.35F, 0.32F, 1.0F};
+                    }
+                    return {0.6F, 0.6F, 0.6F, 1.0F};
+                };
+                auto kind_color = [](Kind k) -> glm::vec4 {
+                    switch (k)
+                    {
+                    case Kind::gltf: return {0.42F, 0.72F, 0.98F, 1.0F};
+                    case Kind::png: return {0.95F, 0.72F, 0.38F, 1.0F};
+                    case Kind::bin: return {0.70F, 0.55F, 0.95F, 1.0F};
+                    case Kind::json: return {0.45F, 0.85F, 0.62F, 1.0F};
+                    }
+                    return {0.7F, 0.7F, 0.7F, 1.0F};
+                };
+
+                auto add_shape = [&](Rect r, glm::vec4 color, float radius) {
+                    if (r.w <= 0.0F || r.h <= 0.0F)
+                        return;
+                    submit(ui_dao::sdf_shape({r.x, r.y, r.w, r.h}, dao_view,
+                                             radius, color));
+                };
+                auto add_border = [&](Rect r, glm::vec4 color, float radius,
+                                      float width) {
+                    if (r.w <= 0.0F || r.h <= 0.0F)
+                        return;
+                    submit(ui_dao::shape_border({r.x, r.y, r.w, r.h}, dao_view,
+                                                radius, color, width));
+                };
+
+                // 每个渲染列一个类型擦除的 RenderItem，排序键是 (z, program)：
+                //   z       = 绘制层（背景 < 网格 < button < text）
+                //   program = 合批键（Shape / TexQuad 的 shader program id）
+                // 同一 z 的 item 约定互不遮挡；列之间天然不遮挡，所以可以
+                // 跨列按 z + program 排序，而不是给每一列建依赖 DAG。
+                constexpr auto shape_program =
+                    shader_data::program_value<ShapeOp>();
+                constexpr auto text_program =
+                    shader_data::program_value<GlyphOp>();
+                constexpr int z_background = 0;
+                constexpr int z_grid = 1;
+                constexpr int z_button = 2;
+                constexpr int z_text = 3;
+
+                struct RenderItem
+                {
+                    int z{};
+                    std::uint32_t program{};
+                    std::function<void()> draw;
+                };
+                std::vector<RenderItem> items;
+                auto add_item = [&](int z, std::uint32_t program,
+                                    auto &&draw) {
+                    items.push_back({z, program,
+                                     std::function<void()>(
+                                         std::forward<decltype(draw)>(draw))});
+                };
+
+                // z0：页面/面板/外框 + 按列铺表头背景和行带
+                add_item(z_background, shape_program, [&] {
+                    add_shape({0.0F, 0.0F, static_cast<float>(screen_w),
+                               static_cast<float>(screen_h)},
+                              {0.055F, 0.06F, 0.075F, 1.0F}, 0.0F);
+                    add_shape({table_x - 1.0F, table_y - 1.0F, grid_w + 2.0F,
+                               header_h + static_cast<float>(rows) * row_h + 2.0F},
+                              {0.09F, 0.10F, 0.13F, 1.0F}, 8.0F);
+                    add_border({table_x - 1.0F, table_y - 1.0F, grid_w + 2.0F,
+                                header_h + static_cast<float>(rows) * row_h + 2.0F},
+                               {1.0F, 1.0F, 1.0F, 0.08F}, 8.0F, 1.0F);
+
+                    float bx = table_x;
+                    for (auto col : columns)
+                    {
+                        const float w = base_width[col] * scale;
+                        add_shape({bx, table_y, w, header_h},
+                                  {0.14F, 0.16F, 0.20F, 1.0F}, 0.0F);
+                        for (std::size_t r = 0; r < rows; ++r)
+                            add_shape({bx, table_y + header_h +
+                                               static_cast<float>(r) * row_h,
+                                       w, row_h},
+                                      (r % 2U)
+                                          ? glm::vec4{0.075F, 0.085F, 0.105F, 1.0F}
+                                          : glm::vec4{0.065F, 0.075F, 0.095F, 1.0F},
+                                      0.0F);
+                        bx += w;
+                    }
+                });
+
+                // z1：单元格的线（竖线 + 横线）
+                add_item(z_grid, shape_program, [&] {
+                    float gx = table_x;
+                    for (auto col : columns)
+                    {
+                        const float w = base_width[col] * scale;
+                        add_shape({gx + w - 1.0F, table_y, 1.0F,
+                                   header_h + static_cast<float>(rows) * row_h},
+                                  {1.0F, 1.0F, 1.0F, 0.05F}, 0.0F);
+                        gx += w;
+                    }
+                    for (std::size_t r = 0; r <= rows; ++r)
+                        add_shape({table_x,
+                                   table_y + header_h +
+                                       static_cast<float>(r) * row_h - 1.0F,
+                                   grid_w, 1.0F},
+                                  {1.0F, 1.0F, 1.0F, 0.045F}, 0.0F);
+                });
+
+                // z3：标题文字
+                std::string title = std::format(
+                    "[phase {}]  {}  |  rows={}  cols={}  |  switch every 2s",
+                    phase, caption, rows, columns.size());
+                add_item(z_text, text_program, [&, title = std::move(title)] {
+                    CellCanvas title_cell{dao_view, submit,
+                                          {table_x, 34.0F, grid_w, 40.0F},
+                                          false};
+                    title_cell.text_at(title, table_x, 18.0F,
+                                       {0.92F, 0.94F, 0.98F, 1.0F});
+                });
+
+                // z2：每列的 button；z3：每列的 text。
+                // 同一 z 内按 program 合批，跨列连续。
+                float col_x = table_x;
+                for (auto col : columns)
+                {
+                    const float w = base_width[col] * scale;
+                    const bool right = col == 0 || col == 3;
+
+                    if (col == 2)
+                        add_item(z_button, shape_program, [&, col, col_x, w] {
+                            ColumnCanvas cc{dao_view, submit, col, col_x, w,
+                                            false};
+                            const bool ok = view.with_column(col, [&](auto c) {
+                                using T = std::remove_cvref_t<decltype(c[0])>;
+                                if constexpr (std::is_same_v<T, Status>)
+                                    for (std::size_t r = 0; r < rows; ++r)
+                                        cc.cell(table_y + header_h +
+                                                    static_cast<float>(r) * row_h,
+                                                row_h)
+                                            .pill(status_name(c[r]), 13.0F,
+                                                  status_color(c[r]));
+                            });
+                            (void)ok;
+                        });
+                    else if (col == 5)
+                        add_item(z_button, shape_program, [&, col, col_x, w] {
+                            ColumnCanvas cc{dao_view, submit, col, col_x, w,
+                                            false};
+                            const bool ok = view.with_column(col, [&](auto c) {
+                                using T = std::remove_cvref_t<decltype(c[0])>;
+                                if constexpr (std::is_same_v<T, Kind>)
+                                    for (std::size_t r = 0; r < rows; ++r)
+                                        cc.cell(table_y + header_h +
+                                                    static_cast<float>(r) * row_h,
+                                                row_h)
+                                            .dot(kind_color(c[r]));
+                            });
+                            (void)ok;
+                        });
+
+                    add_item(z_text, text_program,
+                             [&, col, col_x, w, right] {
+                                 ColumnCanvas cc{dao_view, submit, col, col_x, w,
+                                                 right};
+                                 const std::string header{
+                                     views_type::column_name(col)};
+                                 CellCanvas hc = cc.header(table_y, header_h);
+                                 hc.text(hc.fit(header, w - 20.0F, 14.0F),
+                                         14.0F,
+                                         {0.78F, 0.82F, 0.90F, 1.0F});
+
+                                 const bool ok =
+                                     view.with_column(col, [&](auto c) {
+                                         using T = std::remove_cvref_t<
+                                             decltype(c[0])>;
+                                         for (std::size_t r = 0; r < rows; ++r)
+                                         {
+                                             CellCanvas cell =
+                                                 cc.cell(table_y + header_h +
+                                                             static_cast<float>(r) *
+                                                                 row_h,
+                                                         row_h);
+                                             if constexpr (std::is_same_v<T, Status>)
+                                             {
+                                                 cell.text_at(
+                                                     std::string{
+                                                         status_name(c[r])},
+                                                     cell.r.x + 19.0F, 13.0F,
+                                                     status_color(c[r]));
+                                             }
+                                             else if constexpr (std::is_same_v<T, Kind>)
+                                             {
+                                                 cell.text_at(
+                                                     std::string{kind_name(c[r])},
+                                                     cell.r.x + 28.0F, 14.0F,
+                                                     kind_color(c[r]));
+                                             }
+                                             else if constexpr (std::is_same_v<T, std::string>)
+                                             {
+                                                 const glm::vec4 color =
+                                                     (col == 6)
+                                                         ? glm::vec4{0.62F, 0.68F,
+                                                                     0.78F, 1.0F}
+                                                         : glm::vec4{0.90F, 0.92F,
+                                                                     0.96F, 1.0F};
+                                                 cell.text(
+                                                     cell.fit(c[r], w - 20.0F,
+                                                              14.0F),
+                                                     14.0F, color);
+                                             }
+                                             else
+                                             {
+                                                 const std::string s =
+                                                     (col == 3)
+                                                         ? std::format(
+                                                               "{:.1f} KB",
+                                                               static_cast<double>(
+                                                                   c[r]) /
+                                                                   1024.0)
+                                                         : std::format("{}",
+                                                                       c[r]);
+                                                 cell.text(
+                                                     cell.fit(s, w - 20.0F,
+                                                              14.0F),
+                                                     14.0F,
+                                                     {0.90F, 0.92F, 0.96F,
+                                                      1.0F});
+                                             }
+                                         }
+                                     });
+                                 (void)ok;
+                             });
+                    col_x += w;
+                }
+
+                // 只需 (z, program) 稳定排序：同 z 内连续同 program 合批，
+                // 不同 z 保证 button 在 text 之前。
+                std::ranges::stable_sort(
+                    items, [](const RenderItem &a, const RenderItem &b) {
+                        if (a.z != b.z)
+                            return a.z < b.z;
+                        return a.program < b.program;
+                    });
+
+                std::size_t draw_calls = 0;
+                std::uint32_t last_program = ~0U;
+                for (const auto &item : items)
+                {
+                    item.draw();
+                    if (item.program != last_program)
+                    {
+                        last_program = item.program;
+                        ++draw_calls;
+                    }
+                }
+                assert(draw_calls <= 3);
+                static std::size_t reported_phase = ~std::size_t{0};
+                if (phase != reported_phase)
+                {
+                    reported_phase = phase;
+                    std::println(
+                        "[table] phase={} logical_cols={} render_items={} draws={}",
+                        phase, columns.size(), items.size(), draw_calls);
+                }
+
+
+            }),
             method<"tick">([](auto &&self, ui_new::ScreenWidget *screen,
                               ui_new::Widget *owner, render_context &ctx) {}),
             // widget part end
