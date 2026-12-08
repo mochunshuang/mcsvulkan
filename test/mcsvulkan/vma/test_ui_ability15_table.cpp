@@ -3627,7 +3627,8 @@ constexpr auto initPipeline(auto &hardwareCtx, auto &descriptorCtx)
     std::array<mcs::vulkan::memory::auto_map_buffer, MAX_FRAMES_IN_FLIGHT> pickingFrames;
     for (auto &pf : pickingFrames)
     {
-        constexpr auto BUFFER_SIZE = sizeof(shader_data::hover_data); // 16B = 一个 4×u32 texel
+        constexpr auto BUFFER_SIZE =
+            sizeof(shader_data::hover_data); // 16B = 一个 4×u32 texel
         pf = mcs::vulkan::memory::auto_map_buffer(
             mcs::vulkan::memory::create_simple_buffer(
                 device,
@@ -10766,33 +10767,25 @@ namespace table_ui
 {
 
     // ═══════════════════════════════════════════════════════════════════════
-    // hover_data 的语义：只有 CPU 知道，也只有 CPU 解释。
-    //   x = 命中种类（哪一层），0 = 无命中（零值即 none）
-    //   y = 物理行下标
-    //   z = 物理列下标
-    //   w = 对象池下标（派发入口，由 Canvas/DrawImpl 统一盖章）
+    // hover_data 的解释：三个数字，没有枚举。
+    //   x = element —— 该单元里的第几个元素，就是 render_function 里
+    //                  [column, element] 的第二个下标（源码里 // [2,0] // [2,1] 那两个数）。
+    //                  0xFFFFFFFF = 单元本身（面板 / 表头底 / 单元格底）。
+    //   y = row     —— 物理行；0xFFFFFFFF = 没有行（面板 / 表头）。
+    //   z = column  —— 物理列；0xFFFFFFFF = 没有列（面板）。
+    //   w = object  —— 对象池下标（派发入口）。
+    // 解释权在 CPU：这三个数怎么读，由写 [column, element] 的人决定。
     // 着色器对这四个字一个字节的解释都没有，只做 outPicking = inst.hover。
     // ═══════════════════════════════════════════════════════════════════════
-    enum class hover_kind : std::uint32_t
-    {
-        none = 0,
-        panel = 1,
-        header = 2,
-        cell_bg = 3,
-        cell_text = 4,
-        status_pill = 5,
-        kind_dot = 6,
-    };
-
     inline constexpr std::uint32_t hover_no_index = 0xFFFFFFFFu;
 
     struct hover_pick
     {
-        static constexpr hover_data make(hover_kind kind, std::uint32_t row,
+        static constexpr hover_data make(std::uint32_t element, std::uint32_t row,
                                          std::uint32_t column,
                                          std::uint32_t object) noexcept
         {
-            return {static_cast<std::uint32_t>(kind), row, column, object};
+            return {element, row, column, object};
         }
     };
 
@@ -10892,6 +10885,7 @@ namespace table_ui
                     phase = (phase + 1) % 6;
                     last_switch = now;
                 }
+                phase = 0;
 
                 // 原始 table -> views -> 子集
                 views_type view(*storage);
@@ -10973,16 +10967,15 @@ namespace table_ui
                 const auto [screen_w, screen_h] = screen->size();
                 const ui_dao::view dao_view{static_cast<float>(screen_w),
                                             static_cast<float>(screen_h)};
-                submit(ui_dao::sdf_shape(
-                    {table_x, table_y, table_w, table_h}, dao_view, 8.0F,
-                    {0.09F, 0.10F, 0.13F, 1.0F}, {},
-                    0.0F, 0.0F, 1.0F,
-                    hover_pick::make(hover_kind::panel, hover_no_index,
-                                     hover_no_index, object)));
+                submit(ui_dao::sdf_shape({table_x, table_y, table_w, table_h}, dao_view,
+                                         8.0F, {0.09F, 0.10F, 0.13F, 1.0F}, {}, 0.0F,
+                                         0.0F, 1.0F,
+                                         hover_pick::make(hover_no_index, hover_no_index,
+                                                          hover_no_index, object)));
 
                 // 列布局一次算全部；[0,0] [2,0] [2,1] 都从这里取。
-                const std::array<float, 7> base_width{
-                    64.0F, 200.0F, 100.0F, 100.0F, 190.0F, 90.0F, 300.0F};
+                const std::array<float, 7> base_width{64.0F,  200.0F, 100.0F, 100.0F,
+                                                      190.0F, 90.0F,  300.0F};
                 float total_w = 0.0F;
                 for (auto c : columns)
                     total_w += base_width[c];
@@ -11012,10 +11005,10 @@ namespace table_ui
                     column_kind = 5,
                     column_path = 6,
                 };
-                static constexpr auto is_selected =
-                    [](const auto &w, std::uint32_t column) {
-                        return w[column] > 0.0F;
-                    };
+                static constexpr auto is_selected = [](const auto &w,
+                                                       std::uint32_t column) {
+                    return w[column] > 0.0F;
+                };
 
                 static constexpr auto status_color = [](Status s) -> glm::vec4 {
                     switch (s)
@@ -11043,62 +11036,57 @@ namespace table_ui
                     }
                     return {0.70F, 0.70F, 0.70F, 1.0F};
                 };
-                static constexpr auto text_width = [](std::string_view s,
-                                                       float px) {
+                static constexpr auto text_width = [](std::string_view s, float px) {
                     const auto &glyphs = uiAsciiGlyphs();
                     float out = 0.0F;
                     for (char ch : s)
                     {
-                        const auto it = glyphs.find(static_cast<char32_t>(
-                            static_cast<unsigned char>(ch)));
-                        out += it == glyphs.end()
-                                   ? px * 0.5F
-                                   : it->second.advance * px;
+                        const auto it = glyphs.find(
+                            static_cast<char32_t>(static_cast<unsigned char>(ch)));
+                        out += it == glyphs.end() ? px * 0.5F : it->second.advance * px;
                     }
                     return out;
                 };
-                static constexpr auto draw_text =
-                    [](auto &submit, auto &view, float cx, float cy, float cw,
-                       float ch, float x0, std::string_view s, float px,
-                       glm::vec4 color, hover_data hover) {
-                        const auto &glyphs = uiAsciiGlyphs();
-                        const float baseline = cy + ch * 0.5F + 5.0F;
-                        float pen = x0;
-                        for (char ch2 : s)
+                static constexpr auto draw_text = [](auto &submit, auto &view, float cx,
+                                                     float cy, float cw, float ch,
+                                                     float x0, std::string_view s,
+                                                     float px, glm::vec4 color,
+                                                     hover_data hover) {
+                    const auto &glyphs = uiAsciiGlyphs();
+                    const float baseline = cy + ch * 0.5F + 5.0F;
+                    float pen = x0;
+                    for (char ch2 : s)
+                    {
+                        if (pen > cx + cw)
+                            break;
+                        const auto it = glyphs.find(
+                            static_cast<char32_t>(static_cast<unsigned char>(ch2)));
+                        if (it == glyphs.end())
                         {
-                            if (pen > cx + cw)
-                                break;
-                            const auto it = glyphs.find(static_cast<char32_t>(
-                                static_cast<unsigned char>(ch2)));
-                            if (it == glyphs.end())
-                            {
-                                pen += px * 0.5F;
-                                continue;
-                            }
-                            const text_glyph &g = it->second;
-                            const float ydir = g.yDown ? 1.0F : -1.0F;
-                            const float left = pen + g.plane.x * px;
-                            const float right = pen + g.plane.z * px;
-                            const float top = baseline + ydir * g.plane.y * px;
-                            const float bottom =
-                                baseline + ydir * g.plane.w * px;
-                            UvTransform uv{};
-                            uv.scale = {g.uv.z - g.uv.x, g.uv.w - g.uv.y};
-                            uv.offset = {g.uv.x, g.uv.y};
-                            submit(ui_dao::glyph_quad(
-                                {left, top, right - left, bottom - top},
-                                view, g.tex, g.samp, g.shaderFont, g.pxRange,
-                                color, uv, hover));
-                            pen += g.advance * px;
+                            pen += px * 0.5F;
+                            continue;
                         }
-                    };
+                        const text_glyph &g = it->second;
+                        const float ydir = g.yDown ? 1.0F : -1.0F;
+                        const float left = pen + g.plane.x * px;
+                        const float right = pen + g.plane.z * px;
+                        const float top = baseline + ydir * g.plane.y * px;
+                        const float bottom = baseline + ydir * g.plane.w * px;
+                        UvTransform uv{};
+                        uv.scale = {g.uv.z - g.uv.x, g.uv.w - g.uv.y};
+                        uv.offset = {g.uv.x, g.uv.y};
+                        submit(ui_dao::glyph_quad({left, top, right - left, bottom - top},
+                                                  view, g.tex, g.samp, g.shaderFont,
+                                                  g.pxRange, color, uv, hover));
+                        pen += g.advance * px;
+                    }
+                };
 
                 const float header_h = 36.0F;
                 const float row_h = 30.0F;
                 const std::size_t visible_rows =
-                    std::min(view.size(),
-                             static_cast<std::size_t>(std::max(
-                                 1.0F, (table_h - header_h) / row_h)));
+                    std::min(view.size(), static_cast<std::size_t>(std::max(
+                                              1.0F, (table_h - header_h) / row_h)));
 
                 // ABI v15：可见行 -> 物理行。hover_data.y 永远放物理行，
                 // 于是排序 / 过滤 / phase 切换都不会让像素里的身份指错数据。
@@ -11111,29 +11099,30 @@ namespace table_ui
                 // 下面的固定算法始终存在，每个函数入口用 is_selected 判断。
                 // 公共渲染片段，仍然无捕获。
                 static constexpr auto header_render =
-                    [](auto &submit, auto &view, const auto &x,
-                       const auto &w, std::uint32_t col, float y0, int pass,
-                       std::string_view title) {
+                    [](auto &submit, auto &view, const auto &x, const auto &w,
+                       std::uint32_t col, float y0, int pass, std::string_view title) {
                         if (!is_selected(w, col))
                             return;
-                        const hover_data hover = hover_pick::make(
-                            hover_kind::header, hover_no_index, col, submit.object);
+                        // pass 0 = 底色，pass 1 = 标题文字：这是两个不同的 part，
+                        // 不能共用一个 hover，否则表头文字会被报成 background。
+                        // element 就是 pass：0 = 底色，1 = 标题文字（对应 [col,0] / [col,1]）。
+                        const hover_data hover =
+                            hover_pick::make(static_cast<std::uint32_t>(pass),
+                                             hover_no_index, col, submit.object);
                         // pass 0：背景 Shape；pass 1：标题 TexQuad。
                         if (pass == 0)
-                            submit(ui_dao::sdf_shape(
-                                {x[col], y0, w[col], 36.0F}, view, 0.0F,
-                                {0.14F, 0.16F, 0.20F, 1.0F}, {}, 0.0F, 0.0F,
-                                1.0F, hover));
+                            submit(ui_dao::sdf_shape({x[col], y0, w[col], 36.0F}, view,
+                                                     0.0F, {0.14F, 0.16F, 0.20F, 1.0F},
+                                                     {}, 0.0F, 0.0F, 1.0F, hover));
                         else
-                            draw_text(submit, view, x[col], y0, w[col],
-                                      36.0F, x[col] + 10.0F, title, 14.0F,
+                            draw_text(submit, view, x[col], y0, w[col], 36.0F,
+                                      x[col] + 10.0F, title, 14.0F,
                                       {0.78F, 0.82F, 0.90F, 1.0F}, hover);
                     };
                 static constexpr auto text_column =
-                    [](auto &submit, auto &view, const auto &x,
-                       const auto &w, std::uint32_t col, float y0,
-                       std::size_t rows, const auto &values,
-                       glm::vec4 color, bool right, auto format) {
+                    [](auto &submit, auto &view, const auto &x, const auto &w,
+                       std::uint32_t col, float y0, std::size_t rows, const auto &values,
+                       glm::vec4 color, bool right, auto format, std::uint32_t element) {
                         if (!is_selected(w, col))
                             return;
                         // 文本列：values[row] -> 对齐 -> TexQuad。
@@ -11142,191 +11131,165 @@ namespace table_ui
                             const std::string s = format(values[r]);
                             const float tw = text_width(s, 14.0F);
                             const float tx =
-                                right ? x[col] + w[col] - 10.0F - tw
-                                      : x[col] + 10.0F;
-                            // CPU 定义的身份：行 = 物理行（view.key），列 = 物理列。
+                                right ? x[col] + w[col] - 10.0F - tw : x[col] + 10.0F;
+                            // 三个数字：element 由调用点给（就是 [col, element] 的第二个下标），
+                            // row = 物理行，column = 物理列。
                             const hover_data hover = hover_pick::make(
-                                hover_kind::cell_text, submit.row_of(r), col,
-                                submit.object);                            draw_text(submit, view, x[col],
-                                      y0 + static_cast<float>(r) * 30.0F,
-                                      w[col], 30.0F, tx, s, 14.0F, color, hover);
+                                element, submit.row_of(r), col, submit.object);
+                            draw_text(submit, view, x[col],
+                                      y0 + static_cast<float>(r) * 30.0F, w[col], 30.0F,
+                                      tx, s, 14.0F, color, hover);
                         }
                     };
 
                 // render_function 只在 render 内部定义和使用。
-                auto render_function = make_aggregate<
-                    "render_function",
-                    "status_button",
-                    "kind_button",
-                    "id_text",
-                    "name_text",
-                    "status_text",
-                    "size_text",
-                    "modified_text",
-                    "kind_text",
-                    "path_text",
-                    "id_header",
-                    "name_header",
-                    "status_header",
-                    "size_header",
-                    "modified_header",
-                    "kind_header",
-                    "path_header">(
+                static constexpr auto render_function = make_aggregate<
+                    "render_function", "status_button", "kind_button", "id_text",
+                    "name_text", "status_text", "size_text", "modified_text", "kind_text",
+                    "path_text", "id_header", "name_header", "status_header",
+                    "size_header", "modified_header", "kind_header", "path_header">(
                     // [2,0]
-                    [](auto &&, auto &submit, auto &view, const auto &x,
-                       const auto &w, const auto &status, float y0,
-                       std::size_t rows) {
+                    [](auto &&, auto &submit, auto &view, const auto &x, const auto &w,
+                       const auto &status, float y0, std::size_t rows) {
                         if (!is_selected(w, column_status))
                             return;
                         for (std::size_t r = 0; r < rows; ++r)
                         {
                             const std::string s{status_name(status[r])};
                             const float pw = text_width(s, 13.0F) + 18.0F;
-                            const float y =
-                                y0 + static_cast<float>(r) * 30.0F;
+                            const float y = y0 + static_cast<float>(r) * 30.0F;
                             const auto c = status_color(status[r]);
                             submit(ui_dao::sdf_shape(
                                 {x[column_status] + 10.0F, y + 5.0F, pw, 20.0F}, view,
                                 10.0F, {c.r, c.g, c.b, 0.25F}, {}, 0.0F, 0.0F, 1.0F,
-                                hover_pick::make(hover_kind::status_pill,
-                                                 submit.row_of(r), column_status,
+                                hover_pick::make(0, submit.row_of(r), column_status,
                                                  submit.object)));
                         }
                     },
                     // [5,0]
-                    [](auto &&, auto &submit, auto &view, const auto &x,
-                       const auto &w, const auto &kind, float y0,
-                       std::size_t rows) {
+                    [](auto &&, auto &submit, auto &view, const auto &x, const auto &w,
+                       const auto &kind, float y0, std::size_t rows) {
                         if (!is_selected(w, column_kind))
                             return;
                         for (std::size_t r = 0; r < rows; ++r)
                             submit(ui_dao::sdf_shape(
                                 {x[column_kind] + 10.0F,
-                                 y0 + static_cast<float>(r) * 30.0F + 11.0F,
-                                 8.0F, 8.0F},
+                                 y0 + static_cast<float>(r) * 30.0F + 11.0F, 8.0F, 8.0F},
                                 view, 4.0F, kind_color(kind[r]), {}, 0.0F, 0.0F, 1.0F,
-                                hover_pick::make(hover_kind::kind_dot, submit.row_of(r),
-                                                 column_kind, submit.object)));
+                                hover_pick::make(0, submit.row_of(r), column_kind,
+                                                 submit.object)));
                     },
                     // [0,0]
-                    [](auto &&, auto &submit, auto &view, const auto &x,
-                       const auto &w, const auto &id, float y0,
-                       std::size_t rows) {
-                        text_column(submit, view, x, w, column_id, y0, rows, id,
-                                    {0.90F, 0.92F, 0.96F, 1.0F}, true,
-                                    [](std::int64_t v) {
-                                        return std::format("{}", v);
-                                    });
+                    [](auto &&, auto &submit, auto &view, const auto &x, const auto &w,
+                       const auto &id, float y0, std::size_t rows) {
+                        text_column(
+                            submit, view, x, w, column_id, y0, rows, id,
+                            {0.90F, 0.92F, 0.96F, 1.0F}, true,
+                            [](std::int64_t v) { return std::format("{}", v); }, 0);
                     },
                     // [1,0]
-                    [](auto &&, auto &submit, auto &view, const auto &x,
-                       const auto &w, const auto &name, float y0,
-                       std::size_t rows) {
-                        text_column(submit, view, x, w, column_name, y0, rows, name,
-                                    {0.90F, 0.92F, 0.96F, 1.0F}, false,
-                                    [](const std::string &v) { return v; });
+                    [](auto &&, auto &submit, auto &view, const auto &x, const auto &w,
+                       const auto &name, float y0, std::size_t rows) {
+                        text_column(
+                            submit, view, x, w, column_name, y0, rows, name,
+                            {0.90F, 0.92F, 0.96F, 1.0F}, false,
+                            [](const std::string &v) { return v; }, 0);
                     },
                     // [2,1]
-                    [](auto &&, auto &submit, auto &view, const auto &x,
-                       const auto &w, const auto &status, float y0,
-                       std::size_t rows) {
+                    [](auto &&, auto &submit, auto &view, const auto &x, const auto &w,
+                       const auto &status, float y0, std::size_t rows) {
                         if (!is_selected(w, column_status))
                             return;
                         for (std::size_t r = 0; r < rows; ++r)
                         {
                             const auto c = status_color(status[r]);
-                            draw_text(
-                                submit, view, x[column_status],
-                                y0 + static_cast<float>(r) * 30.0F, w[column_status],
-                                30.0F, x[column_status] + 19.0F,
-                                std::string{status_name(status[r])}, 13.0F, c,
-                                hover_pick::make(hover_kind::cell_text, submit.row_of(r),
-                                                 column_status, submit.object));
+                            draw_text(submit, view, x[column_status],
+                                      y0 + static_cast<float>(r) * 30.0F,
+                                      w[column_status], 30.0F, x[column_status] + 19.0F,
+                                      std::string{status_name(status[r])}, 13.0F, c,
+                                      hover_pick::make(1, submit.row_of(r), column_status,
+                                                       submit.object));
                         }
                     },
                     // [3,0]
-                    [](auto &&, auto &submit, auto &view, const auto &x,
-                       const auto &w, const auto &size, float y0,
-                       std::size_t rows) {
-                        text_column(submit, view, x, w, column_size, y0, rows, size,
-                                    {0.90F, 0.92F, 0.96F, 1.0F}, true,
-                                    [](std::int64_t v) {
-                                        return std::format(
-                                            "{:.1f} KB",
-                                            static_cast<double>(v) / 1024.0);
-                                    });
+                    [](auto &&, auto &submit, auto &view, const auto &x, const auto &w,
+                       const auto &size, float y0, std::size_t rows) {
+                        text_column(
+                            submit, view, x, w, column_size, y0, rows, size,
+                            {0.90F, 0.92F, 0.96F, 1.0F}, true,
+                            [](std::int64_t v) {
+                                return std::format("{:.1f} KB",
+                                                   static_cast<double>(v) / 1024.0);
+                            },
+                            0);
                     },
                     // [4,0]
-                    [](auto &&, auto &submit, auto &view, const auto &x,
-                       const auto &w, const auto &modified, float y0,
-                       std::size_t rows) {
-                        text_column(submit, view, x, w, column_modified, y0, rows, modified,
-                                    {0.90F, 0.92F, 0.96F, 1.0F}, false,
-                                    [](const std::string &v) { return v; });
+                    [](auto &&, auto &submit, auto &view, const auto &x, const auto &w,
+                       const auto &modified, float y0, std::size_t rows) {
+                        text_column(
+                            submit, view, x, w, column_modified, y0, rows, modified,
+                            {0.90F, 0.92F, 0.96F, 1.0F}, false,
+                            [](const std::string &v) { return v; }, 0);
                     },
                     // [5,1]
-                    [](auto &&, auto &submit, auto &view, const auto &x,
-                       const auto &w, const auto &kind, float y0,
-                       std::size_t rows) {
+                    [](auto &&, auto &submit, auto &view, const auto &x, const auto &w,
+                       const auto &kind, float y0, std::size_t rows) {
                         if (!is_selected(w, column_kind))
                             return;
                         for (std::size_t r = 0; r < rows; ++r)
                             draw_text(submit, view, x[column_kind],
-                                      y0 + static_cast<float>(r) * 30.0F,
-                                      w[column_kind], 30.0F, x[column_kind] + 28.0F,
+                                      y0 + static_cast<float>(r) * 30.0F, w[column_kind],
+                                      30.0F, x[column_kind] + 28.0F,
                                       std::string{kind_name(kind[r])}, 14.0F,
                                       kind_color(kind[r]),
-                                      hover_pick::make(hover_kind::cell_text,
-                                                       submit.row_of(r), column_kind,
+                                      hover_pick::make(1, submit.row_of(r), column_kind,
                                                        submit.object));
                     },
                     // [6,0]
-                    [](auto &&, auto &submit, auto &view, const auto &x,
-                       const auto &w, const auto &path, float y0,
-                       std::size_t rows) {
-                        text_column(submit, view, x, w, column_path, y0, rows, path,
-                                    {0.62F, 0.68F, 0.78F, 1.0F}, false,
-                                    [](const std::string &v) { return v; });
+                    [](auto &&, auto &submit, auto &view, const auto &x, const auto &w,
+                       const auto &path, float y0, std::size_t rows) {
+                        text_column(
+                            submit, view, x, w, column_path, y0, rows, path,
+                            {0.62F, 0.68F, 0.78F, 1.0F}, false,
+                            [](const std::string &v) { return v; }, 0);
                     },
                     // id_header
-                    [](auto &&, auto &submit, auto &view, const auto &x,
-                       const auto &w, float y0, int pass) {
+                    [](auto &&, auto &submit, auto &view, const auto &x, const auto &w,
+                       float y0, int pass) {
                         header_render(submit, view, x, w, column_id, y0, pass, "id");
                     },
                     // name_header
-                    [](auto &&, auto &submit, auto &view, const auto &x,
-                       const auto &w, float y0, int pass) {
+                    [](auto &&, auto &submit, auto &view, const auto &x, const auto &w,
+                       float y0, int pass) {
                         header_render(submit, view, x, w, column_name, y0, pass, "name");
                     },
                     // status_header
-                    [](auto &&, auto &submit, auto &view, const auto &x,
-                       const auto &w, float y0, int pass) {
+                    [](auto &&, auto &submit, auto &view, const auto &x, const auto &w,
+                       float y0, int pass) {
                         header_render(submit, view, x, w, column_status, y0, pass,
                                       "status");
                     },
                     // size_header
-                    [](auto &&, auto &submit, auto &view, const auto &x,
-                       const auto &w, float y0, int pass) {
+                    [](auto &&, auto &submit, auto &view, const auto &x, const auto &w,
+                       float y0, int pass) {
                         header_render(submit, view, x, w, column_size, y0, pass,
                                       "size_bytes");
                     },
                     // modified_header
-                    [](auto &&, auto &submit, auto &view, const auto &x,
-                       const auto &w, float y0, int pass) {
+                    [](auto &&, auto &submit, auto &view, const auto &x, const auto &w,
+                       float y0, int pass) {
                         header_render(submit, view, x, w, column_modified, y0, pass,
                                       "modified_at");
                     },
                     // kind_header
-                    [](auto &&, auto &submit, auto &view, const auto &x,
-                       const auto &w, float y0, int pass) {
-                        header_render(submit, view, x, w, column_kind, y0, pass,
-                                      "kind");
+                    [](auto &&, auto &submit, auto &view, const auto &x, const auto &w,
+                       float y0, int pass) {
+                        header_render(submit, view, x, w, column_kind, y0, pass, "kind");
                     },
                     // path_header
-                    [](auto &&, auto &submit, auto &view, const auto &x,
-                       const auto &w, float y0, int pass) {
-                        header_render(submit, view, x, w, column_path, y0, pass,
-                                      "path");
+                    [](auto &&, auto &submit, auto &view, const auto &x, const auto &w,
+                       float y0, int pass) {
+                        header_render(submit, view, x, w, column_path, y0, pass, "path");
                     });
 
                 const float body_y = table_y + header_h;
@@ -11346,8 +11309,7 @@ namespace table_ui
                         submit(ui_dao::sdf_shape(
                             {column_x[c], y, column_w[c], row_h}, dao_view, 0.0F,
                             {0.0F, 0.0F, 0.0F, 0.0F}, {}, 0.0F, 0.0F, 1.0F,
-                            hover_pick::make(hover_kind::cell_bg, row, c,
-                                             submit.object)));
+                            hover_pick::make(hover_no_index, row, c, submit.object)));
                     }
                 }
 
@@ -11356,64 +11318,54 @@ namespace table_ui
                 // 每个 render function 自己判断是否被 views 选中。
                 // Shape 趟：9 个 Shape。
                 render_function.template invoke<"status_button">(
-                    submit, dao_view, column_x, column_w, status, body_y,
-                    visible_rows);
+                    submit, dao_view, column_x, column_w, status, body_y, visible_rows);
                 render_function.template invoke<"kind_button">(
-                    submit, dao_view, column_x, column_w, kind, body_y,
-                    visible_rows);
-                render_function.template invoke<"id_header">(
-                    submit, dao_view, column_x, column_w, table_y, 0);
-                render_function.template invoke<"name_header">(
-                    submit, dao_view, column_x, column_w, table_y, 0);
+                    submit, dao_view, column_x, column_w, kind, body_y, visible_rows);
+                render_function.template invoke<"id_header">(submit, dao_view, column_x,
+                                                             column_w, table_y, 0);
+                render_function.template invoke<"name_header">(submit, dao_view, column_x,
+                                                               column_w, table_y, 0);
                 render_function.template invoke<"status_header">(
                     submit, dao_view, column_x, column_w, table_y, 0);
-                render_function.template invoke<"size_header">(
-                    submit, dao_view, column_x, column_w, table_y, 0);
+                render_function.template invoke<"size_header">(submit, dao_view, column_x,
+                                                               column_w, table_y, 0);
                 render_function.template invoke<"modified_header">(
                     submit, dao_view, column_x, column_w, table_y, 0);
-                render_function.template invoke<"kind_header">(
-                    submit, dao_view, column_x, column_w, table_y, 0);
-                render_function.template invoke<"path_header">(
-                    submit, dao_view, column_x, column_w, table_y, 0);
+                render_function.template invoke<"kind_header">(submit, dao_view, column_x,
+                                                               column_w, table_y, 0);
+                render_function.template invoke<"path_header">(submit, dao_view, column_x,
+                                                               column_w, table_y, 0);
 
                 // Text 趟：7 个 header + 7 个 body 文本。
-                render_function.template invoke<"id_header">(
-                    submit, dao_view, column_x, column_w, table_y, 1);
-                render_function.template invoke<"name_header">(
-                    submit, dao_view, column_x, column_w, table_y, 1);
+                render_function.template invoke<"id_header">(submit, dao_view, column_x,
+                                                             column_w, table_y, 1);
+                render_function.template invoke<"name_header">(submit, dao_view, column_x,
+                                                               column_w, table_y, 1);
                 render_function.template invoke<"status_header">(
                     submit, dao_view, column_x, column_w, table_y, 1);
-                render_function.template invoke<"size_header">(
-                    submit, dao_view, column_x, column_w, table_y, 1);
+                render_function.template invoke<"size_header">(submit, dao_view, column_x,
+                                                               column_w, table_y, 1);
                 render_function.template invoke<"modified_header">(
                     submit, dao_view, column_x, column_w, table_y, 1);
-                render_function.template invoke<"kind_header">(
-                    submit, dao_view, column_x, column_w, table_y, 1);
-                render_function.template invoke<"path_header">(
-                    submit, dao_view, column_x, column_w, table_y, 1);
-
+                render_function.template invoke<"kind_header">(submit, dao_view, column_x,
+                                                               column_w, table_y, 1);
+                render_function.template invoke<"path_header">(submit, dao_view, column_x,
+                                                               column_w, table_y, 1);
+                // body：每个函数吃自己那一列的 accessor，签名不同，保持显式。
                 render_function.template invoke<"id_text">(
-                    submit, dao_view, column_x, column_w, id, body_y,
-                    visible_rows);
+                    submit, dao_view, column_x, column_w, id, body_y, visible_rows);
                 render_function.template invoke<"name_text">(
-                    submit, dao_view, column_x, column_w, name, body_y,
-                    visible_rows);
+                    submit, dao_view, column_x, column_w, name, body_y, visible_rows);
                 render_function.template invoke<"status_text">(
-                    submit, dao_view, column_x, column_w, status, body_y,
-                    visible_rows);
+                    submit, dao_view, column_x, column_w, status, body_y, visible_rows);
                 render_function.template invoke<"size_text">(
-                    submit, dao_view, column_x, column_w, size, body_y,
-                    visible_rows);
+                    submit, dao_view, column_x, column_w, size, body_y, visible_rows);
                 render_function.template invoke<"modified_text">(
-                    submit, dao_view, column_x, column_w, modified, body_y,
-                    visible_rows);
+                    submit, dao_view, column_x, column_w, modified, body_y, visible_rows);
                 render_function.template invoke<"kind_text">(
-                    submit, dao_view, column_x, column_w, kind, body_y,
-                    visible_rows);
+                    submit, dao_view, column_x, column_w, kind, body_y, visible_rows);
                 render_function.template invoke<"path_text">(
-                    submit, dao_view, column_x, column_w, path, body_y,
-                    visible_rows);
-
+                    submit, dao_view, column_x, column_w, path, body_y, visible_rows);
             }),
             method<"tick">([](auto &&self, ui_new::ScreenWidget *screen,
                               ui_new::Widget *owner, render_context &ctx) {}),
@@ -11431,26 +11383,18 @@ namespace table_ui
                 (void)input;
                 (void)screen;
 
-                // ABI v15：这里不做任何位运算。像素里带的就是 CPU 写进去的身份：
-                //   x = 命中种类, y = 物理行, z = 物理列, w = 对象槽。
-                const auto kind = static_cast<hover_kind>(r.x);
-                if (kind == hover_kind::none || r.w == hover_no_index)
+                // ABI v15：没有枚举、没有位域，只有三个数字：
+                //   x = element（就是 [column, element] 的第二个下标）
+                //   y = 物理行；0xFFFFFFFF = 没有行
+                //   z = 物理列；0xFFFFFFFF = 没有列
+                // 怎么解释是设计者的事；这里只把数字读出来。
+                if (r.w == hover_no_index)
                     return;
-
-                std::string_view what = "?";
-                switch (kind)
-                {
-                case hover_kind::panel: what = "panel"; break;
-                case hover_kind::header: what = "header"; break;
-                case hover_kind::cell_bg: what = "cell.bg"; break;
-                case hover_kind::cell_text: what = "cell.text"; break;
-                case hover_kind::status_pill: what = "cell.status_pill"; break;
-                case hover_kind::kind_dot: what = "cell.kind_dot"; break;
-                default: return;
-                }
+                const bool has_row = r.y != hover_no_index;
+                const bool has_column = r.z != hover_no_index;
 
                 // 现场复原：身份 -> 数据。数据一直在 storage 里，所以任意时刻都能还原。
-                const bool row_ok = r.y < storage->size();
+                const bool row_ok = has_row && r.y < storage->size();
                 std::string row_text = "-";
                 if (row_ok)
                 {
@@ -11458,9 +11402,11 @@ namespace table_ui
                     const auto &names = storage->column<1>();
                     row_text = std::format("id={} name={}", ids[r.y], names[r.y]);
                 }
-                std::println("[hover v15] kind={} row={} column={} object={} {}", what,
-                             row_ok ? static_cast<long long>(r.y) : -1LL,
-                             static_cast<long long>(r.z), r.w, row_text);
+                std::println("[hover v15] element={} row={} column={} object={} {}",
+                             r.x == hover_no_index ? -1LL : static_cast<long long>(r.x),
+                             has_row ? static_cast<long long>(r.y) : -1LL,
+                             has_column ? static_cast<long long>(r.z) : -1LL, r.w,
+                             row_text);
             }),
             // gpu callback end
 
@@ -12289,7 +12235,8 @@ try
                 .resolveImageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                 .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
                 .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
-                .clearValue = {.color = {.uint32 = {0, 0, 0, 0}}}}; // ABI v15: 零值 = 无命中
+                .clearValue = {
+                    .color = {.uint32 = {0, 0, 0, 0}}}}; // ABI v15: 零值 = 无命中
             VkRenderingAttachmentInfo depth_clear{
                 .sType = sType<VkRenderingAttachmentInfo>(),
                 .imageView = depthResource.imageView(),
