@@ -493,27 +493,8 @@ struct UvTransform
 };
 
 //diff: [test_dod16] start
-struct object_key
-{
-    uint32_t object_type{};
-    uint32_t entity_index{};
-    auto operator<=>(const object_key &) const = default;
-};
-namespace std
-{
-    template <>
-    struct hash<object_key>
-    {
-        constexpr size_t operator()(const object_key &k) const noexcept
-        {
-            size_t h1 = hash<uint32_t>{}(k.object_type);
-            size_t h2 = hash<uint32_t>{}(k.entity_index);
-            return h1 ^ (h2 << 1);
-        }
-    };
-}; // namespace std
-static_assert(sizeof(object_key) == 2 * sizeof(uint32_t));
-
+// ABI v15：拾取像素不再是 (object_key, packed, object_entity) 的人为拼装，
+// 而是 CPU 定义的 hover_data。这里只保留 CPU 侧的 dirty 版本号工具。
 template <std::size_t Bits>
 class render_version
 {
@@ -584,50 +565,6 @@ class render_version
     underlying_t value_ = 0;
 };
 using render_version_t = render_version<16>; // 16 位版本号
-// picking_result：与 R32G32B32A32_UINT 附件 + frag 的 uvec4 输出严格对齐（16B）
-// xy = object_key(type_id, entity_index) 外键；z = primitive_id；w = hover_fn（池实体下标，0xFFFFFFFF = 未绑定）
-struct picking_result
-{
-    // ── 位分配：由 version_t 的 bit_width 推导出 primitive 位宽 ──
-    using version_t = render_version_t; // 例如 render_version<16>
-    static constexpr std::size_t version_bits = version_t::bit_width;
-    static constexpr std::size_t total_bits = 32;
-    static constexpr std::size_t primitive_bits = total_bits - version_bits;
-
-    static_assert(primitive_bits >= 1 && primitive_bits < total_bits,
-                  "picking_result: version_t leaves no room for primitive_id");
-
-    // ── primitive_id 的返回类型同样按位宽选 ─────────────────
-    using primitive_t = version_t::template best_uint_t<primitive_bits>;
-
-    // ── 掩码 ────────────────────────────────────────────────
-    static constexpr std::uint32_t primitive_mask =
-        (std::uint32_t{1} << primitive_bits) - 1u;
-
-    // ── 数据 ────────────────────────────────────────────────
-    object_key key; // outPicking.xy
-    std::uint32_t
-        packed; // outPicking.z：高 version_bits=版本，低 primitive_bits=primitive_id
-    std::uint32_t object_entity; // outPicking.w
-
-    // ── 读取 ────────────────────────────────────────────────
-    [[nodiscard]] constexpr primitive_t primitive_id() const noexcept
-    {
-        return static_cast<primitive_t>(packed & primitive_mask);
-    }
-    [[nodiscard]] constexpr version_t::underlying_t render_version() const noexcept
-    {
-        return version_t{packed >> version_bits}; // 构造时内部会再 mask 一次
-    }
-
-    // ── 写入（shader 侧对应同一个 pack 逻辑）────────────────
-    static constexpr std::uint32_t pack(version_t v, primitive_t p) noexcept
-    {
-        return (v.to_u32() << version_bits) |
-               (static_cast<std::uint32_t>(p) & primitive_mask);
-    }
-};
-static_assert(sizeof(picking_result) == 16);
 //diff: [test_dod16] end
 struct mesh_data
 {
@@ -653,10 +590,18 @@ struct mesh_data
 };
 inline constexpr mesh_data kQuadMesh{4, 0, 0, 6};
 
-#include "test_ui_ability7_dao.hpp"
+#include "test_ui_ability15_dao.hpp"
 #include "test_ui_ability7_shader_buffers.hpp"
 
 using shader_data::UniformBufferObject;
+
+// ═══════════════════════════════════════════════════════════════════════════
+// ABI v15：拾取像素的内容 = hover_data，完全由 CPU 定义。
+//   着色器侧只有一条约束：outPicking = inst.hover（逐字搬运）。
+//   因此这里就是唯一解释 hover_data 的地方。
+// ═══════════════════════════════════════════════════════════════════════════
+using shader_data::hover_data;
+using shader_data::hover_none;
 
 struct record_info
 {
@@ -3626,7 +3571,7 @@ constexpr auto initPipeline(auto &hardwareCtx, auto &descriptorCtx)
     auto pickResourcesBuild = mcs::vulkan::memory::build_simple_resource(
         {.imageType = VK_IMAGE_TYPE_2D,
          .format =
-             VK_FORMAT_R32G32B32A32_UINT, // 128位：外键 + primitive_id + object_entity
+             VK_FORMAT_R32G32B32A32_UINT, // ABI v15: 128 位 = 一个原样搬运的 hover_data
          .extent = {.width = WIDTH, .height = HEIGHT, .depth = 1},
          .mipLevels = 1,
          .arrayLayers = 1,
@@ -3682,7 +3627,7 @@ constexpr auto initPipeline(auto &hardwareCtx, auto &descriptorCtx)
     std::array<mcs::vulkan::memory::auto_map_buffer, MAX_FRAMES_IN_FLIGHT> pickingFrames;
     for (auto &pf : pickingFrames)
     {
-        constexpr auto BUFFER_SIZE = sizeof(picking_result); // 16B = 一个 4×u32 texel
+        constexpr auto BUFFER_SIZE = sizeof(shader_data::hover_data); // 16B = 一个 4×u32 texel
         pf = mcs::vulkan::memory::auto_map_buffer(
             mcs::vulkan::memory::create_simple_buffer(
                 device,
@@ -3808,7 +3753,7 @@ constexpr auto initPipeline(auto &hardwareCtx, auto &descriptorCtx)
                               },
                               //diff: [test_indirectdraw_no_pick] start
                               {
-                                  // location 1 (拾取：4 通道全写，zw = primitive_id + object_entity)
+                                  // location 1 (拾取：ABI v15 原样输出 hover_data，无任何派生)
                                   .blendEnable = VK_FALSE,
                                   .colorWriteMask = VK_COLOR_COMPONENT_R_BIT |
                                                     VK_COLOR_COMPONENT_G_BIT |
@@ -4074,7 +4019,7 @@ namespace shader_data
     //  ?object_entity over_fn = 0xFFFFFFFF  ?
     struct hover_pool
     {
-        using hover_callback_t = void (*)(picking_result, bool, InputCtx &,
+        using hover_callback_t = void (*)(shader_data::hover_data, bool, InputCtx &,
                                           ui_new::ScreenWidget *) noexcept;
         std::vector<hover_callback_t> hover_fns;
 
@@ -4085,7 +4030,7 @@ namespace shader_data
             return hover_fns.size() - 1;
         }
         //  0xFFFFFFFF =  ?=
-        void call(uint32_t entity, const picking_result &r, bool enter,
+        void call(uint32_t entity, const shader_data::hover_data &r, bool enter,
                   InputCtx &inputCtx, ui_new::ScreenWidget *screen) noexcept
         {
             if (entity == ~0U)
@@ -4104,24 +4049,24 @@ namespace shader_data
         static constexpr auto hover_leave = false;
         static constexpr auto hover_enter = true;
         ui_new::ScreenWidget *screen = nullptr;
-        picking_result cur{object_key{0xFFFFFFFF, 0}, 0, 0}; //  ey   =
+        shader_data::hover_data cur = shader_data::hover_none;
 
         constexpr void resetPicking() noexcept
         {
-            cur = {object_key{0xFFFFFFFF, 0}, 0, 0};
+            cur = shader_data::hover_none;
         }
 
-        constexpr void hover(const picking_result &r, hover_pool &pool,
+        constexpr void hover(const shader_data::hover_data &r, hover_pool &pool,
                              InputCtx &inputCtx) noexcept
         {
             static_assert(0xFFFFFFFF == uint32_t{~0U});
-            if (cur.key == r.key)
+            if (cur == r)
                 return; //
-            if (cur.key.object_type != 0xFFFFFFFF && cur.object_entity != ~0U)
-                pool.call(cur.object_entity, cur, hover_leave, inputCtx, screen);
+            if (cur.w != 0xFFFFFFFF)
+                pool.call(cur.w, cur, hover_leave, inputCtx, screen);
             cur = r;
-            if (r.key.object_type != 0xFFFFFFFF && r.object_entity != ~0U)
-                pool.call(r.object_entity, r, hover_enter, inputCtx, screen);
+            if (r.w != 0xFFFFFFFF)
+                pool.call(r.w, r, hover_enter, inputCtx, screen);
         }
     };
 
@@ -10315,7 +10260,7 @@ auto &inputTranslation()
     return input;
 }
 
-using hover_fn_t = void (*)(picking_result r, InputCtx &, ui_new::ScreenWidget *,
+using hover_fn_t = void (*)(shader_data::hover_data r, InputCtx &, ui_new::ScreenWidget *,
                             void *obj) noexcept;
 struct object_info
 {
@@ -10555,7 +10500,7 @@ namespace table_ui
     template <class Self>
     struct Protocol
     {
-        static constexpr void hover_handler(picking_result r, InputCtx &inputCtx,
+        static constexpr void hover_handler(shader_data::hover_data r, InputCtx &inputCtx,
                                             ui_new::ScreenWidget *screen,
                                             void *obj) noexcept
         {
@@ -10820,6 +10765,37 @@ namespace table_ui
 namespace table_ui
 {
 
+    // ═══════════════════════════════════════════════════════════════════════
+    // hover_data 的语义：只有 CPU 知道，也只有 CPU 解释。
+    //   x = 命中种类（哪一层），0 = 无命中（零值即 none）
+    //   y = 物理行下标
+    //   z = 物理列下标
+    //   w = 对象池下标（派发入口，由 Canvas/DrawImpl 统一盖章）
+    // 着色器对这四个字一个字节的解释都没有，只做 outPicking = inst.hover。
+    // ═══════════════════════════════════════════════════════════════════════
+    enum class hover_kind : std::uint32_t
+    {
+        none = 0,
+        panel = 1,
+        header = 2,
+        cell_bg = 3,
+        cell_text = 4,
+        status_pill = 5,
+        kind_dot = 6,
+    };
+
+    inline constexpr std::uint32_t hover_no_index = 0xFFFFFFFFu;
+
+    struct hover_pick
+    {
+        static constexpr hover_data make(hover_kind kind, std::uint32_t row,
+                                         std::uint32_t column,
+                                         std::uint32_t object) noexcept
+        {
+            return {static_cast<std::uint32_t>(kind), row, column, object};
+        }
+    };
+
     auto make_table()
     {
         using input::Trait_click;
@@ -10871,9 +10847,21 @@ namespace table_ui
 
         using ShapeOp = shader_data::Shape;
         using GlyphOp = shader_data::TexQuad;
+        // ABI v15：submit 只负责把 CPU 造好的图元搬进 builder；
+        //   object 是本对象的池下标，作为 hover_data.w 的统一盖章来源。
         struct DrawImpl
         {
             render_context *ctx{};
+            std::uint32_t object{hover_no_index};
+            // 可见行 -> 物理行 的映射（由主渲染循环填入）；
+            // 组件只拿视图位 r 来查，不自己推导物理行。
+            const std::uint32_t *row_keys{};
+
+            std::uint32_t row_of(std::size_t r) const noexcept
+            {
+                return row_keys ? row_keys[r] : static_cast<std::uint32_t>(r);
+            }
+
             void operator()(const ShapeOp &s) const
             {
                 ctx->cmdBuilder->addInsteance(s);
@@ -10961,7 +10949,11 @@ namespace table_ui
                 }
 
                 using Submit = DrawImpl;
-                Submit submit{&ctx};
+                // 对象槽 = 派发入口；render::asRenderObject 创建时写进 hover_fn。
+                // hover_data.w 一律由它盖章，任何图元都不自己编对象号。
+                const std::uint32_t object =
+                    self.hover_fn ? self.hover_fn.entity() : hover_no_index;
+                Submit submit{&ctx, object};
 
                 // 暴露 views 的真实列数据；column_accessor 直接读物理列。
                 auto id = std::as_const(view).column<0>();
@@ -10981,8 +10973,12 @@ namespace table_ui
                 const auto [screen_w, screen_h] = screen->size();
                 const ui_dao::view dao_view{static_cast<float>(screen_w),
                                             static_cast<float>(screen_h)};
-                submit(ui_dao::sdf_shape({table_x, table_y, table_w, table_h}, dao_view,
-                                         8.0F, {0.09F, 0.10F, 0.13F, 1.0F}));
+                submit(ui_dao::sdf_shape(
+                    {table_x, table_y, table_w, table_h}, dao_view, 8.0F,
+                    {0.09F, 0.10F, 0.13F, 1.0F}, {},
+                    0.0F, 0.0F, 1.0F,
+                    hover_pick::make(hover_kind::panel, hover_no_index,
+                                     hover_no_index, object)));
 
                 // 列布局一次算全部；[0,0] [2,0] [2,1] 都从这里取。
                 const std::array<float, 7> base_width{
@@ -11064,7 +11060,7 @@ namespace table_ui
                 static constexpr auto draw_text =
                     [](auto &submit, auto &view, float cx, float cy, float cw,
                        float ch, float x0, std::string_view s, float px,
-                       glm::vec4 color) {
+                       glm::vec4 color, hover_data hover) {
                         const auto &glyphs = uiAsciiGlyphs();
                         const float baseline = cy + ch * 0.5F + 5.0F;
                         float pen = x0;
@@ -11092,7 +11088,7 @@ namespace table_ui
                             submit(ui_dao::glyph_quad(
                                 {left, top, right - left, bottom - top},
                                 view, g.tex, g.samp, g.shaderFont, g.pxRange,
-                                color, uv));
+                                color, uv, hover));
                             pen += g.advance * px;
                         }
                     };
@@ -11104,6 +11100,13 @@ namespace table_ui
                              static_cast<std::size_t>(std::max(
                                  1.0F, (table_h - header_h) / row_h)));
 
+                // ABI v15：可见行 -> 物理行。hover_data.y 永远放物理行，
+                // 于是排序 / 过滤 / phase 切换都不会让像素里的身份指错数据。
+                std::vector<std::uint32_t> row_keys(visible_rows);
+                for (std::size_t r = 0; r < visible_rows; ++r)
+                    row_keys[r] = static_cast<std::uint32_t>(view.key(r));
+                submit.row_keys = row_keys.data();
+
                 // views 只决定 columns 和 column_w；
                 // 下面的固定算法始终存在，每个函数入口用 is_selected 判断。
                 // 公共渲染片段，仍然无捕获。
@@ -11113,15 +11116,18 @@ namespace table_ui
                        std::string_view title) {
                         if (!is_selected(w, col))
                             return;
+                        const hover_data hover = hover_pick::make(
+                            hover_kind::header, hover_no_index, col, submit.object);
                         // pass 0：背景 Shape；pass 1：标题 TexQuad。
                         if (pass == 0)
                             submit(ui_dao::sdf_shape(
                                 {x[col], y0, w[col], 36.0F}, view, 0.0F,
-                                {0.14F, 0.16F, 0.20F, 1.0F}));
+                                {0.14F, 0.16F, 0.20F, 1.0F}, {}, 0.0F, 0.0F,
+                                1.0F, hover));
                         else
                             draw_text(submit, view, x[col], y0, w[col],
                                       36.0F, x[col] + 10.0F, title, 14.0F,
-                                      {0.78F, 0.82F, 0.90F, 1.0F});
+                                      {0.78F, 0.82F, 0.90F, 1.0F}, hover);
                     };
                 static constexpr auto text_column =
                     [](auto &submit, auto &view, const auto &x,
@@ -11138,9 +11144,12 @@ namespace table_ui
                             const float tx =
                                 right ? x[col] + w[col] - 10.0F - tw
                                       : x[col] + 10.0F;
-                            draw_text(submit, view, x[col],
+                            // CPU 定义的身份：行 = 物理行（view.key），列 = 物理列。
+                            const hover_data hover = hover_pick::make(
+                                hover_kind::cell_text, submit.row_of(r), col,
+                                submit.object);                            draw_text(submit, view, x[col],
                                       y0 + static_cast<float>(r) * 30.0F,
-                                      w[col], 30.0F, tx, s, 14.0F, color);
+                                      w[col], 30.0F, tx, s, 14.0F, color, hover);
                         }
                     };
 
@@ -11178,7 +11187,10 @@ namespace table_ui
                             const auto c = status_color(status[r]);
                             submit(ui_dao::sdf_shape(
                                 {x[column_status] + 10.0F, y + 5.0F, pw, 20.0F}, view,
-                                10.0F, {c.r, c.g, c.b, 0.25F}));
+                                10.0F, {c.r, c.g, c.b, 0.25F}, {}, 0.0F, 0.0F, 1.0F,
+                                hover_pick::make(hover_kind::status_pill,
+                                                 submit.row_of(r), column_status,
+                                                 submit.object)));
                         }
                     },
                     // [5,0]
@@ -11192,7 +11204,9 @@ namespace table_ui
                                 {x[column_kind] + 10.0F,
                                  y0 + static_cast<float>(r) * 30.0F + 11.0F,
                                  8.0F, 8.0F},
-                                view, 4.0F, kind_color(kind[r])));
+                                view, 4.0F, kind_color(kind[r]), {}, 0.0F, 0.0F, 1.0F,
+                                hover_pick::make(hover_kind::kind_dot, submit.row_of(r),
+                                                 column_kind, submit.object)));
                     },
                     // [0,0]
                     [](auto &&, auto &submit, auto &view, const auto &x,
@@ -11225,7 +11239,9 @@ namespace table_ui
                                 submit, view, x[column_status],
                                 y0 + static_cast<float>(r) * 30.0F, w[column_status],
                                 30.0F, x[column_status] + 19.0F,
-                                std::string{status_name(status[r])}, 13.0F, c);
+                                std::string{status_name(status[r])}, 13.0F, c,
+                                hover_pick::make(hover_kind::cell_text, submit.row_of(r),
+                                                 column_status, submit.object));
                         }
                     },
                     // [3,0]
@@ -11259,7 +11275,10 @@ namespace table_ui
                                       y0 + static_cast<float>(r) * 30.0F,
                                       w[column_kind], 30.0F, x[column_kind] + 28.0F,
                                       std::string{kind_name(kind[r])}, 14.0F,
-                                      kind_color(kind[r]));
+                                      kind_color(kind[r]),
+                                      hover_pick::make(hover_kind::cell_text,
+                                                       submit.row_of(r), column_kind,
+                                                       submit.object));
                     },
                     // [6,0]
                     [](auto &&, auto &submit, auto &view, const auto &x,
@@ -11311,6 +11330,26 @@ namespace table_ui
                     });
 
                 const float body_y = table_y + header_h;
+
+                // ── ABI v15：单元格命中面 ─────────────────────────────────
+                // 每个可见单元格先铺一张全透明 Shape，只为把 CPU 造好的
+                // hover_data 写进 picking 附件。着色器不参与任何判断：
+                // 它看到的只是 inst.hover。
+                for (std::size_t r = 0; r < visible_rows; ++r)
+                {
+                    const std::uint32_t row = submit.row_of(r);
+                    const float y = body_y + static_cast<float>(r) * row_h;
+                    for (std::uint32_t c : columns)
+                    {
+                        if (column_w[c] <= 0.0F)
+                            continue;
+                        submit(ui_dao::sdf_shape(
+                            {column_x[c], y, column_w[c], row_h}, dao_view, 0.0F,
+                            {0.0F, 0.0F, 0.0F, 0.0F}, {}, 0.0F, 0.0F, 1.0F,
+                            hover_pick::make(hover_kind::cell_bg, row, c,
+                                             submit.object)));
+                    }
+                }
 
                 // 图静态固定算法：
                 // Shape pass 先提交全部 Shape，Text pass 再提交全部 TexQuad。
@@ -11386,13 +11425,42 @@ namespace table_ui
                 using Self = std::remove_cvref_t<decltype(self)>;
                 return static_cast<Protocol<Self> *>(nullptr);
             }),
-            method<"hover_handler">([](auto &&self, picking_result r, InputCtx &input,
-                                       ui_new::ScreenWidget *screen) noexcept {
+            method<"hover_handler">([storage](auto &&self, hover_data r, InputCtx &input,
+                                              ui_new::ScreenWidget *screen) noexcept {
                 (void)self;
                 (void)input;
                 (void)screen;
-                if (r.key.entity_index == 0U)
+
+                // ABI v15：这里不做任何位运算。像素里带的就是 CPU 写进去的身份：
+                //   x = 命中种类, y = 物理行, z = 物理列, w = 对象槽。
+                const auto kind = static_cast<hover_kind>(r.x);
+                if (kind == hover_kind::none || r.w == hover_no_index)
                     return;
+
+                std::string_view what = "?";
+                switch (kind)
+                {
+                case hover_kind::panel: what = "panel"; break;
+                case hover_kind::header: what = "header"; break;
+                case hover_kind::cell_bg: what = "cell.bg"; break;
+                case hover_kind::cell_text: what = "cell.text"; break;
+                case hover_kind::status_pill: what = "cell.status_pill"; break;
+                case hover_kind::kind_dot: what = "cell.kind_dot"; break;
+                default: return;
+                }
+
+                // 现场复原：身份 -> 数据。数据一直在 storage 里，所以任意时刻都能还原。
+                const bool row_ok = r.y < storage->size();
+                std::string row_text = "-";
+                if (row_ok)
+                {
+                    const auto &ids = storage->column<0>();
+                    const auto &names = storage->column<1>();
+                    row_text = std::format("id={} name={}", ids[r.y], names[r.y]);
+                }
+                std::println("[hover v15] kind={} row={} column={} object={} {}", what,
+                             row_ok ? static_cast<long long>(r.y) : -1LL,
+                             static_cast<long long>(r.z), r.w, row_text);
             }),
             // gpu callback end
 
@@ -12221,7 +12289,7 @@ try
                 .resolveImageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                 .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
                 .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
-                .clearValue = {.color = {.uint32 = {0xFFFFFFFF, 0xFFFFFFFF, 0, 0}}}};
+                .clearValue = {.color = {.uint32 = {0, 0, 0, 0}}}}; // ABI v15: 零值 = 无命中
             VkRenderingAttachmentInfo depth_clear{
                 .sType = sType<VkRenderingAttachmentInfo>(),
                 .imageView = depthResource.imageView(),
@@ -12540,27 +12608,24 @@ try
                              uint32_t readIdx =
                                  (currentFrame - 1 + MAX_FRAMES_IN_FLIGHT) %
                                  MAX_FRAMES_IN_FLIGHT;
-                             //diff: [test_dod19] start: 全部逻辑交给 hover_manager（不耦合全局函数）
-                             auto *data = static_cast<picking_result *>(
+                             //diff: [test_dod19] start
+                             // ABI v15：回读到的就是 CPU 写进去的 hover_data，不再解码拼装。
+                             auto *data = static_cast<shader_data::hover_data *>(
                                  pickingFrames[readIdx].mapPtr());
-                             picking_result r = *data;
+                             shader_data::hover_data r = *data;
                              if (!pickMouse.valid)
-                                 r.key.object_type =
-                                     0xFFFFFFFF; // 光标不在窗口 = 无命中（自动 leave）
+                                 r = shader_data::hover_none; // 光标不在窗口 = 无命中
 
                              // [PICKDBG] 定位用：每帧打印 GPU 回读原始值（可删）
                              std::println(
-                                 "[PICKDBG] frame={} valid={} type={:#x} "
-                                 "entity={} primitive={} ver={} object_entity={}",
-                                 currentFrame, pickMouse.valid, r.key.object_type,
-                                 r.key.entity_index, r.primitive_id(), r.render_version(),
-                                 r.object_entity);
-                             if (r.key.object_type != 0xFFFFFFFF)
+                                 "[PICKDBG] frame={} valid={} hover=({:#x}, {}, {}, {})",
+                                 currentFrame, pickMouse.valid, r.x, r.y, r.z, r.w);
+                             if (r != shader_data::hover_none)
                              {
                                  auto &pool = object_pool();
-                                 if (pool.contains(r.object_entity))
+                                 if (pool.contains(r.w))
                                  {
-                                     auto [object, hover_fn] = pool[r.object_entity];
+                                     auto [object, hover_fn] = pool[r.w];
                                      if (hover_fn != nullptr && object != nullptr)
                                          (hover_fn)(r, inputCtx, &soaCtx.screen, object);
                                  }
