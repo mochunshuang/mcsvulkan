@@ -10833,6 +10833,16 @@ namespace table_ui
         };
 
         auto parsed = parse_rows<row_type>(kBackendResponseJson);
+        {
+            // 行数 ×3：内容超过表格高度，bar 才有比例（静态 demo，和 11 的 24 行同理）
+            const auto base = parsed;
+            for (std::int64_t k = 1; k <= 2; ++k)
+                for (auto r : base)
+                {
+                    r.id += k * 100;
+                    parsed.push_back(std::move(r));
+                }
+        }
         auto storage = std::make_shared<mcs::vulkan::table::soa_table<row_type>>();
         storage->reserve(parsed.size());
         for (auto &row : parsed)
@@ -10959,11 +10969,11 @@ namespace table_ui
                 auto path = std::as_const(view).column<6>();
 
                 // 第一步： 绘制table的背景： 算出widget的左上角，设置 table的 w,h
-                const float margin = 48.0F;
+                const float margin = 96.0F;
                 const float table_x = owner->offset.x + margin;
                 const float table_y = owner->offset.y + margin;
-                const float table_w = owner->size.width - 2.0F * margin;
-                const float table_h = owner->size.height - 2.0F * margin;
+                const float table_w = std::min(static_cast<float>(owner->size.width) - 2.0F * margin, 1100.0F);
+                const float table_h = std::min(static_cast<float>(owner->size.height) - 2.0F * margin, 680.0F);
                 const auto [screen_w, screen_h] = screen->size();
                 const ui_dao::view dao_view{static_cast<float>(screen_w),
                                             static_cast<float>(screen_h)};
@@ -10972,6 +10982,12 @@ namespace table_ui
                                          0.0F, 1.0F,
                                          hover_pick::make(hover_no_index, hover_no_index,
                                                           hover_no_index, object)));
+                // 框：bar 贴在框内，先把边框立起来
+                submit(ui_dao::shape_border(
+                    {table_x, table_y, table_w, table_h}, dao_view, 8.0F,
+                    {1.0F, 1.0F, 1.0F, 0.10F}, 1.0F,
+                    hover_pick::make(hover_no_index, hover_no_index, hover_no_index,
+                                     object)));
 
                 // 列布局一次算全部；[0,0] [2,0] [2,1] 都从这里取。
                 const std::array<float, 7> base_width{64.0F,  200.0F, 100.0F, 100.0F,
@@ -11005,6 +11021,11 @@ namespace table_ui
                     column_kind = 5,
                     column_path = 6,
                 };
+                // chrome 编号段：8 = 滚动条；element 0 = track，1 = thumb。
+                // 写入点和解析点引用同一组常量。
+                constexpr std::uint32_t column_bar = 8;
+                constexpr std::uint32_t bar_track = 0;
+                constexpr std::uint32_t bar_thumb = 1;
                 static constexpr auto is_selected = [](const auto &w,
                                                        std::uint32_t column) {
                     return w[column] > 0.0F;
@@ -11366,6 +11387,29 @@ namespace table_ui
                     submit, dao_view, column_x, column_w, kind, body_y, visible_rows);
                 render_function.template invoke<"path_text">(
                     submit, dao_view, column_x, column_w, path, body_y, visible_rows);
+
+                // ── 滚动条（静态先只画，不接事件）──────────────────────────
+                // 贴在框内；最后提交，所以拾取优先级最高。
+                if (view.size() > visible_rows)
+                {
+                    constexpr float bar_w = 8.0F;
+                    const float bar_x = table_x + table_w - 1.0F - bar_w;
+                    const float bar_y = body_y;
+                    const float bar_h = table_y + table_h - 1.0F - bar_y;
+                    const float thumb_h =
+                        std::max(24.0F, bar_h * static_cast<float>(visible_rows) /
+                                            static_cast<float>(view.size()));
+                    submit(ui_dao::sdf_shape(
+                        {bar_x, bar_y, bar_w, bar_h}, dao_view, bar_w * 0.5F,
+                        {1.0F, 1.0F, 1.0F, 0.06F}, {}, 0.0F, 0.0F, 1.0F,
+                        hover_pick::make(bar_track, hover_no_index, column_bar,
+                                         object)));
+                    submit(ui_dao::sdf_shape(
+                        {bar_x, bar_y, bar_w, thumb_h}, dao_view, bar_w * 0.5F,
+                        {0.43F, 0.68F, 0.98F, 0.90F}, {}, 0.0F, 0.0F, 1.0F,
+                        hover_pick::make(bar_thumb, hover_no_index, column_bar,
+                                         object)));
+                }
             }),
             method<"tick">([](auto &&self, ui_new::ScreenWidget *screen,
                               ui_new::Widget *owner, render_context &ctx) {}),
