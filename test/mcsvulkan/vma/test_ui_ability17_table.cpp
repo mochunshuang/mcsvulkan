@@ -10928,13 +10928,12 @@ namespace table_ui
 
         // 同一个 Shape 同时承担背景与 picking：空闲时 alpha=0，仍写 hover_data。
         template <class Submit, class DaoView>
-        void draw(Submit &submit, const DaoView &view,
-                  std::uint32_t object) const
+        void draw(Submit &submit, const DaoView &view, std::uint32_t object) const
         {
-            const hover_data hover = hover_pick::make(
-                hover_no_index, cell.row, cell.column, object);
-            submit(ui_dao::sdf_shape(rect, view, 0.0F, background_fill(), {},
-                                     0.0F, 0.0F, 1.0F, hover));
+            const hover_data hover =
+                hover_pick::make(hover_no_index, cell.row, cell.column, object);
+            submit(ui_dao::sdf_shape(rect, view, 0.0F, background_fill(), {}, 0.0F, 0.0F,
+                                     1.0F, hover));
         }
     };
 
@@ -11058,16 +11057,14 @@ namespace table_ui
 
         // 组件自绘：track → thumb；颜色由 hover/active 决定。
         template <class Submit, class DaoView>
-        void draw(Submit &submit, const DaoView &view,
-                  std::uint32_t object) const
+        void draw(Submit &submit, const DaoView &view, std::uint32_t object) const
         {
             const std::uint32_t track_el =
                 axis == bar_axis::vertical ? bar_track : hbar_track;
             const std::uint32_t thumb_el =
                 axis == bar_axis::vertical ? bar_thumb : hbar_thumb;
-            const float radius = axis == bar_axis::vertical
-                                     ? track.w * 0.5F
-                                     : track.h * 0.5F;
+            const float radius =
+                axis == bar_axis::vertical ? track.w * 0.5F : track.h * 0.5F;
             submit(ui_dao::sdf_shape(
                 track, view, radius, track_fill(), {}, 0.0F, 0.0F, 1.0F,
                 hover_pick::make(track_el, hover_no_index, column_bar, object)));
@@ -11095,8 +11092,7 @@ namespace table_ui
 
         // 组件自绘：底板 + 三个点；状态只影响底板。
         template <class Submit, class DaoView>
-        void draw(Submit &submit, const DaoView &view,
-                  std::uint32_t object) const
+        void draw(Submit &submit, const DaoView &view, std::uint32_t object) const
         {
             submit(ui_dao::sdf_shape(
                 rect, view, 4.0F, fill(), {}, 0.0F, 0.0F, 1.0F,
@@ -11105,10 +11101,8 @@ namespace table_ui
                 submit(ui_dao::sdf_shape(
                     {rect.x + 4.0F + static_cast<float>(i) * 4.0F,
                      rect.y + 10.0F - static_cast<float>(i) * 4.0F, 2.0F, 2.0F},
-                    view, 1.0F, {0.65F, 0.72F, 0.85F, 0.75F}, {}, 0.0F, 0.0F,
-                    1.0F,
-                    hover_pick::make(resize_grip, hover_no_index, column_bar,
-                                     object)));
+                    view, 1.0F, {0.65F, 0.72F, 0.85F, 0.75F}, {}, 0.0F, 0.0F, 1.0F,
+                    hover_pick::make(resize_grip, hover_no_index, column_bar, object)));
         }
     };
 
@@ -11136,8 +11130,7 @@ namespace table_ui
             const auto *idx = base->index().data();
             if (count != 0)
                 idx += first;
-            return mcs::vulkan::table::column_accessor<const T>{col.data(), idx,
-                                                                 count};
+            return mcs::vulkan::table::column_accessor<const T>{col.data(), idx, count};
         }
     };
 
@@ -11146,18 +11139,18 @@ namespace table_ui
     struct table_frame
     {
         bool valid = false;
-        table_content_metrics metrics{};   // 内容事实
-        table_layout layout{};             // resize 后的物理布局
-        scroll_limits limits{};            // 是否溢出 / 最大滚动
-        range_window<View> window{};       // [first,count)
-        scroll_bar vbar{};                 // 竖向逻辑组件
-        scroll_bar hbar{};                 // 横向逻辑组件
-        table_resize_grip grip{};          // 手柄逻辑组件
-        table_cell hover_cell{};           // 当前 hover 的 cell
-        table_cell active_cell{};          // 当前按下的 cell
-        double scroll_x = 0.0;             // 横向像素偏移
-        float frac_y = 0.0F;               // 首行内的纵向像素偏移
-        VkRect2D full_scissor{};           // 恢复全屏裁剪
+        table_content_metrics metrics{}; // 内容事实
+        table_layout layout{};           // resize 后的物理布局
+        scroll_limits limits{};          // 是否溢出 / 最大滚动
+        range_window<View> window{};     // [first,count)
+        scroll_bar vbar{};               // 竖向逻辑组件
+        scroll_bar hbar{};               // 横向逻辑组件
+        table_resize_grip grip{};        // 手柄逻辑组件
+        table_cell hover_cell{};         // 当前 hover 的 cell
+        table_cell active_cell{};        // 当前按下的 cell
+        double scroll_x = 0.0;           // 横向像素偏移
+        float frac_y = 0.0F;             // 首行内的纵向像素偏移
+        VkRect2D full_scissor{};         // 恢复全屏裁剪
     };
 
     // UI 逻辑矩形 → framebuffer scissor；fb 与 screen 不同尺寸时按比例换算。
@@ -11202,18 +11195,18 @@ namespace table_ui
 
     // resize 输出：表框/表体/列位置/两个 scissor。
     // 输入只有 owner + size + metrics + columns；不读 scroll。
-    [[nodiscard]] inline table_layout calc_layout(
-        const ui_new::Widget *owner, const table_size_intent &size,
-        const table_content_metrics &metrics, const table_columns &columns,
-        float screen_w, float screen_h, float fb_w, float fb_h) noexcept
+    [[nodiscard]] inline table_layout calc_layout(const ui_new::Widget *owner,
+                                                  const table_size_intent &size,
+                                                  const table_content_metrics &metrics,
+                                                  const table_columns &columns,
+                                                  float screen_w, float screen_h,
+                                                  float fb_w, float fb_h) noexcept
     {
         table_layout vp{};
         if (owner == nullptr)
             return vp;
-        const float avail_w =
-            std::max(owner->size.width - 2.0 * table_margin, 1.0);
-        const float avail_h =
-            std::max(owner->size.height - 2.0 * table_margin, 1.0);
+        const float avail_w = std::max(owner->size.width - 2.0 * table_margin, 1.0);
+        const float avail_h = std::max(owner->size.height - 2.0 * table_margin, 1.0);
         const float w = std::min(std::max(size.preferred_w, size.min_w), avail_w);
         const float h = std::min(std::max(size.preferred_h, size.min_h), avail_h);
         vp.table = {static_cast<float>(owner->offset.x) + table_margin,
@@ -11228,8 +11221,9 @@ namespace table_ui
             vp.col_x[c] = pen;
             pen += metrics.col_w[c];
         }
-        vp.header_scissor = to_scissor({vp.table.x, vp.table.y, vp.table.w, table_header_h},
-                                 screen_w, screen_h, fb_w, fb_h);
+        vp.header_scissor =
+            to_scissor({vp.table.x, vp.table.y, vp.table.w, table_header_h}, screen_w,
+                       screen_h, fb_w, fb_h);
         vp.body_scissor = to_scissor(vp.body, screen_w, screen_h, fb_w, fb_h);
         return vp;
     }
@@ -11267,8 +11261,7 @@ namespace table_ui
     // 像素滚动靠 first/frac_y；capacity+1 是 overscan，不是内容。
     template <class View>
     [[nodiscard]] inline range_window<View> calc_window(
-        const View &view, const table_layout &vp,
-        const table_content_metrics &metrics,
+        const View &view, const table_layout &vp, const table_content_metrics &metrics,
         const table_scroll_intent &s) noexcept
     {
         range_window<View> w{};
@@ -11279,14 +11272,12 @@ namespace table_ui
             w.count = 0;
             return w;
         }
-        const int capacity = static_cast<int>(
-            std::ceil(vp.body.h / table_row_h));
-        const int first = std::min(
-            static_cast<int>(std::floor(s.y / table_row_h)), metrics.rows - 1);
+        const int capacity = static_cast<int>(std::ceil(vp.body.h / table_row_h));
+        const int first =
+            std::min(static_cast<int>(std::floor(s.y / table_row_h)), metrics.rows - 1);
         w.first = static_cast<std::size_t>(std::max(first, 0));
-        w.count = std::min<std::size_t>(
-            static_cast<std::size_t>(capacity + 1),
-            static_cast<std::size_t>(metrics.rows) - w.first);
+        w.count = std::min<std::size_t>(static_cast<std::size_t>(capacity + 1),
+                                        static_cast<std::size_t>(metrics.rows) - w.first);
         return w;
     }
 
@@ -11300,25 +11291,22 @@ namespace table_ui
         bar.axis = axis;
         if (axis == bar_axis::vertical)
         {
-            bar.track = {layout.table.x + layout.table.w - scrollbar_px,
-                         layout.body.y, scrollbar_px,
-                         std::max(0.0F, layout.body.h - corner_px)};
+            bar.track = {layout.table.x + layout.table.w - scrollbar_px, layout.body.y,
+                         scrollbar_px, std::max(0.0F, layout.body.h - corner_px)};
             const float content_h = limits.max_scroll_y + layout.body.h;
             const float thumb_h =
                 std::clamp(bar.track.h * layout.body.h / std::max(content_h, 1.0F),
                            std::min(thumb_min_px, bar.track.h), bar.track.h);
             const float thumb_y =
                 bar.track.y + (limits.max_scroll_y > 0.0F
-                                   ? static_cast<float>(scroll.y) /
-                                         limits.max_scroll_y *
+                                   ? static_cast<float>(scroll.y) / limits.max_scroll_y *
                                          (bar.track.h - thumb_h)
                                    : 0.0F);
             bar.thumb = {bar.track.x, thumb_y, bar.track.w, thumb_h};
         }
         else
         {
-            bar.track = {layout.table.x,
-                         layout.body.y + layout.body.h - scrollbar_px,
+            bar.track = {layout.table.x, layout.body.y + layout.body.h - scrollbar_px,
                          std::max(0.0F, layout.table.w - corner_px), scrollbar_px};
             const float content_w = limits.max_scroll_x + layout.table.w;
             const float thumb_w =
@@ -11326,8 +11314,7 @@ namespace table_ui
                            std::min(thumb_min_px, bar.track.w), bar.track.w);
             const float thumb_x =
                 bar.track.x + (limits.max_scroll_x > 0.0F
-                                   ? static_cast<float>(scroll.x) /
-                                         limits.max_scroll_x *
+                                   ? static_cast<float>(scroll.x) / limits.max_scroll_x *
                                          (bar.track.w - thumb_w)
                                    : 0.0F);
             bar.thumb = {thumb_x, bar.track.y, thumb_w, bar.track.h};
@@ -11341,16 +11328,14 @@ namespace table_ui
     {
         table_resize_grip grip{};
         grip.rect = {layout.table.x + layout.table.w - corner_px,
-                     layout.table.y + layout.table.h - corner_px, corner_px,
-                     corner_px};
+                     layout.table.y + layout.table.h - corner_px, corner_px, corner_px};
         return grip;
     }
 
     // 纯几何命中：grip；有效命中 z=column_bar，未命中返回 hover_none。
     template <class View>
     [[nodiscard]] inline shader_data::hover_data hit_resize_grip(
-        const table_frame<View> &f, double x, double y,
-        std::uint32_t object) noexcept
+        const table_frame<View> &f, double x, double y, std::uint32_t object) noexcept
     {
         if (!f.valid)
             return shader_data::hover_none;
@@ -11363,8 +11348,7 @@ namespace table_ui
     // 纯几何命中：先 track，再判断 thumb；未命中返回 hover_none。
     template <class View>
     [[nodiscard]] inline shader_data::hover_data hit_scroll_bars(
-        const table_frame<View> &f, double x, double y,
-        std::uint32_t object) noexcept
+        const table_frame<View> &f, double x, double y, std::uint32_t object) noexcept
     {
         if (!f.valid)
             return shader_data::hover_none;
@@ -11372,39 +11356,34 @@ namespace table_ui
             return px >= r.x && px < r.x + r.w && py >= r.y && py < r.y + r.h;
         };
         if (f.limits.has_v && in(x, y, f.vbar.track))
-            return hover_pick::make(
-                in(x, y, f.vbar.thumb) ? bar_thumb : bar_track,
-                hover_no_index, column_bar, object);
+            return hover_pick::make(in(x, y, f.vbar.thumb) ? bar_thumb : bar_track,
+                                    hover_no_index, column_bar, object);
         if (f.limits.has_h && in(x, y, f.hbar.track))
-            return hover_pick::make(
-                in(x, y, f.hbar.thumb) ? hbar_thumb : hbar_track,
-                hover_no_index, column_bar, object);
+            return hover_pick::make(in(x, y, f.hbar.thumb) ? hbar_thumb : hbar_track,
+                                    hover_no_index, column_bar, object);
         return shader_data::hover_none;
     }
 
     // 一帧的组合根：metrics → layout → limits → normalize → window → bars/grip → interaction。
     // 只有这里按依赖顺序调用；render/hit 不再派生。
     template <class View>
-    inline void update_table_frame(const ui_new::Widget *owner, const View &view,
-                                   const table_columns &columns,
-                                   const table_size_intent &size,
-                                   table_scroll_intent &scroll,
-                                   const table_interaction &interaction,
-                                   table_frame<View> &frame, float screen_w,
-                                   float screen_h, float fb_w, float fb_h,
-                                   float dt) noexcept
+    inline void update_table_frame(
+        const ui_new::Widget *owner, const View &view, const table_columns &columns,
+        const table_size_intent &size, table_scroll_intent &scroll,
+        const table_interaction &interaction, table_frame<View> &frame, float screen_w,
+        float screen_h, float fb_w, float fb_h, float dt) noexcept
     {
-        frame.metrics = calc_metrics(view, columns);
+        frame.metrics = calc_metrics(view, columns); //内容有多大？
         frame.layout = calc_layout(owner, size, frame.metrics, columns, screen_w,
                                    screen_h, fb_w, fb_h);
         frame.limits = calc_scroll_limits(frame.layout, frame.metrics);
         // 顺序就是依赖顺序：layout -> limits -> normalize -> window -> bars/grip
         normalize_scroll(scroll, frame.limits, dt);
         frame.window = calc_window(view, frame.layout, frame.metrics, scroll);
-        frame.vbar = calc_scroll_bar(bar_axis::vertical, frame.layout,
-                                     frame.limits, scroll);
-        frame.hbar = calc_scroll_bar(bar_axis::horizontal, frame.layout,
-                                     frame.limits, scroll);
+        frame.vbar =
+            calc_scroll_bar(bar_axis::vertical, frame.layout, frame.limits, scroll);
+        frame.hbar =
+            calc_scroll_bar(bar_axis::horizontal, frame.layout, frame.limits, scroll);
         frame.grip = calc_resize_grip(frame.layout);
 
         // interaction 只盖章，不参与几何；组件自己保存 hover/active。
@@ -11421,8 +11400,8 @@ namespace table_ui
         frame.scroll_x = scroll.x; // 横向像素偏移快照
         frame.frac_y = static_cast<float>(scroll.y) -
                        static_cast<float>(frame.window.first) * table_row_h;
-        frame.full_scissor = to_scissor({0, 0, screen_w, screen_h}, screen_w,
-                                        screen_h, fb_w, fb_h);
+        frame.full_scissor =
+            to_scissor({0, 0, screen_w, screen_h}, screen_w, screen_h, fb_w, fb_h);
         frame.valid = true;
     }
 
@@ -11444,29 +11423,6 @@ namespace table_ui
             std::string modified_at; // ISO 8601 UTC，如 "2026-10-10T09:30:00Z"
             Kind kind;
             std::string path;
-        };
-
-        static constexpr auto cell_value = [](const row_type &row,
-                                              std::size_t column) -> std::string {
-            switch (column)
-            {
-            case 0:
-                return std::format("{}", row.id);
-            case 1:
-                return row.name;
-            case 2:
-                return std::string(status_name(row.status));
-            case 3:
-                return std::format("{:.1f} KB",
-                                   static_cast<double>(row.size_bytes) / 1024.0);
-            case 4:
-                return row.modified_at;
-            case 5:
-                return std::string(kind_name(row.kind));
-            case 6:
-                return row.path;
-            }
-            return {};
         };
 
         auto parsed = parse_rows<row_type>(kBackendResponseJson);
@@ -11552,12 +11508,11 @@ namespace table_ui
             field<"drag_intent">(table_drag_intent{}),
             field<"pointer_state">(table_pointer_state{}),
             field<"interaction">(table_interaction{}),
-            field<"view_spec">(table_view_spec{}),
-            field<"view_demo">(table_view_demo{}),
+            field<"view_spec">(table_view_spec{}), field<"view_demo">(table_view_demo{}),
             field<"view_cache">(view_cache{std::move(initial_view)}),
             field<"frame">(frame_box{}),
             method<"render">([](auto &&self, ui_new::ScreenWidget *screen,
-                                 ui_new::Widget *owner, render_context &ctx) {
+                                ui_new::Widget *owner, render_context &ctx) {
                 self.owner = owner;
 
                 // render 只读 frame：layout/limits/window/bars 都在 tick 里算好。
@@ -11578,8 +11533,7 @@ namespace table_ui
                 using Submit = DrawImpl;
                 const std::uint32_t *row_keys =
                     win.count != 0 ? view.index().data() + win.first : nullptr;
-                Submit submit{&ctx, object, row_keys, &f.hover_cell,
-                              &f.active_cell};
+                Submit submit{&ctx, object, row_keys, &f.hover_cell, &f.active_cell};
 
                 const float table_x = vp.table.x;
                 const float table_y = vp.table.y;
@@ -11595,8 +11549,7 @@ namespace table_ui
                 std::array<float, 7> column_w{};
                 for (std::size_t c = 0; c < 7; ++c)
                 {
-                    column_x[c] = table_x + vp.col_x[c] -
-                                  static_cast<float>(f.scroll_x);
+                    column_x[c] = table_x + vp.col_x[c] - static_cast<float>(f.scroll_x);
                     column_w[c] = metrics.col_w[c];
                 }
 
@@ -11614,11 +11567,11 @@ namespace table_ui
                                          0.0F, 1.0F,
                                          hover_pick::make(hover_no_index, hover_no_index,
                                                           hover_no_index, object)));
-                submit(ui_dao::shape_border(
-                    {table_x, table_y, table_w, table_h}, dao_view, 8.0F,
-                    {1.0F, 1.0F, 1.0F, 0.10F}, 1.0F,
-                    hover_pick::make(hover_no_index, hover_no_index, hover_no_index,
-                                     object)));
+                submit(
+                    ui_dao::shape_border({table_x, table_y, table_w, table_h}, dao_view,
+                                         8.0F, {1.0F, 1.0F, 1.0F, 0.10F}, 1.0F,
+                                         hover_pick::make(hover_no_index, hover_no_index,
+                                                          hover_no_index, object)));
 
                 enum : std::uint32_t
                 {
@@ -11711,32 +11664,32 @@ namespace table_ui
                 submit.row_keys = row_keys;
 
                 // views 只决。columns 。column_w�?               // 下面的固定算法始终存在，每个函数入口。is_selected 判断�?               // 公共渲染片段，仍然无捕获�?
-                static constexpr auto header_render =
-                    [](auto &submit, auto &view, const auto &x, const auto &w,
-                       std::uint32_t col, float y0, int pass, std::string_view title) {
-                        if (!is_selected(w, col))
-                            return;
-                        // pass 0 = 底色，pass 1 = 标题文字：这是两个不同的 part�?                       // 不能共用一。hover，否则表头文字会被报。background�?                       // element 就是 pass�?= 底色�?= 标题文字（对。[col,0] / [col,1]）�?
-                        const hover_data hover =
-                            hover_pick::make(static_cast<std::uint32_t>(pass),
-                                             hover_no_index, col, submit.object);
-                        // pass 0：背。Shape；pass 1：标。TexQuad�?
-                        if (pass == 0)
-                        {
-                            const bool hot =
-                                submit.cell_hovered(hover_no_index, col) ||
-                                submit.cell_active(hover_no_index, col);
-                            submit(ui_dao::sdf_shape(
-                                {x[col], y0, w[col], 36.0F}, view, 0.0F,
-                                hot ? glm::vec4{0.18F, 0.21F, 0.26F, 1.0F}
-                                    : glm::vec4{0.14F, 0.16F, 0.20F, 1.0F},
-                                {}, 0.0F, 0.0F, 1.0F, hover));
-                        }
-                        else
-                            draw_text(submit, view, x[col], y0, w[col], 36.0F,
-                                      x[col] + 10.0F, title, 14.0F,
-                                      {0.78F, 0.82F, 0.90F, 1.0F}, hover);
-                    };
+                static constexpr auto header_render = [](auto &submit, auto &view,
+                                                         const auto &x, const auto &w,
+                                                         std::uint32_t col, float y0,
+                                                         int pass,
+                                                         std::string_view title) {
+                    if (!is_selected(w, col))
+                        return;
+                    // pass 0 = 底色，pass 1 = 标题文字：这是两个不同的 part�?                       // 不能共用一。hover，否则表头文字会被报。background�?                       // element 就是 pass�?= 底色�?= 标题文字（对。[col,0] / [col,1]）�?
+                    const hover_data hover =
+                        hover_pick::make(static_cast<std::uint32_t>(pass), hover_no_index,
+                                         col, submit.object);
+                    // pass 0：背。Shape；pass 1：标。TexQuad�?
+                    if (pass == 0)
+                    {
+                        const bool hot = submit.cell_hovered(hover_no_index, col) ||
+                                         submit.cell_active(hover_no_index, col);
+                        submit(
+                            ui_dao::sdf_shape({x[col], y0, w[col], 36.0F}, view, 0.0F,
+                                              hot ? glm::vec4{0.18F, 0.21F, 0.26F, 1.0F}
+                                                  : glm::vec4{0.14F, 0.16F, 0.20F, 1.0F},
+                                              {}, 0.0F, 0.0F, 1.0F, hover));
+                    }
+                    else
+                        draw_text(submit, view, x[col], y0, w[col], 36.0F, x[col] + 10.0F,
+                                  title, 14.0F, {0.78F, 0.82F, 0.90F, 1.0F}, hover);
+                };
                 static constexpr auto text_column =
                     [](auto &submit, auto &view, const auto &x, const auto &w,
                        std::uint32_t col, float y0, std::size_t rows, const auto &values,
@@ -11764,12 +11717,11 @@ namespace table_ui
                 static constexpr auto render_function = make_aggregate<
                     "render_function", "cell_surface", "status_button", "kind_button",
                     "id_text", "name_text", "status_text", "size_text", "modified_text",
-                    "kind_text", "path_text", "id_header", "name_header",
-                    "status_header", "size_header", "modified_header", "kind_header",
-                    "path_header">(
+                    "kind_text", "path_text", "id_header", "name_header", "status_header",
+                    "size_header", "modified_header", "kind_header", "path_header">(
                     // cell_surface：填满整格的背景/picking；每个可见 cell 一个 Shape。
-                    [](auto &&, auto &submit, auto &view, const auto &x,
-                       const auto &w, float y0, std::size_t rows) {
+                    [](auto &&, auto &submit, auto &view, const auto &x, const auto &w,
+                       float y0, std::size_t rows) {
                         for (std::uint32_t c = 0; c < 7; ++c)
                         {
                             if (w[c] <= 0.0F)
@@ -11779,8 +11731,8 @@ namespace table_ui
                                 const std::uint32_t row = submit.row_of(r);
                                 const table_cell_view cell{
                                     {row, c},
-                                    {x[c], y0 + static_cast<float>(r) * table_row_h,
-                                     w[c], table_row_h},
+                                    {x[c], y0 + static_cast<float>(r) * table_row_h, w[c],
+                                     table_row_h},
                                     submit.cell_hovered(row, c),
                                     submit.cell_active(row, c)};
                                 cell.draw(submit, view, submit.object);
@@ -11968,15 +11920,17 @@ namespace table_ui
                 render_function.template invoke<"cell_surface">(
                     submit, dao_view, column_x, column_w, body_text_y, win.size());
                 render_function.template invoke<"status_button">(
-                    submit, dao_view, column_x, column_w, status, body_text_y, win.size());
+                    submit, dao_view, column_x, column_w, status, body_text_y,
+                    win.size());
                 render_function.template invoke<"kind_button">(
                     submit, dao_view, column_x, column_w, kind, body_text_y, win.size());
                 render_function.template invoke<"id_text">(
                     submit, dao_view, column_x, column_w, id, body_text_y, win.size());
                 render_function.template invoke<"name_text">(
                     submit, dao_view, column_x, column_w, name, body_text_y, win.size());
-                render_function.template invoke<"status_text">(
-                    submit, dao_view, column_x, column_w, status, body_text_y, win.size());
+                render_function.template invoke<"status_text">(submit, dao_view, column_x,
+                                                               column_w, status,
+                                                               body_text_y, win.size());
                 render_function.template invoke<"size_text">(
                     submit, dao_view, column_x, column_w, size, body_text_y, win.size());
                 render_function.template invoke<"modified_text">(
@@ -11996,7 +11950,7 @@ namespace table_ui
                 f.grip.draw(submit, dao_view, object);
             }),
             method<"tick">([storage](auto &&self, ui_new::ScreenWidget *screen,
-                                    ui_new::Widget *owner, render_context &ctx) {
+                                     ui_new::Widget *owner, render_context &ctx) {
                 self.owner = owner;
                 self.arbiter.tick(self, app::elapsed_ms());
                 if (owner == nullptr)
@@ -12082,15 +12036,13 @@ namespace table_ui
                 }
 
                 const auto [sw, sh] = screen->size();
-                const float dt = ctx.clock
-                                     ? std::max(ctx.clock->deltaTime, 0.001F)
-                                     : 0.016F;
+                const float dt =
+                    ctx.clock ? std::max(ctx.clock->deltaTime, 0.001F) : 0.016F;
                 // 同一 tick 用最新 view/spec 重建 frame；render 紧随其后只读。
                 update_table_frame(owner, self.view_cache.view, self.view_spec.columns,
-                                   self.size_intent, self.scroll_intent,
-                                   self.interaction, self.frame.value,
-                                   static_cast<float>(sw), static_cast<float>(sh),
-                                   ctx.fb_w, ctx.fb_h, dt);
+                                   self.size_intent, self.scroll_intent, self.interaction,
+                                   self.frame.value, static_cast<float>(sw),
+                                   static_cast<float>(sh), ctx.fb_w, ctx.fb_h, dt);
             }),
             // widget part end
 
@@ -12147,13 +12099,13 @@ namespace table_ui
                             self.hover_fn ? self.hover_fn.entity() : hover_no_index;
                         // 先几何命中 grip/bars，再回退 GPU hover；
                         // 有效 chrome 命中 z==column_bar，hover_none.z==0。
-                        auto hit = hit_resize_grip(
-                            self.frame.value, self.input_state.pointer_x,
-                            self.input_state.pointer_y, object);
+                        auto hit =
+                            hit_resize_grip(self.frame.value, self.input_state.pointer_x,
+                                            self.input_state.pointer_y, object);
                         if (hit.z != column_bar)
-                            hit = hit_scroll_bars(
-                                self.frame.value, self.input_state.pointer_x,
-                                self.input_state.pointer_y, object);
+                            hit = hit_scroll_bars(self.frame.value,
+                                                  self.input_state.pointer_x,
+                                                  self.input_state.pointer_y, object);
                         self.pointer_state.press =
                             hit.z == column_bar ? hit : self.pointer_state.hover;
                         self.interaction.active_cell =
@@ -12161,8 +12113,7 @@ namespace table_ui
                         self.interaction.active_part =
                             table_part_from_hover(self.pointer_state.press);
                     }
-                    else if (e.button == MouseButtons::eMOUSE_BUTTON_LEFT &&
-                             !e.press())
+                    else if (e.button == MouseButtons::eMOUSE_BUTTON_LEFT && !e.press())
                     {
                         self.interaction.active_cell = {};
                         self.interaction.active_part = table_part::none;
@@ -12185,18 +12136,18 @@ namespace table_ui
                 if (p.x == bar_track)
                 {
                     const bool up = e.y < f.vbar.thumb.y;
-                    self.scroll_intent.target_y = std::clamp(
-                        self.scroll_intent.target_y +
-                            (up ? -f.layout.body.h : f.layout.body.h),
-                        0.0, double(f.limits.max_scroll_y));
+                    self.scroll_intent.target_y =
+                        std::clamp(self.scroll_intent.target_y +
+                                       (up ? -f.layout.body.h : f.layout.body.h),
+                                   0.0, double(f.limits.max_scroll_y));
                 }
                 else if (p.x == hbar_track)
                 {
                     const bool left = e.x < f.hbar.thumb.x;
-                    self.scroll_intent.target_x = std::clamp(
-                        self.scroll_intent.target_x +
-                            (left ? -f.layout.table.w : f.layout.table.w),
-                        0.0, double(f.limits.max_scroll_x));
+                    self.scroll_intent.target_x =
+                        std::clamp(self.scroll_intent.target_x +
+                                       (left ? -f.layout.table.w : f.layout.table.w),
+                                   0.0, double(f.limits.max_scroll_x));
                 }
             }),
             method<"on_double_click">(
@@ -12215,8 +12166,7 @@ namespace table_ui
                 // begin 定模式；move 只改对应 intent；end 清空。
                 switch (e.phase)
                 {
-                case gesture::drag_phase::begin:
-                {
+                case gesture::drag_phase::begin: {
                     d.value = table_drag_intent::mode::none;
                     d.start_w = self.size_intent.preferred_w;
                     d.start_h = self.size_intent.preferred_h;
@@ -12246,11 +12196,10 @@ namespace table_ui
                         const auto &thumb = f.vbar.thumb;
                         if (track.h > thumb.h)
                         {
-                            const float pos = std::clamp(
-                                static_cast<float>(e.y - d.grab), track.y,
-                                track.y + track.h - thumb.h);
-                            const float ratio =
-                                (pos - track.y) / (track.h - thumb.h);
+                            const float pos =
+                                std::clamp(static_cast<float>(e.y - d.grab), track.y,
+                                           track.y + track.h - thumb.h);
+                            const float ratio = (pos - track.y) / (track.h - thumb.h);
                             self.scroll_intent.y = self.scroll_intent.target_y =
                                 static_cast<double>(ratio) * f.limits.max_scroll_y;
                         }
@@ -12261,11 +12210,10 @@ namespace table_ui
                         const auto &thumb = f.hbar.thumb;
                         if (track.w > thumb.w)
                         {
-                            const float pos = std::clamp(
-                                static_cast<float>(e.x - d.grab), track.x,
-                                track.x + track.w - thumb.w);
-                            const float ratio =
-                                (pos - track.x) / (track.w - thumb.w);
+                            const float pos =
+                                std::clamp(static_cast<float>(e.x - d.grab), track.x,
+                                           track.x + track.w - thumb.w);
+                            const float ratio = (pos - track.x) / (track.w - thumb.w);
                             self.scroll_intent.x = self.scroll_intent.target_x =
                                 static_cast<double>(ratio) * f.limits.max_scroll_x;
                         }
@@ -12273,16 +12221,16 @@ namespace table_ui
                     else if (d.value == table_drag_intent::mode::resize &&
                              self.owner != nullptr)
                     {
-                        const float avail_w = std::max(
-                            self.owner->size.width - 2.0 * table_margin, 1.0);
-                        const float avail_h = std::max(
-                            self.owner->size.height - 2.0 * table_margin, 1.0);
-                        self.size_intent.preferred_w = std::clamp(
-                            d.start_w + static_cast<float>(e.x - d.start_px),
-                            self.size_intent.min_w, avail_w);
-                        self.size_intent.preferred_h = std::clamp(
-                            d.start_h + static_cast<float>(e.y - d.start_py),
-                            self.size_intent.min_h, avail_h);
+                        const float avail_w =
+                            std::max(self.owner->size.width - 2.0 * table_margin, 1.0);
+                        const float avail_h =
+                            std::max(self.owner->size.height - 2.0 * table_margin, 1.0);
+                        self.size_intent.preferred_w =
+                            std::clamp(d.start_w + static_cast<float>(e.x - d.start_px),
+                                       self.size_intent.min_w, avail_w);
+                        self.size_intent.preferred_h =
+                            std::clamp(d.start_h + static_cast<float>(e.y - d.start_py),
+                                       self.size_intent.min_h, avail_h);
                     }
                     break;
                 case gesture::drag_phase::end:
@@ -12300,15 +12248,15 @@ namespace table_ui
                 if (!f.valid)
                     return;
                 if (self.input_state.modifier.shift())
-                    self.scroll_intent.target_x = std::clamp(
-                        self.scroll_intent.target_x -
-                            static_cast<double>(e.delta) * 3.0 * 40.0,
-                        0.0, double(f.limits.max_scroll_x));
+                    self.scroll_intent.target_x =
+                        std::clamp(self.scroll_intent.target_x -
+                                       static_cast<double>(e.delta) * 3.0 * 40.0,
+                                   0.0, double(f.limits.max_scroll_x));
                 else
-                    self.scroll_intent.target_y = std::clamp(
-                        self.scroll_intent.target_y -
-                            static_cast<double>(e.delta) * 3.0 * table_row_h,
-                        0.0, double(f.limits.max_scroll_y));
+                    self.scroll_intent.target_y =
+                        std::clamp(self.scroll_intent.target_y -
+                                       static_cast<double>(e.delta) * 3.0 * table_row_h,
+                                   0.0, double(f.limits.max_scroll_y));
             })
             // input part end
         );
