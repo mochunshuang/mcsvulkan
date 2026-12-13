@@ -10543,19 +10543,6 @@ namespace table_ui
     )json";
     // ---- 你的枚举（按实际取值补全）----
     // 名字和渲染层一致；JSON 仍是后端原始 int code，名字用数组按 code 查。
-    enum class Status : std::int32_t
-    {
-        ready = 0,
-        busy = 1,
-        error = 2
-    };
-    enum class Kind : std::int32_t
-    {
-        gltf = 0,
-        png = 1,
-        bin = 2,
-        json = 3
-    };
 
     // 枚举名字全部来自反射（enumerators_of + identifier_of），不再手写数组。
     template <class E>
@@ -10840,7 +10827,6 @@ namespace table_ui
         float table_radius = 8.0F;
         float border_width = 1.0F;
     };
-    inline constexpr table_style table_style_cfg{};
 
     struct table_policy
     {
@@ -10854,19 +10840,6 @@ namespace table_ui
         float min_dt = 0.001F;
         float default_dt = 0.016F;
     };
-    inline constexpr table_policy table_policy_cfg{};
-
-    // 入口结构：只描述一行数据。
-    struct backend_row
-    {
-        std::int64_t id;
-        std::string name;
-        Status status;
-        std::int64_t size_bytes;
-        std::string modified_at; // ISO 8601 UTC，如 "2026-10-10T09:30:00Z"
-        Kind kind;
-        std::string path;
-    };
 
     // 列事实：名字由 row_type 反射生成；宽度/对齐由 traits 提供。
     struct table_column_spec
@@ -10875,210 +10848,21 @@ namespace table_ui
         float width;
         bool right;
     };
-    // backend_row 的定制输入：
-    //   backend_row_detail：style + 列宽/对齐策略
-    //   schema：反射列元数据
-    //   backend_impl：列 id / 渲染函数 / 渲染算法 / 事件
-    // backend_row 本身只描述一行数据。
-    namespace backend_row_detail
-    {
-        struct theme
-        {
-            glm::vec4 background{0.09F, 0.10F, 0.13F, 1.0F};
-            glm::vec4 border{1.0F, 1.0F, 1.0F, 0.10F};
-            glm::vec4 header_bg{0.14F, 0.16F, 0.20F, 1.0F};
-            glm::vec4 header_hover{0.18F, 0.21F, 0.26F, 1.0F};
-            glm::vec4 header_text{0.78F, 0.82F, 0.90F, 1.0F};
-            glm::vec4 cell_text{0.90F, 0.92F, 0.96F, 1.0F};
-            glm::vec4 path_text{0.62F, 0.68F, 0.78F, 1.0F};
-            glm::vec4 cell_hover{1.0F, 1.0F, 1.0F, 0.06F};
-            glm::vec4 cell_active{0.43F, 0.68F, 0.98F, 0.18F};
-
-            glm::vec4 bar_track{1.0F, 1.0F, 1.0F, 0.06F};
-            glm::vec4 bar_track_hover{1.0F, 1.0F, 1.0F, 0.10F};
-            glm::vec4 bar_thumb{0.43F, 0.68F, 0.98F, 0.90F};
-            glm::vec4 bar_thumb_hover{0.55F, 0.78F, 1.0F, 1.0F};
-            glm::vec4 bar_thumb_active{0.70F, 0.86F, 1.0F, 1.0F};
-            glm::vec4 grip{1.0F, 1.0F, 1.0F, 0.05F};
-            glm::vec4 grip_hover{1.0F, 1.0F, 1.0F, 0.12F};
-            glm::vec4 grip_active{0.43F, 0.68F, 0.98F, 0.22F};
-            glm::vec4 grip_dot{0.65F, 0.72F, 0.85F, 0.75F};
-
-            glm::vec4 status_ready{0.30F, 0.72F, 0.48F, 1.0F};
-            glm::vec4 status_busy{0.88F, 0.66F, 0.26F, 1.0F};
-            glm::vec4 status_error{0.88F, 0.35F, 0.32F, 1.0F};
-            glm::vec4 status_unknown{0.60F, 0.60F, 0.60F, 1.0F};
-
-            glm::vec4 kind_gltf{0.42F, 0.72F, 0.98F, 1.0F};
-            glm::vec4 kind_png{0.95F, 0.72F, 0.38F, 1.0F};
-            glm::vec4 kind_bin{0.70F, 0.55F, 0.95F, 1.0F};
-            glm::vec4 kind_json{0.45F, 0.85F, 0.62F, 1.0F};
-            glm::vec4 kind_unknown{0.70F, 0.70F, 0.70F, 1.0F};
-        };
-
-        // 整表共用的文本度量：baseline 与缺字 advance 都属于字体，不属于某列。
-        struct text_style
-        {
-            float baseline_offset = 5.0F;
-            float fallback_advance = 0.5F;
-        };
-
-        // 只属于 header 单元格的几何。
-        struct header_style
-        {
-            float pad_x = 10.0F;
-            float text_px = 14.0F;
-            static constexpr std::uint32_t element_background = 0;
-            static constexpr std::uint32_t element_text = 1;
-        };
-
-        // 只属于普通文本单元格的几何。
-        struct text_cell_style
-        {
-            float pad_x = 10.0F;
-            float text_px = 14.0F;
-            static constexpr std::uint32_t element_text = 0;
-        };
-
-        // 只属于 status 单元格的几何：[2,0] 是 pill，[2,1] 是 label。
-        struct status_cell_style
-        {
-            float pad_x = 10.0F;
-            float pill_h = 20.0F;
-            float pill_extra_w = 18.0F;
-            float text_px = 13.0F;
-            float label_inset = 9.0F;
-            float pill_alpha = 0.25F;
-            static constexpr std::uint32_t element_pill = 0;
-            static constexpr std::uint32_t element_label = 1;
-
-            [[nodiscard]] float pill_y() const noexcept
-            {
-                return (table_style_cfg.row_h - pill_h) * 0.5F;
-            }
-            [[nodiscard]] float pill_radius() const noexcept
-            {
-                return pill_h * 0.5F;
-            }
-            [[nodiscard]] float label_x() const noexcept
-            {
-                return pad_x + label_inset;
-            }
-        };
-
-        // 只属于 kind 单元格的几何：[5,0] 是点，[5,1] 是标签。
-        // 10 是单元格内容左 padding；8 是点径；4 是点半径；11 是点在行内居中。
-        struct kind_cell_style
-        {
-            float pad_x = 10.0F;
-            float dot = 8.0F;
-            float label_gap = 10.0F;
-            float text_px = 14.0F;
-            static constexpr std::uint32_t element_dot = 0;
-            static constexpr std::uint32_t element_label = 1;
-
-            [[nodiscard]] float dot_y() const noexcept
-            {
-                return (table_style_cfg.row_h - dot) * 0.5F;
-            }
-            [[nodiscard]] float dot_radius() const noexcept
-            {
-                return dot * 0.5F;
-            }
-            [[nodiscard]] float label_x() const noexcept
-            {
-                return pad_x + dot + label_gap;
-            }
-        };
-
-        // 只属于 resize 手柄的局部几何。
-        struct resize_grip_style
-        {
-            float radius = 4.0F;
-            float dot = 2.0F;
-            float step = 4.0F;
-            float pad = 4.0F;
-
-            [[nodiscard]] float dot_y(float box_h, int i) const noexcept
-            {
-                return box_h - pad - dot - static_cast<float>(i) * step;
-            }
-            [[nodiscard]] float dot_x(int i) const noexcept
-            {
-                return pad + static_cast<float>(i) * step;
-            }
-        };
-
-        // 运行时样式：CSS-like；修改这个对象即可改变 table 外观。
-        struct style
-        {
-            theme theme{};
-            text_style text_style{};
-            header_style header_style{};
-            text_cell_style text_cell_style{};
-            status_cell_style status_cell_style{};
-            kind_cell_style kind_cell_style{};
-            resize_grip_style resize_grip_style{};
-        };
-
-        struct traits
-        {
-
-            static constexpr auto widths =
-                std::array{64.0F, 200.0F, 100.0F, 100.0F, 190.0F, 90.0F, 300.0F};
-            static constexpr auto rights =
-                std::array{true, false, false, true, false, false, false};
-
-            [[nodiscard]] static constexpr float width(std::size_t i) noexcept
-            {
-                return widths[i];
-            }
-            [[nodiscard]] static constexpr bool right(std::size_t i) noexcept
-            {
-                return rights[i];
-            }
-        };
-    } // namespace backend_row_detail
-
-    using backend_theme = backend_row_detail::theme;
-    using backend_text_style = backend_row_detail::text_style;
-    using backend_header_style = backend_row_detail::header_style;
-    using backend_text_cell_style = backend_row_detail::text_cell_style;
-    using backend_status_cell_style = backend_row_detail::status_cell_style;
-    using backend_kind_cell_style = backend_row_detail::kind_cell_style;
-    using backend_resize_grip_style = backend_row_detail::resize_grip_style;
-    using backend_style = backend_row_detail::style;
-
+    // row_type 反射 → 列名；列宽/对齐在运行时 columns 成员里。
     template <class Row>
-    struct table_impl_traits;
-
-    template <>
-    struct table_impl_traits<backend_row> : backend_row_detail::traits
-    {
-    };
-
-    // row_type 反射 → schema；列名、列数、顺序都不再手写。
-    template <class Row>
-    consteval auto make_table_schema()
+    consteval auto make_column_names()
     {
         constexpr auto members = mcs::vulkan::meta::static_nsdms_of(^^Row);
         constexpr std::size_t count = members.size();
-        std::array<table_column_spec, count> columns{};
-        template for (constexpr auto i : std::views::indices(count))
-        {
-            constexpr auto m = members[i];
-            columns[i] = {std::meta::identifier_of(m), table_impl_traits<Row>::width(i),
-                          table_impl_traits<Row>::right(i)};
-        }
-        return columns;
+        std::array<std::string_view, count> names{};
+        template for (constexpr auto i : std::views::indices(count)) names[i] =
+            std::meta::identifier_of(members[i]);
+        return names;
     }
 
     template <class Row>
-    struct table_schema_of
-    {
-        static constexpr auto columns = make_table_schema<Row>();
-        static constexpr std::size_t count = columns.size();
-    };
+    inline constexpr std::size_t table_column_count =
+        mcs::vulkan::meta::static_nsdms_of(^^Row).size();
 
     // row_type 的成员名 → 列下标；列 id 不再手写。
     template <class Row, static_string Name>
@@ -11094,20 +10878,12 @@ namespace table_ui
         return members.size();
     }
 
-    struct table_demo_config
+    // table 的运行时配置：layout / behavior。demo 属于 backend_impl。
+    struct table_config
     {
-        int phase_count = 6;
-        std::chrono::milliseconds interval{2000};
+        table_style layout{};
+        table_policy policy{};
     };
-    inline constexpr table_demo_config table_demo_cfg{}; // demo 专属，不进生产 state
-
-    // 既有代码使用的 style token；值只在 table_style_cfg 里定义。
-    inline constexpr float table_header_h = table_style_cfg.header_h;
-    inline constexpr float table_row_h = table_style_cfg.row_h;
-    inline constexpr float table_margin = table_style_cfg.margin;
-    inline constexpr float scrollbar_px = table_style_cfg.bar;
-    inline constexpr float corner_px = table_style_cfg.corner;
-    inline constexpr float thumb_min_px = table_style_cfg.thumb_min;
 
     inline constexpr std::uint32_t column_bar = 8;
     inline constexpr std::uint32_t bar_track = 0;
@@ -11121,13 +10897,10 @@ namespace table_ui
     // 用户尺寸意图：只存 preferred/min，不存派生布局。
     struct table_size_intent
     {
-        float preferred_w = table_style_cfg.default_w;
-        float preferred_h = table_style_cfg.default_h;
-        float min_w = table_policy_cfg.min_w;
-        float min_h =
-            table_style_cfg.header_h +
-            static_cast<float>(table_policy_cfg.min_rows) * table_style_cfg.row_h +
-            table_style_cfg.corner;
+        float preferred_w = 0.0F;
+        float preferred_h = 0.0F;
+        float min_w = 0.0F;
+        float min_h = 0.0F;
     };
 
     // 滚动意图：当前/目标；layout 不读它。
@@ -11172,14 +10945,14 @@ namespace table_ui
 
         template <class Event>
         void move_resize(const ui_new::Widget *owner, table_size_intent &size,
-                         const Event &e) const noexcept
+                         const table_style &layout, const Event &e) const noexcept
         {
             if (owner == nullptr)
                 return;
             const float avail_w = std::max(
-                static_cast<float>(owner->size.width) - 2.0F * table_margin, 1.0F);
+                static_cast<float>(owner->size.width) - 2.0F * layout.margin, 1.0F);
             const float avail_h = std::max(
-                static_cast<float>(owner->size.height) - 2.0F * table_margin, 1.0F);
+                static_cast<float>(owner->size.height) - 2.0F * layout.margin, 1.0F);
             size.preferred_w =
                 std::clamp(resize.start_w + static_cast<float>(e.x - resize.start_px),
                            size.min_w, avail_w);
@@ -11187,18 +10960,6 @@ namespace table_ui
                 std::clamp(resize.start_h + static_cast<float>(e.y - resize.start_py),
                            size.min_h, avail_h);
         }
-    };
-
-    // status / kind 是逻辑列，各自有两个 render part。
-    enum class status_part : std::uint32_t
-    {
-        pill = 0,
-        label = 1
-    };
-    enum class kind_part : std::uint32_t
-    {
-        dot = 0,
-        label = 1
     };
 
     // 表格协议：与 row_type 无关的 target / pointer / identity。
@@ -11329,22 +11090,72 @@ namespace table_ui
 
     } // namespace table_protocol
 
+    // ── style contracts：框架组件依赖的最小概念 ──────────────────────────
+    template <class T>
+    concept TableSurfaceTheme = requires(const T &t) {
+        { t.background } -> std::convertible_to<glm::vec4>;
+        { t.border } -> std::convertible_to<glm::vec4>;
+    };
+
+    template <class T>
+    concept TableCellTheme = requires(const T &t) {
+        { t.cell_hover } -> std::convertible_to<glm::vec4>;
+        { t.cell_active } -> std::convertible_to<glm::vec4>;
+    };
+
+    template <class T>
+    concept TableScrollBarTheme = requires(const T &t) {
+        { t.bar_track } -> std::convertible_to<glm::vec4>;
+        { t.bar_track_hover } -> std::convertible_to<glm::vec4>;
+        { t.bar_thumb } -> std::convertible_to<glm::vec4>;
+        { t.bar_thumb_hover } -> std::convertible_to<glm::vec4>;
+        { t.bar_thumb_active } -> std::convertible_to<glm::vec4>;
+    };
+
+    template <class T>
+    concept TableGripTheme = requires(const T &t) {
+        { t.grip } -> std::convertible_to<glm::vec4>;
+        { t.grip_hover } -> std::convertible_to<glm::vec4>;
+        { t.grip_active } -> std::convertible_to<glm::vec4>;
+        { t.grip_dot } -> std::convertible_to<glm::vec4>;
+    };
+
+    template <class T>
+    concept TableComponentTheme = TableSurfaceTheme<T> && TableCellTheme<T> &&
+                                  TableScrollBarTheme<T> && TableGripTheme<T>;
+
+    template <class T>
+    concept TableResizeGripStyle = requires(const T &t, float box_h, int i) {
+        { t.radius } -> std::convertible_to<float>;
+        { t.dot } -> std::convertible_to<float>;
+        { t.step } -> std::convertible_to<float>;
+        { t.pad } -> std::convertible_to<float>;
+        { t.dot_y(box_h, i) } -> std::convertible_to<float>;
+        { t.dot_x(i) } -> std::convertible_to<float>;
+    };
+
+    template <class T>
+    concept TableColumnSpecs = requires(const T &t, std::size_t i) {
+        { t[i].name } -> std::convertible_to<std::string_view>;
+        { t[i].width } -> std::convertible_to<float>;
+        { t[i].right } -> std::convertible_to<bool>;
+    };
+
     // 表体容器：背景 + 边框。无列/行数据，不属于 render_function 的列内容。
     struct table_surface
     {
         rect_ui rect{};
 
-        template <class Submit, class DaoView>
+        template <class Submit, class DaoView, TableSurfaceTheme Theme>
         void draw(Submit &submit, const DaoView &view, std::uint32_t object,
-                  const backend_theme &theme) const
+                  const Theme &theme, const table_style &layout) const
         {
             const auto hover =
                 hover_pick::make(hover_no_index, hover_no_index, hover_no_index, object);
-            submit(ui_dao::sdf_shape(rect, view, table_style_cfg.table_radius,
-                                     theme.background, {}, 0.0F, 0.0F, 1.0F, hover));
-            submit(ui_dao::shape_border(rect, view, table_style_cfg.table_radius,
-                                        theme.border, table_style_cfg.border_width,
-                                        hover));
+            submit(ui_dao::sdf_shape(rect, view, layout.table_radius, theme.background,
+                                     {}, 0.0F, 0.0F, 1.0F, hover));
+            submit(ui_dao::shape_border(rect, view, layout.table_radius, theme.border,
+                                        layout.border_width, hover));
         }
     };
 
@@ -11357,7 +11168,8 @@ namespace table_ui
         bool hovered = false;
         bool active = false;
 
-        [[nodiscard]] glm::vec4 background_fill(const backend_theme &theme) const noexcept
+        template <TableCellTheme Theme>
+        [[nodiscard]] glm::vec4 background_fill(const Theme &theme) const noexcept
         {
             if (active)
                 return theme.cell_active;
@@ -11367,9 +11179,9 @@ namespace table_ui
         }
 
         // 同一个 Shape 同时承担背景与 picking：空闲时 alpha=0，仍写 hover_data。
-        template <class Submit, class DaoView>
+        template <class Submit, class DaoView, TableCellTheme Theme>
         void draw(Submit &submit, const DaoView &view, std::uint32_t object,
-                  const backend_theme &theme) const
+                  const Theme &theme) const
         {
             const hover_data hover =
                 hover_pick::make(hover_no_index, cell.row, cell.column, object);
@@ -11404,13 +11216,6 @@ namespace table_ui
     {
         table_columns<Impl> columns = all_columns<Impl>();
         std::uint64_t revision = 0;
-    };
-
-    // demo 的时间控制，不属于生产 view 数据。
-    struct table_view_demo
-    {
-        int phase = 0;
-        std::chrono::steady_clock::time_point last_switch{};
     };
 
     // 内容事实：只由 view + columns 决定，不存列规格。
@@ -11459,11 +11264,13 @@ namespace table_ui
         bool thumb_hovered = false;
         bool active = false;
 
-        [[nodiscard]] glm::vec4 track_fill(const backend_theme &theme) const noexcept
+        template <TableScrollBarTheme Theme>
+        [[nodiscard]] glm::vec4 track_fill(const Theme &theme) const noexcept
         {
             return track_hovered ? theme.bar_track_hover : theme.bar_track;
         }
-        [[nodiscard]] glm::vec4 thumb_fill(const backend_theme &theme) const noexcept
+        template <TableScrollBarTheme Theme>
+        [[nodiscard]] glm::vec4 thumb_fill(const Theme &theme) const noexcept
         {
             if (active)
                 return theme.bar_thumb_active;
@@ -11515,9 +11322,9 @@ namespace table_ui
         }
 
         // 组件自绘：track → thumb；颜色由 hover/active 决定。
-        template <class Submit, class DaoView>
+        template <class Submit, class DaoView, TableScrollBarTheme Theme>
         void draw(Submit &submit, const DaoView &view, std::uint32_t object,
-                  const backend_theme &theme) const
+                  const Theme &theme) const
         {
             const std::uint32_t track_el =
                 axis == bar_axis::vertical ? bar_track : hbar_track;
@@ -11541,7 +11348,8 @@ namespace table_ui
         bool hovered = false;
         bool active = false;
 
-        [[nodiscard]] glm::vec4 fill(const backend_theme &theme) const noexcept
+        template <TableGripTheme Theme>
+        [[nodiscard]] glm::vec4 fill(const Theme &theme) const noexcept
         {
             if (active)
                 return theme.grip_active;
@@ -11551,10 +11359,10 @@ namespace table_ui
         }
 
         // 组件自绘：底板 + 三个点；状态只影响底板。
-        template <class Submit, class DaoView>
+        template <class Submit, class DaoView, TableGripTheme Theme,
+                  TableResizeGripStyle Style>
         void draw(Submit &submit, const DaoView &view, std::uint32_t object,
-                  const backend_theme &theme,
-                  const backend_resize_grip_style &style) const
+                  const Theme &theme, const Style &style) const
         {
             submit(ui_dao::sdf_shape(
                 rect, view, style.radius, fill(theme), {}, 0.0F, 0.0F, 1.0F,
@@ -11628,47 +11436,57 @@ namespace table_ui
         table_frame<typename Impl::views_type, Impl> frame{};
         Impl impl;
 
-        explicit table_interface(Impl value) : impl(std::move(value)) {}
+        explicit table_interface(Impl value)
+            : size_intent{value.config.layout.default_w, value.config.layout.default_h,
+                          value.config.policy.min_w,
+                          value.config.layout.header_h +
+                              static_cast<float>(value.config.policy.min_rows) *
+                                  value.config.layout.row_h +
+                              value.config.layout.corner},
+              impl(std::move(value))
+        {
+        }
     };
-
-    // UI 逻辑矩形 → framebuffer scissor；fb 与 screen 不同尺寸时按比例换算。
-    [[nodiscard]] inline VkRect2D to_scissor(const rect_ui &r, float screen_w,
-                                             float screen_h, float fb_w,
-                                             float fb_h) noexcept
-    {
-        const float sx = fb_w > 0.0F ? fb_w / screen_w : 1.0F;
-        const float sy = fb_h > 0.0F ? fb_h / screen_h : 1.0F;
-        const int x0 = std::max(0, static_cast<int>(std::floor(r.x * sx)));
-        const int y0 = std::max(0, static_cast<int>(std::floor(r.y * sy)));
-        const int x1 = std::min(static_cast<int>(fb_w > 0.0F ? fb_w : screen_w),
-                                static_cast<int>(std::ceil((r.x + r.w) * sx)));
-        const int y1 = std::min(static_cast<int>(fb_h > 0.0F ? fb_h : screen_h),
-                                static_cast<int>(std::ceil((r.y + r.h) * sy)));
-        return {{x0, y0},
-                {static_cast<std::uint32_t>(std::max(0, x1 - x0)),
-                 static_cast<std::uint32_t>(std::max(0, y1 - y0))}};
-    }
 
     // 与 backend_row 无关的纯几何：metrics → layout → limits → window → bars/grip。
     namespace table_geometry
     {
+        // UI 逻辑矩形 → framebuffer scissor；fb 与 screen 不同尺寸时按比例换算。
+        [[nodiscard]] inline VkRect2D to_scissor(const rect_ui &r, float screen_w,
+                                                 float screen_h, float fb_w,
+                                                 float fb_h) noexcept
+        {
+            const float sx = fb_w > 0.0F ? fb_w / screen_w : 1.0F;
+            const float sy = fb_h > 0.0F ? fb_h / screen_h : 1.0F;
+            const int x0 = std::max(0, static_cast<int>(std::floor(r.x * sx)));
+            const int y0 = std::max(0, static_cast<int>(std::floor(r.y * sy)));
+            const int x1 = std::min(static_cast<int>(fb_w > 0.0F ? fb_w : screen_w),
+                                    static_cast<int>(std::ceil((r.x + r.w) * sx)));
+            const int y1 = std::min(static_cast<int>(fb_h > 0.0F ? fb_h : screen_h),
+                                    static_cast<int>(std::ceil((r.y + r.h) * sy)));
+            return {{x0, y0},
+                    {static_cast<std::uint32_t>(std::max(0, x1 - x0)),
+                     static_cast<std::uint32_t>(std::max(0, y1 - y0))}};
+        }
+
         // 内容事实：view 的行数 + 选中列宽 → rows/content_w/content_h/col_w。
         // 不写 layout、不写 columns、不读 scroll。
-        template <class View, class Impl>
+        template <class View, class Impl, TableColumnSpecs Specs>
         [[nodiscard]] inline table_content_metrics<Impl> metrics(
-            const View &view, const table_columns<Impl> &columns) noexcept
+            const View &view, const table_columns<Impl> &columns,
+            const Specs &column_specs, const table_style &layout) noexcept
         {
-            // 列宽是 Impl 的 schema 事实；选中与否只由 columns 决定。
+            // 列宽来自运行时 column_specs。
             table_content_metrics<Impl> m{};
             m.rows = static_cast<int>(view.size());
             m.col_w.fill(0.0F);
             for (std::size_t i = 0; i < columns.count; ++i)
             {
                 const std::uint8_t c = columns.order[i];
-                m.col_w[c] = Impl::columns[c].width;
-                m.content_w += Impl::columns[c].width;
+                m.col_w[c] = column_specs[c].width;
+                m.content_w += column_specs[c].width;
             }
-            m.content_h = static_cast<float>(m.rows) * table_row_h;
+            m.content_h = static_cast<float>(m.rows) * layout.row_h;
             return m;
         }
 
@@ -11678,20 +11496,20 @@ namespace table_ui
         [[nodiscard]] inline table_layout<Impl> layout(
             const ui_new::Widget *owner, const table_size_intent &size,
             const table_content_metrics<Impl> &metrics,
-            const table_columns<Impl> &columns, float screen_w, float screen_h,
-            float fb_w, float fb_h) noexcept
+            const table_columns<Impl> &columns, const table_style &cfg, float screen_w,
+            float screen_h, float fb_w, float fb_h) noexcept
         {
             table_layout<Impl> vp{};
             if (owner == nullptr)
                 return vp;
-            const float avail_w = std::max(owner->size.width - 2.0 * table_margin, 1.0);
-            const float avail_h = std::max(owner->size.height - 2.0 * table_margin, 1.0);
+            const float avail_w = std::max(owner->size.width - 2.0 * cfg.margin, 1.0);
+            const float avail_h = std::max(owner->size.height - 2.0 * cfg.margin, 1.0);
             const float w = std::min(std::max(size.preferred_w, size.min_w), avail_w);
             const float h = std::min(std::max(size.preferred_h, size.min_h), avail_h);
-            vp.table = {static_cast<float>(owner->offset.x) + table_margin,
-                        static_cast<float>(owner->offset.y) + table_margin, w, h};
-            vp.body = {vp.table.x, vp.table.y + table_header_h, vp.table.w,
-                       std::max(0.0F, vp.table.h - table_header_h)};
+            vp.table = {static_cast<float>(owner->offset.x) + cfg.margin,
+                        static_cast<float>(owner->offset.y) + cfg.margin, w, h};
+            vp.body = {vp.table.x, vp.table.y + cfg.header_h, vp.table.w,
+                       std::max(0.0F, vp.table.h - cfg.header_h)};
             vp.col_x.fill(0.0F);
             float pen = 0.0F;
             for (std::size_t i = 0; i < columns.count; ++i)
@@ -11701,7 +11519,7 @@ namespace table_ui
                 pen += metrics.col_w[c];
             }
             vp.header_scissor =
-                to_scissor({vp.table.x, vp.table.y, vp.table.w, table_header_h}, screen_w,
+                to_scissor({vp.table.x, vp.table.y, vp.table.w, cfg.header_h}, screen_w,
                            screen_h, fb_w, fb_h);
             vp.body_scissor = to_scissor(vp.body, screen_w, screen_h, fb_w, fb_h);
             return vp;
@@ -11738,19 +11556,19 @@ namespace table_ui
 
         // 每帧归一化：先 clamp 当前/目标，再向目标缓动；只改 scroll intent。
         inline void normalize_scroll(table_scroll_intent &s, const scroll_limits &e,
-                                     float dt) noexcept
+                                     float dt, const table_policy &policy) noexcept
         {
             s.target_x = std::clamp(s.target_x, 0.0, double(e.max_scroll_x));
             s.target_y = std::clamp(s.target_y, 0.0, double(e.max_scroll_y));
             s.x = std::clamp(s.x, 0.0, double(e.max_scroll_x));
             s.y = std::clamp(s.y, 0.0, double(e.max_scroll_y));
-            const float k = 1.0F - std::exp(-std::max(dt, table_policy_cfg.min_dt) *
-                                            table_policy_cfg.ease_rate);
+            const float k =
+                1.0F - std::exp(-std::max(dt, policy.min_dt) * policy.ease_rate);
             s.x += (s.target_x - s.x) * k;
             s.y += (s.target_y - s.y) * k;
-            if (std::abs(s.target_x - s.x) < table_policy_cfg.snap_px)
+            if (std::abs(s.target_x - s.x) < policy.snap_px)
                 s.x = s.target_x;
-            if (std::abs(s.target_y - s.y) < table_policy_cfg.snap_px)
+            if (std::abs(s.target_y - s.y) < policy.snap_px)
                 s.y = s.target_y;
         }
 
@@ -11759,8 +11577,8 @@ namespace table_ui
         template <class View, class Impl>
         [[nodiscard]] inline range_window<View> window(
             const View &view, const table_layout<Impl> &vp,
-            const table_content_metrics<Impl> &metrics,
-            const table_scroll_intent &s) noexcept
+            const table_content_metrics<Impl> &metrics, const table_scroll_intent &s,
+            const table_style &cfg, const table_policy &policy) noexcept
         {
             range_window<View> w{};
             w.base = &view;
@@ -11770,12 +11588,12 @@ namespace table_ui
                 w.count = 0;
                 return w;
             }
-            const int capacity = static_cast<int>(std::ceil(vp.body.h / table_row_h));
-            const int first = std::min(static_cast<int>(std::floor(s.y / table_row_h)),
-                                       metrics.rows - 1);
+            const int capacity = static_cast<int>(std::ceil(vp.body.h / cfg.row_h));
+            const int first =
+                std::min(static_cast<int>(std::floor(s.y / cfg.row_h)), metrics.rows - 1);
             w.first = static_cast<std::size_t>(std::max(first, 0));
             w.count = std::min<std::size_t>(
-                static_cast<std::size_t>(capacity + table_policy_cfg.overscan),
+                static_cast<std::size_t>(capacity + policy.overscan),
                 static_cast<std::size_t>(metrics.rows) - w.first);
             return w;
         }
@@ -11786,19 +11604,19 @@ namespace table_ui
         [[nodiscard]] inline scroll_bar bar(bar_axis axis,
                                             const table_layout<Impl> &layout,
                                             const scroll_limits &limits,
-                                            const table_scroll_intent &scroll) noexcept
+                                            const table_scroll_intent &scroll,
+                                            const table_style &cfg) noexcept
         {
             scroll_bar bar{};
             bar.axis = axis;
             if (axis == bar_axis::vertical)
             {
-                bar.track = {layout.table.x + layout.table.w - scrollbar_px,
-                             layout.body.y, scrollbar_px,
-                             std::max(0.0F, layout.body.h - corner_px)};
+                bar.track = {layout.table.x + layout.table.w - cfg.bar, layout.body.y,
+                             cfg.bar, std::max(0.0F, layout.body.h - cfg.corner)};
                 const float content_h = limits.max_scroll_y + layout.body.h;
                 const float thumb_h =
                     std::clamp(bar.track.h * layout.body.h / std::max(content_h, 1.0F),
-                               std::min(thumb_min_px, bar.track.h), bar.track.h);
+                               std::min(cfg.thumb_min, bar.track.h), bar.track.h);
                 const float thumb_y =
                     bar.track.y + (limits.max_scroll_y > 0.0F
                                        ? static_cast<float>(scroll.y) /
@@ -11808,12 +11626,12 @@ namespace table_ui
             }
             else
             {
-                bar.track = {layout.table.x, layout.body.y + layout.body.h - scrollbar_px,
-                             std::max(0.0F, layout.table.w - corner_px), scrollbar_px};
+                bar.track = {layout.table.x, layout.body.y + layout.body.h - cfg.bar,
+                             std::max(0.0F, layout.table.w - cfg.corner), cfg.bar};
                 const float content_w = limits.max_scroll_x + layout.table.w;
                 const float thumb_w =
                     std::clamp(bar.track.w * layout.table.w / std::max(content_w, 1.0F),
-                               std::min(thumb_min_px, bar.track.w), bar.track.w);
+                               std::min(cfg.thumb_min, bar.track.w), bar.track.w);
                 const float thumb_x =
                     bar.track.x + (limits.max_scroll_x > 0.0F
                                        ? static_cast<float>(scroll.x) /
@@ -11824,15 +11642,15 @@ namespace table_ui
             return bar;
         }
 
-        // resize 手柄几何：只依赖 layout；右下角固定 corner_px。
+        // resize 手柄几何：只依赖 layout；右下角固定 config.layout.corner。
         template <class Impl>
-        [[nodiscard]] inline table_resize_grip grip(
-            const table_layout<Impl> &layout) noexcept
+        [[nodiscard]] inline table_resize_grip grip(const table_layout<Impl> &layout,
+                                                    const table_style &cfg) noexcept
         {
             table_resize_grip grip{};
-            grip.rect = {layout.table.x + layout.table.w - corner_px,
-                         layout.table.y + layout.table.h - corner_px, corner_px,
-                         corner_px};
+            grip.rect = {layout.table.x + layout.table.w - cfg.corner,
+                         layout.table.y + layout.table.h - cfg.corner, cfg.corner,
+                         cfg.corner};
             return grip;
         }
 
@@ -11842,24 +11660,28 @@ namespace table_ui
     {
         // 一帧的组合根：metrics → layout → limits → normalize → window → bars/grip → pointer 派生。
         // 只有这里按依赖顺序调用；render/hit 不再派生。
-        template <class View, class Impl>
+        template <class View, class Impl, TableColumnSpecs Specs>
         inline void update(const ui_new::Widget *owner, const View &view,
-                           const table_columns<Impl> &columns,
-                           const table_size_intent &size, table_scroll_intent &scroll,
+                           const table_columns<Impl> &columns, const Specs &column_specs,
+                           const table_config &config, const table_size_intent &size,
+                           table_scroll_intent &scroll,
                            const table_protocol::pointer_state &pointer,
                            table_frame<View, Impl> &frame, float screen_w, float screen_h,
                            float fb_w, float fb_h, float dt) noexcept
         {
-            frame.metrics = metrics(view, columns); //内容有多大？
-            frame.layout = layout(owner, size, frame.metrics, columns, screen_w, screen_h,
-                                  fb_w, fb_h);
+            frame.metrics = metrics(view, columns, column_specs, config.layout);
+            frame.layout = layout(owner, size, frame.metrics, columns, config.layout,
+                                  screen_w, screen_h, fb_w, fb_h);
             frame.limits = limits(frame.layout, frame.metrics);
             // 顺序就是依赖顺序：layout -> limits -> normalize -> window -> bars/grip
-            normalize_scroll(scroll, frame.limits, dt);
-            frame.window = window(view, frame.layout, frame.metrics, scroll);
-            frame.vbar = bar(bar_axis::vertical, frame.layout, frame.limits, scroll);
-            frame.hbar = bar(bar_axis::horizontal, frame.layout, frame.limits, scroll);
-            frame.grip = grip(frame.layout);
+            normalize_scroll(scroll, frame.limits, dt, config.policy);
+            frame.window = window(view, frame.layout, frame.metrics, scroll,
+                                  config.layout, config.policy);
+            frame.vbar = bar(bar_axis::vertical, frame.layout, frame.limits, scroll,
+                             config.layout);
+            frame.hbar = bar(bar_axis::horizontal, frame.layout, frame.limits, scroll,
+                             config.layout);
+            frame.grip = grip(frame.layout, config.layout);
 
             // 组件状态从原始 pointer 派生；不另存一份 interaction。
             const table_protocol::part hover_part =
@@ -11881,7 +11703,7 @@ namespace table_ui
                                     : table_protocol::cell{};
             frame.scroll_x = scroll.x; // 横向像素偏移快照
             frame.frac_y = static_cast<float>(scroll.y) -
-                           static_cast<float>(frame.window.first) * table_row_h;
+                           static_cast<float>(frame.window.first) * config.layout.row_h;
             frame.full_scissor =
                 to_scissor({0, 0, screen_w, screen_h}, screen_w, screen_h, fb_w, fb_h);
             frame.valid = true;
@@ -11937,17 +11759,16 @@ namespace table_ui
             auto &f = self.table.frame;
             if (!f.valid)
                 return;
-            const double step =
-                static_cast<double>(e.delta) * table_policy_cfg.wheel_rows;
+            const auto &cfg = self.table.impl.config;
+            const double step = static_cast<double>(e.delta) * cfg.policy.wheel_rows;
             if (horizontal || self.input_state.modifier.shift())
-                self.table.scroll_intent.target_x =
-                    std::clamp(self.table.scroll_intent.target_x -
-                                   step * table_policy_cfg.hscroll_step,
-                               0.0, double(f.limits.max_scroll_x));
+                self.table.scroll_intent.target_x = std::clamp(
+                    self.table.scroll_intent.target_x - step * cfg.policy.hscroll_step,
+                    0.0, double(f.limits.max_scroll_x));
             else
-                self.table.scroll_intent.target_y =
-                    std::clamp(self.table.scroll_intent.target_y - step * table_row_h,
-                               0.0, double(f.limits.max_scroll_y));
+                self.table.scroll_intent.target_y = std::clamp(
+                    self.table.scroll_intent.target_y - step * cfg.layout.row_h, 0.0,
+                    double(f.limits.max_scroll_y));
         }
 
         template <class Self, class Event>
@@ -12082,7 +11903,8 @@ namespace table_ui
             {
                 if (self.table.drag_intent.value == table_drag_intent::mode::resize)
                     self.table.drag_intent.move_resize(self.table.owner,
-                                                       self.table.size_intent, e);
+                                                       self.table.size_intent,
+                                                       self.table.impl.config.layout, e);
             }
             else
                 (void)self, (void)e;
@@ -12151,41 +11973,6 @@ namespace table_ui
     } // namespace table_input
 
     // ABI v15：submit 只负责把 CPU 造好的图元搬进 builder。
-    struct table_draw_impl
-    {
-        render_context *ctx{};
-        std::uint32_t object{hover_no_index};
-        const std::uint32_t *row_keys{};
-        const table_protocol::cell *hover_cell{};
-        const table_protocol::cell *active_cell{};
-
-        std::uint32_t row_of(std::size_t r) const noexcept
-        {
-            return row_keys ? row_keys[r] : static_cast<std::uint32_t>(r);
-        }
-
-        [[nodiscard]] bool cell_hovered(std::uint32_t row,
-                                        std::uint32_t column) const noexcept
-        {
-            return hover_cell && hover_cell->row == row && hover_cell->column == column;
-        }
-        [[nodiscard]] bool cell_active(std::uint32_t row,
-                                       std::uint32_t column) const noexcept
-        {
-            return active_cell && active_cell->row == row &&
-                   active_cell->column == column;
-        }
-
-        void operator()(const shader_data::Shape &s) const
-        {
-            ctx->cmdBuilder->addInsteance(s);
-        }
-        void operator()(const shader_data::TexQuad &q) const
-        {
-            ctx->cmdBuilder->addInsteance(q);
-        }
-    };
-
     // ═══════════════════════════════════════════════════════════════════════
     // backend：table_impl<Row>（生成数据/schema） + backend_impl（具体实现）
     // ═══════════════════════════════════════════════════════════════════════
@@ -12205,41 +11992,246 @@ namespace table_ui
 
         mcs::vulkan::table::soa_table<row_type> storage;
         view_cache cache;
-        table_view_demo demo;
 
-        using schema = table_schema_of<row_type>;
-        static constexpr std::size_t column_count = schema::count;
-        static constexpr auto &columns = schema::columns;
+        static constexpr std::size_t column_count = table_column_count<row_type>;
     };
 
     // backend_row 的集成点：列元数据 + 渲染函数 + 渲染算法 + 事件。
-    // style 从 backend_row_detail 注入，不在框架里。
-    struct backend_impl : table_impl<backend_row>
+    // style/config/columns 都是 backend_impl 的运行时成员。
+    struct backend_impl
     {
-        using base = table_impl<backend_row>;
-        using impl_type = backend_impl;
-        using row_type = backend_row;
-        using views_type = base::views_type;
-        using schema = base::schema;
-        static constexpr std::size_t column_count = base::column_count;
-        static constexpr auto &columns = base::columns;
+        enum class Status : std::int32_t
+        {
+            ready = 0,
+            busy = 1,
+            error = 2
+        };
+        enum class Kind : std::int32_t
+        {
+            gltf = 0,
+            png = 1,
+            bin = 2,
+            json = 3
+        };
 
-        static constexpr std::size_t id_column = table_column_index<backend_row, "id">();
-        static constexpr std::size_t name_column =
-            table_column_index<backend_row, "name">();
-        static constexpr std::size_t status_column =
-            table_column_index<backend_row, "status">();
+        struct row
+        {
+            std::int64_t id;
+            std::string name;
+            Status status;
+            std::int64_t size_bytes;
+            std::string modified_at;
+            Kind kind;
+            std::string path;
+        };
+
+        struct demo_config
+        {
+            int phase_count = 6;
+            std::chrono::milliseconds interval{2000};
+        };
+
+        struct demo_state
+        {
+            int phase = 0;
+            std::chrono::steady_clock::time_point last_switch{};
+        };
+
+        struct theme
+        {
+            glm::vec4 background{0.09F, 0.10F, 0.13F, 1.0F};
+            glm::vec4 border{1.0F, 1.0F, 1.0F, 0.10F};
+            glm::vec4 header_bg{0.14F, 0.16F, 0.20F, 1.0F};
+            glm::vec4 header_hover{0.18F, 0.21F, 0.26F, 1.0F};
+            glm::vec4 header_text{0.78F, 0.82F, 0.90F, 1.0F};
+            glm::vec4 cell_text{0.90F, 0.92F, 0.96F, 1.0F};
+            glm::vec4 path_text{0.62F, 0.68F, 0.78F, 1.0F};
+            glm::vec4 cell_hover{1.0F, 1.0F, 1.0F, 0.06F};
+            glm::vec4 cell_active{0.43F, 0.68F, 0.98F, 0.18F};
+
+            glm::vec4 bar_track{1.0F, 1.0F, 1.0F, 0.06F};
+            glm::vec4 bar_track_hover{1.0F, 1.0F, 1.0F, 0.10F};
+            glm::vec4 bar_thumb{0.43F, 0.68F, 0.98F, 0.90F};
+            glm::vec4 bar_thumb_hover{0.55F, 0.78F, 1.0F, 1.0F};
+            glm::vec4 bar_thumb_active{0.70F, 0.86F, 1.0F, 1.0F};
+            glm::vec4 grip{1.0F, 1.0F, 1.0F, 0.05F};
+            glm::vec4 grip_hover{1.0F, 1.0F, 1.0F, 0.12F};
+            glm::vec4 grip_active{0.43F, 0.68F, 0.98F, 0.22F};
+            glm::vec4 grip_dot{0.65F, 0.72F, 0.85F, 0.75F};
+
+            glm::vec4 status_ready{0.30F, 0.72F, 0.48F, 1.0F};
+            glm::vec4 status_busy{0.88F, 0.66F, 0.26F, 1.0F};
+            glm::vec4 status_error{0.88F, 0.35F, 0.32F, 1.0F};
+            glm::vec4 status_unknown{0.60F, 0.60F, 0.60F, 1.0F};
+
+            glm::vec4 kind_gltf{0.42F, 0.72F, 0.98F, 1.0F};
+            glm::vec4 kind_png{0.95F, 0.72F, 0.38F, 1.0F};
+            glm::vec4 kind_bin{0.70F, 0.55F, 0.95F, 1.0F};
+            glm::vec4 kind_json{0.45F, 0.85F, 0.62F, 1.0F};
+            glm::vec4 kind_unknown{0.70F, 0.70F, 0.70F, 1.0F};
+        };
+
+        // 整表共用的文本度量：baseline 与缺字 advance 都属于字体，不属于某列。
+        struct text_style
+        {
+            float baseline_offset = 5.0F;
+            float fallback_advance = 0.5F;
+        };
+
+        // 只属于 header 单元格的几何。
+        struct header_style
+        {
+            float pad_x = 10.0F;
+            float text_px = 14.0F;
+            static constexpr std::uint32_t element_background = 0;
+            static constexpr std::uint32_t element_text = 1;
+        };
+
+        // 只属于普通文本单元格的几何。
+        struct text_cell_style
+        {
+            float pad_x = 10.0F;
+            float text_px = 14.0F;
+            static constexpr std::uint32_t element_text = 0;
+        };
+
+        // 只属于 status 单元格的几何：[2,0] 是 pill，[2,1] 是 label。
+        struct status_cell_style
+        {
+            float pad_x = 10.0F;
+            float pill_h = 20.0F;
+            float pill_extra_w = 18.0F;
+            float text_px = 13.0F;
+            float label_inset = 9.0F;
+            float pill_alpha = 0.25F;
+            static constexpr std::uint32_t element_pill = 0;
+            static constexpr std::uint32_t element_label = 1;
+
+            [[nodiscard]] float pill_y(float row_h) const noexcept
+            {
+                return (row_h - pill_h) * 0.5F;
+            }
+            [[nodiscard]] float pill_radius() const noexcept
+            {
+                return pill_h * 0.5F;
+            }
+            [[nodiscard]] float label_x() const noexcept
+            {
+                return pad_x + label_inset;
+            }
+        };
+
+        // 只属于 kind 单元格的几何：[5,0] 是点，[5,1] 是标签。
+        // 10 是单元格内容左 padding；8 是点径；4 是点半径；11 是点在行内居中。
+        struct kind_cell_style
+        {
+            float pad_x = 10.0F;
+            float dot = 8.0F;
+            float label_gap = 10.0F;
+            float text_px = 14.0F;
+            static constexpr std::uint32_t element_dot = 0;
+            static constexpr std::uint32_t element_label = 1;
+
+            [[nodiscard]] float dot_y(float row_h) const noexcept
+            {
+                return (row_h - dot) * 0.5F;
+            }
+            [[nodiscard]] float dot_radius() const noexcept
+            {
+                return dot * 0.5F;
+            }
+            [[nodiscard]] float label_x() const noexcept
+            {
+                return pad_x + dot + label_gap;
+            }
+        };
+
+        // 只属于 resize 手柄的局部几何。
+        struct resize_grip_style
+        {
+            float radius = 4.0F;
+            float dot = 2.0F;
+            float step = 4.0F;
+            float pad = 4.0F;
+
+            [[nodiscard]] float dot_y(float box_h, int i) const noexcept
+            {
+                return box_h - pad - dot - static_cast<float>(i) * step;
+            }
+            [[nodiscard]] float dot_x(int i) const noexcept
+            {
+                return pad + static_cast<float>(i) * step;
+            }
+        };
+
+        // 运行时样式：CSS-like；修改这个对象即可改变 table 外观。
+        struct style
+        {
+            theme theme{};
+            text_style text_style{};
+            header_style header_style{};
+            text_cell_style text_cell_style{};
+            status_cell_style status_cell_style{};
+            kind_cell_style kind_cell_style{};
+            resize_grip_style resize_grip_style{};
+        };
+
+        struct traits
+        {
+            std::array<float, 7> widths{64.0F,  200.0F, 100.0F, 100.0F,
+                                        190.0F, 90.0F,  300.0F};
+            std::array<bool, 7> rights{true, false, false, true, false, false, false};
+
+            [[nodiscard]] float width(std::size_t i) const noexcept
+            {
+                return widths[i];
+            }
+            [[nodiscard]] bool right(std::size_t i) const noexcept
+            {
+                return rights[i];
+            }
+        };
+
+        using impl_type = backend_impl;
+        using row_type = row;
+        using base = table_impl<row>;
+        using views_type = base::views_type;
+        using view_cache = base::view_cache;
+        static constexpr std::size_t column_count = base::column_count;
+        using style_type = style;
+        using traits_type = traits;
+
+        enum class status_part : std::uint32_t
+        {
+            pill = 0,
+            label = 1
+        };
+        enum class kind_part : std::uint32_t
+        {
+            dot = 0,
+            label = 1
+        };
+
+        traits_type traits{};
+        table_config config{};
+        demo_config demo_cfg{};
+        demo_state demo{};
+        std::array<table_column_spec, column_count> columns{};
+        style_type style{};
+        base data;
+
+        static constexpr std::size_t id_column = table_column_index<row, "id">();
+        static constexpr std::size_t name_column = table_column_index<row, "name">();
+        static constexpr std::size_t status_column = table_column_index<row, "status">();
         static constexpr std::size_t size_column =
-            table_column_index<backend_row, "size_bytes">();
+            table_column_index<row, "size_bytes">();
         static constexpr std::size_t modified_column =
-            table_column_index<backend_row, "modified_at">();
-        static constexpr std::size_t kind_column =
-            table_column_index<backend_row, "kind">();
-        static constexpr std::size_t path_column =
-            table_column_index<backend_row, "path">();
+            table_column_index<row, "modified_at">();
+        static constexpr std::size_t kind_column = table_column_index<row, "kind">();
+        static constexpr std::size_t path_column = table_column_index<row, "path">();
 
         [[nodiscard]] static constexpr float table_measure_text(
-            std::string_view s, float px, const backend_text_style &text_style) noexcept
+            std::string_view s, float px, const text_style &text_style) noexcept
         {
             const auto &glyphs = uiAsciiGlyphs();
             float out = 0.0F;
@@ -12258,7 +12250,7 @@ namespace table_ui
                                               float cy, float cw, float ch, float x0,
                                               std::string_view s, float px,
                                               glm::vec4 color, hover_data hover,
-                                              const backend_text_style &text_style)
+                                              const text_style &text_style)
         {
             const auto &glyphs = uiAsciiGlyphs();
             const float baseline = cy + ch * 0.5F + text_style.baseline_offset;
@@ -12290,38 +12282,39 @@ namespace table_ui
             }
         }
 
-        backend_style style{};
+        static_assert(TableComponentTheme<theme>);
+        static_assert(TableResizeGripStyle<resize_grip_style>);
+        static_assert(TableColumnSpecs<decltype(columns)>);
 
         [[nodiscard]] static glm::vec4 status_color(Status s,
-                                                    const backend_theme &theme) noexcept
+                                                    const theme &colors) noexcept
         {
             switch (s)
             {
             case Status::ready:
-                return theme.status_ready;
+                return colors.status_ready;
             case Status::busy:
-                return theme.status_busy;
+                return colors.status_busy;
             case Status::error:
-                return theme.status_error;
+                return colors.status_error;
             }
-            return theme.status_unknown;
+            return colors.status_unknown;
         }
 
-        [[nodiscard]] static glm::vec4 kind_color(Kind k,
-                                                  const backend_theme &theme) noexcept
+        [[nodiscard]] static glm::vec4 kind_color(Kind k, const theme &colors) noexcept
         {
             switch (k)
             {
             case Kind::gltf:
-                return theme.kind_gltf;
+                return colors.kind_gltf;
             case Kind::png:
-                return theme.kind_png;
+                return colors.kind_png;
             case Kind::bin:
-                return theme.kind_bin;
+                return colors.kind_bin;
             case Kind::json:
-                return theme.kind_json;
+                return colors.kind_json;
             }
-            return theme.kind_unknown;
+            return colors.kind_unknown;
         }
 
         [[nodiscard]] static std::string_view status_name(Status s) noexcept
@@ -12364,11 +12357,11 @@ namespace table_ui
                 const std::string s{status_name(status[r])};
                 const float pw =
                     table_measure_text(s, style.text_px, text_style) + style.pill_extra_w;
-                const float y = d.y0 + static_cast<float>(r) * table_row_h;
+                const float y = d.y0 + static_cast<float>(r) * d.layout.row_h;
                 const auto c = status_color(status[r], d.style.theme);
                 d.submit(ui_dao::sdf_shape(
-                    {d.x[status_column] + style.pad_x, y + style.pill_y(), pw,
-                     style.pill_h},
+                    {d.x[status_column] + style.pad_x, y + style.pill_y(d.layout.row_h),
+                     pw, style.pill_h},
                     d.view, style.pill_radius(), {c.r, c.g, c.b, style.pill_alpha}, {},
                     0.0F, 0.0F, 1.0F,
                     hover_pick::make(style.element_pill, d.submit.row_of(r),
@@ -12387,8 +12380,8 @@ namespace table_ui
             {
                 const auto c = status_color(status[r], d.style.theme);
                 table_draw_text(d.submit, d.view, d.x[status_column],
-                                d.y0 + static_cast<float>(r) * table_row_h,
-                                d.w[status_column], table_row_h,
+                                d.y0 + static_cast<float>(r) * d.layout.row_h,
+                                d.w[status_column], d.layout.row_h,
                                 d.x[status_column] + style.label_x(),
                                 std::string{status_name(status[r])}, style.text_px, c,
                                 hover_pick::make(style.element_label, d.submit.row_of(r),
@@ -12406,7 +12399,8 @@ namespace table_ui
             for (std::size_t r = 0; r < d.rows; ++r)
                 d.submit(ui_dao::sdf_shape(
                     {d.x[kind_column] + style.pad_x,
-                     d.y0 + static_cast<float>(r) * table_row_h + style.dot_y(),
+                     d.y0 + static_cast<float>(r) * d.layout.row_h +
+                         style.dot_y(d.layout.row_h),
                      style.dot, style.dot},
                     d.view, style.dot_radius(), kind_color(kind[r], d.style.theme), {},
                     0.0F, 0.0F, 1.0F,
@@ -12423,8 +12417,8 @@ namespace table_ui
             const auto &text_style = d.style.text_style;
             for (std::size_t r = 0; r < d.rows; ++r)
                 table_draw_text(d.submit, d.view, d.x[kind_column],
-                                d.y0 + static_cast<float>(r) * table_row_h,
-                                d.w[kind_column], table_row_h,
+                                d.y0 + static_cast<float>(r) * d.layout.row_h,
+                                d.w[kind_column], d.layout.row_h,
                                 d.x[kind_column] + style.label_x(),
                                 std::string{kind_name(kind[r])}, style.text_px,
                                 kind_color(kind[r], d.style.theme),
@@ -12467,13 +12461,49 @@ namespace table_ui
             auto &f = self.table.frame;
             if (!f.valid)
                 return;
-            auto &view = self.table.impl.cache.view;
+            auto &view = self.table.impl.data.cache.view;
             if (!view)
                 return;
             const auto &metrics = f.metrics;
             const auto &vp = f.layout;
             // frame.window 是行数据的唯一入口；列位置 = layout + scroll_x。
             const auto &win = f.window;
+
+            struct table_draw_impl
+            {
+                render_context *ctx{};
+                std::uint32_t object{hover_no_index};
+                const std::uint32_t *row_keys{};
+                const table_protocol::cell *hover_cell{};
+                const table_protocol::cell *active_cell{};
+
+                std::uint32_t row_of(std::size_t r) const noexcept
+                {
+                    return row_keys ? row_keys[r] : static_cast<std::uint32_t>(r);
+                }
+
+                [[nodiscard]] bool cell_hovered(std::uint32_t row,
+                                                std::uint32_t column) const noexcept
+                {
+                    return hover_cell && hover_cell->row == row &&
+                           hover_cell->column == column;
+                }
+                [[nodiscard]] bool cell_active(std::uint32_t row,
+                                               std::uint32_t column) const noexcept
+                {
+                    return active_cell && active_cell->row == row &&
+                           active_cell->column == column;
+                }
+
+                void operator()(const shader_data::Shape &s) const
+                {
+                    ctx->cmdBuilder->addInsteance(s);
+                }
+                void operator()(const shader_data::TexQuad &q) const
+                {
+                    ctx->cmdBuilder->addInsteance(q);
+                }
+            };
 
             using Submit = table_draw_impl;
             const std::uint32_t *row_keys =
@@ -12503,7 +12533,9 @@ namespace table_ui
                 const std::array<float, impl_type::column_count> &w;
                 float y0;
                 std::size_t rows;
-                const backend_style &style;
+                const style_type &style;
+                const table_style &layout;
+                const std::array<table_column_spec, impl_type::column_count> &specs;
             };
             const table_draw header_draw{submit,
                                          dao_view,
@@ -12511,7 +12543,9 @@ namespace table_ui
                                          columns.w,
                                          table_y,
                                          0,
-                                         self.table.impl.style};
+                                         self.table.impl.style,
+                                         self.table.impl.config.layout,
+                                         self.table.impl.columns};
 
             // 列 accessor 只覆盖 window；不可见列 col_w=0，由 column_visible 跳过。
             auto id = win.template column<0>();
@@ -12523,7 +12557,8 @@ namespace table_ui
             auto path = win.template column<6>();
 
             const table_surface surface{{table_x, table_y, table_w, table_h}};
-            surface.draw(submit, dao_view, object, self.table.impl.style.theme);
+            surface.draw(submit, dao_view, object, self.table.impl.style.theme,
+                         self.table.impl.config.layout);
 
             // 列是否参与当前 layout；w=0 只表示不可见，不是数据被选中。
             static constexpr auto column_visible = [](const auto &w,
@@ -12545,7 +12580,7 @@ namespace table_ui
                 const bool hot = d.submit.cell_hovered(hover_no_index, col) ||
                                  d.submit.cell_active(hover_no_index, col);
                 d.submit(ui_dao::sdf_shape(
-                    {d.x[col], d.y0, d.w[col], table_header_h}, d.view, 0.0F,
+                    {d.x[col], d.y0, d.w[col], d.layout.header_h}, d.view, 0.0F,
                     hot ? d.style.theme.header_hover : d.style.theme.header_bg, {}, 0.0F,
                     0.0F, 1.0F, hover));
             };
@@ -12559,10 +12594,9 @@ namespace table_ui
                     hover_pick::make(d.style.header_style.element_text, hover_no_index,
                                      col, d.submit.object);
                 table_draw_text(d.submit, d.view, d.x[col], d.y0, d.w[col],
-                                table_header_h, d.x[col] + d.style.header_style.pad_x,
-                                impl_type::columns[col].name,
-                                d.style.header_style.text_px, d.style.theme.header_text,
-                                hover, d.style.text_style);
+                                d.layout.header_h, d.x[col] + d.style.header_style.pad_x,
+                                d.specs[col].name, d.style.header_style.text_px,
+                                d.style.theme.header_text, hover, d.style.text_style);
             };
             static constexpr auto text_column = [](const table_draw &d, std::uint32_t col,
                                                    const auto &values, glm::vec4 color,
@@ -12583,9 +12617,10 @@ namespace table_ui
                     const hover_data hover = hover_pick::make(element, d.submit.row_of(r),
                                                               col, d.submit.object);
                     table_draw_text(d.submit, d.view, d.x[col],
-                                    d.y0 + static_cast<float>(r) * table_row_h, d.w[col],
-                                    table_row_h, tx, s, d.style.text_cell_style.text_px,
-                                    color, hover, d.style.text_style);
+                                    d.y0 + static_cast<float>(r) * d.layout.row_h,
+                                    d.w[col], d.layout.row_h, tx, s,
+                                    d.style.text_cell_style.text_px, color, hover,
+                                    d.style.text_style);
                 }
             };
 
@@ -12600,78 +12635,73 @@ namespace table_ui
             };
 
             // render_function 只在 render 内部定义和使用�?
-            static constexpr auto render_function =
-                make_aggregate<"render_function", "cell_surface", "status", "kind",
-                               "id_text", "name_text", "size_text", "modified_text",
-                               "path_text", "header_background", "header_text">(
-                    // cell_surface：填满整格的背景/picking；每个可见 cell 一个 Shape。
-                    [](auto &&, const table_draw &d) {
-                        for (std::uint32_t c = 0; c < impl_type::column_count; ++c)
+            static constexpr auto render_function = make_aggregate<
+                "render_function", "cell_surface", "status", "kind", "id_text",
+                "name_text", "size_text", "modified_text", "path_text",
+                "header_background", "header_text">(
+                // cell_surface：填满整格的背景/picking；每个可见 cell 一个 Shape。
+                [](auto &&, const table_draw &d) {
+                    for (std::uint32_t c = 0; c < impl_type::column_count; ++c)
+                    {
+                        if (!column_visible(d.w, c))
+                            continue;
+                        for (std::size_t r = 0; r < d.rows; ++r)
                         {
-                            if (!column_visible(d.w, c))
-                                continue;
-                            for (std::size_t r = 0; r < d.rows; ++r)
-                            {
-                                const std::uint32_t row = d.submit.row_of(r);
-                                const table_cell_view cell{
-                                    {row, c},
-                                    {d.x[c], d.y0 + static_cast<float>(r) * table_row_h,
-                                     d.w[c], table_row_h},
-                                    d.submit.cell_hovered(row, c),
-                                    d.submit.cell_active(row, c)};
-                                cell.draw(d.submit, d.view, d.submit.object,
-                                          d.style.theme);
-                            }
+                            const std::uint32_t row = d.submit.row_of(r);
+                            const table_cell_view cell{
+                                {row, c},
+                                {d.x[c], d.y0 + static_cast<float>(r) * d.layout.row_h,
+                                 d.w[c], d.layout.row_h},
+                                d.submit.cell_hovered(row, c),
+                                d.submit.cell_active(row, c)};
+                            cell.draw(d.submit, d.view, d.submit.object, d.style.theme);
                         }
-                    },
-                    // 一个逻辑列一个入口；part 选择 pass。
-                    status_render, kind_render,
-                    // [0,0]
-                    [](auto &&, const table_draw &d, const auto &id) {
-                        text_column(d, impl_type::id_column, id, d.style.theme.cell_text,
-                                    impl_type::columns[impl_type::id_column].right,
-                                    impl_type::format_id,
-                                    d.style.text_cell_style.element_text);
-                    },
-                    // [1,0]
-                    [](auto &&, const table_draw &d, const auto &name) {
-                        text_column(
-                            d, impl_type::name_column, name, d.style.theme.cell_text,
-                            impl_type::columns[impl_type::name_column].right,
-                            impl_type::plain, d.style.text_cell_style.element_text);
-                    },
-                    // [3,0]
-                    [](auto &&, const table_draw &d, const auto &size) {
-                        text_column(
-                            d, impl_type::size_column, size, d.style.theme.cell_text,
-                            impl_type::columns[impl_type::size_column].right,
-                            impl_type::format_size, d.style.text_cell_style.element_text);
-                    },
-                    // [4,0]
-                    [](auto &&, const table_draw &d, const auto &modified) {
-                        text_column(d, impl_type::modified_column, modified,
-                                    d.style.theme.cell_text,
-                                    impl_type::columns[impl_type::modified_column].right,
-                                    impl_type::plain,
-                                    d.style.text_cell_style.element_text);
-                    },
-                    // [6,0]
-                    [](auto &&, const table_draw &d, const auto &path) {
-                        text_column(
-                            d, impl_type::path_column, path, d.style.theme.path_text,
-                            impl_type::columns[impl_type::path_column].right,
-                            impl_type::plain, d.style.text_cell_style.element_text);
-                    },
-                    // header_background：所有列的 Shape，一次连续 Shape batch。
-                    [](auto &&, const table_draw &d) {
-                        for (std::uint32_t c = 0; c < impl_type::column_count; ++c)
-                            header_background(d, c);
-                    },
-                    // header_text：所有列的 Glyph，一次连续 Glyph batch。
-                    [](auto &&, const table_draw &d) {
-                        for (std::uint32_t c = 0; c < impl_type::column_count; ++c)
-                            header_text(d, c);
-                    });
+                    }
+                },
+                // 一个逻辑列一个入口；part 选择 pass。
+                status_render, kind_render,
+                // [0,0]
+                [](auto &&, const table_draw &d, const auto &id) {
+                    text_column(d, impl_type::id_column, id, d.style.theme.cell_text,
+                                d.specs[impl_type::id_column].right, impl_type::format_id,
+                                d.style.text_cell_style.element_text);
+                },
+                // [1,0]
+                [](auto &&, const table_draw &d, const auto &name) {
+                    text_column(d, impl_type::name_column, name, d.style.theme.cell_text,
+                                d.specs[impl_type::name_column].right, impl_type::plain,
+                                d.style.text_cell_style.element_text);
+                },
+                // [3,0]
+                [](auto &&, const table_draw &d, const auto &size) {
+                    text_column(d, impl_type::size_column, size, d.style.theme.cell_text,
+                                d.specs[impl_type::size_column].right,
+                                impl_type::format_size,
+                                d.style.text_cell_style.element_text);
+                },
+                // [4,0]
+                [](auto &&, const table_draw &d, const auto &modified) {
+                    text_column(d, impl_type::modified_column, modified,
+                                d.style.theme.cell_text,
+                                d.specs[impl_type::modified_column].right,
+                                impl_type::plain, d.style.text_cell_style.element_text);
+                },
+                // [6,0]
+                [](auto &&, const table_draw &d, const auto &path) {
+                    text_column(d, impl_type::path_column, path, d.style.theme.path_text,
+                                d.specs[impl_type::path_column].right, impl_type::plain,
+                                d.style.text_cell_style.element_text);
+                },
+                // header_background：所有列的 Shape，一次连续 Shape batch。
+                [](auto &&, const table_draw &d) {
+                    for (std::uint32_t c = 0; c < impl_type::column_count; ++c)
+                        header_background(d, c);
+                },
+                // header_text：所有列的 Glyph，一次连续 Glyph batch。
+                [](auto &&, const table_draw &d) {
+                    for (std::uint32_t c = 0; c < impl_type::column_count; ++c)
+                        header_text(d, c);
+                });
 
             // ── 表头：先全部 Shape 底，再全部 Glyph 字 ────────────────
             ctx.cmdBuilder->setScissor(vp.header_scissor);
@@ -12687,7 +12717,9 @@ namespace table_ui
                                        columns.w,
                                        body_text_y,
                                        win.size(),
-                                       self.table.impl.style};
+                                       self.table.impl.style,
+                                       self.table.impl.config.layout,
+                                       self.table.impl.columns};
             render_function.template invoke<"cell_surface">(body_draw);
             render_function.template invoke<"status">(body_draw, status,
                                                       status_part::pill);
@@ -12723,16 +12755,16 @@ namespace table_ui
 
             // demo 只负责时间；生产输入是 view_spec，缓存失效看 spec.revision。
             auto &demo = self.table.impl.demo;
+            auto &config = self.table.impl.config;
             auto &spec = self.table.view_spec;
             const auto now = std::chrono::steady_clock::now();
             if (demo.last_switch.time_since_epoch().count() == 0)
                 demo.last_switch = now;
-            if (now - demo.last_switch >= table_demo_cfg.interval)
+            if (now - demo.last_switch >= self.table.impl.demo_cfg.interval)
             {
                 // demo 的唯一输出：把 phase 映射成生产 spec。
-                static constexpr std::array<table_columns<impl_type>,
-                                            static_cast<std::size_t>(
-                                                table_demo_cfg.phase_count)>
+                static constexpr std::size_t phase_count = 6;
+                static constexpr std::array<table_columns<impl_type>, phase_count>
                     phase_columns{{
                         all_columns<impl_type>(),
                         table_columns<impl_type>{{0, 1, 2, 3}, 4},
@@ -12741,22 +12773,22 @@ namespace table_ui
                         table_columns<impl_type>{{0, 1, 6}, 3},
                         table_columns<impl_type>{{0, 1, 3}, 3},
                     }};
-                demo.phase = (demo.phase + 1) % table_demo_cfg.phase_count;
+                demo.phase = (demo.phase + 1) % phase_count;
                 spec.columns = phase_columns[demo.phase];
                 ++spec.revision;
                 demo.last_switch = now;
             }
 
             // 只有 spec.revision 变化才 O(N) 重建 view；scroll/resize 不进来。
-            if (!self.table.impl.cache.view ||
-                self.table.impl.cache.revision != spec.revision)
+            if (!self.table.impl.data.cache.view ||
+                self.table.impl.data.cache.revision != spec.revision)
             {
                 using namespace mcs::vulkan::table;
                 using namespace mcs::vulkan::table::ops_views;
 
-                auto &view = self.table.impl.cache.view;
+                auto &view = self.table.impl.data.cache.view;
                 // 从全量 index 开始，再 run_views 收窄；只在 revision 变化时做。
-                view.emplace(self.table.impl.storage);
+                view.emplace(self.table.impl.data.storage);
                 switch (demo.phase)
                 {
                 case 0:
@@ -12795,7 +12827,7 @@ namespace table_ui
                     break;
                 }
                 }
-                self.table.impl.cache.revision = spec.revision;
+                self.table.impl.data.cache.revision = spec.revision;
                 // view 变化只让 cell 身份失效。
                 // scroll 是 table intent：x/y 各自属于底部/右侧 bar，
                 // 不因 row set 变化被重置；下一帧 normalize_scroll 只做 clamp。
@@ -12813,14 +12845,14 @@ namespace table_ui
 
             const auto [sw, sh] = screen->size();
             const float dt = ctx.clock
-                                 ? std::max(ctx.clock->deltaTime, table_policy_cfg.min_dt)
-                                 : table_policy_cfg.default_dt;
+                                 ? std::max(ctx.clock->deltaTime, config.policy.min_dt)
+                                 : config.policy.default_dt;
             // 同一 tick 用最新 view/spec 重建 frame；render 紧随其后只读。
-            table_geometry::update(owner, *self.table.impl.cache.view,
-                                   self.table.view_spec.columns, self.table.size_intent,
-                                   self.table.scroll_intent, self.table.pointer_state,
-                                   self.table.frame, static_cast<float>(sw),
-                                   static_cast<float>(sh), ctx.fb_w, ctx.fb_h, dt);
+            table_geometry::update(
+                owner, *self.table.impl.data.cache.view, self.table.view_spec.columns,
+                self.table.impl.columns, config, self.table.size_intent,
+                self.table.scroll_intent, self.table.pointer_state, self.table.frame,
+                static_cast<float>(sw), static_cast<float>(sh), ctx.fb_w, ctx.fb_h, dt);
         }
 
         template <class Self, class Event>
@@ -12857,29 +12889,37 @@ namespace table_ui
         template <class Self>
         [[nodiscard]] static std::string row_text(const Self &self, std::uint32_t row)
         {
-            if (row >= self.table.impl.storage.size())
+            if (row >= self.table.impl.data.storage.size())
                 return "-";
-            const auto &ids = self.table.impl.storage.template column<0>();
-            const auto &names = self.table.impl.storage.template column<1>();
+            const auto &ids = self.table.impl.data.storage.template column<0>();
+            const auto &names = self.table.impl.data.storage.template column<1>();
             return std::format("id={} name={}", ids[row], names[row]);
         }
 
-        explicit backend_impl(mcs::vulkan::table::soa_table<backend_row> storage,
-                              view_cache cache, table_view_demo demo)
-            : base{std::move(storage), std::move(cache), std::move(demo)}
+        explicit backend_impl(mcs::vulkan::table::soa_table<row> storage,
+                              view_cache cache)
+            : data{std::move(storage), std::move(cache)}
         {
+            constexpr auto names = make_column_names<row>();
+            for (std::size_t i = 0; i < column_count; ++i)
+                columns[i] = {names[i], traits.width(i), traits.right(i)};
         }
     };
 
-    // table interface 对 Impl 的要求；make_aggregate<"table"> 只依赖这些。
+    // table interface 对 Impl 的数据契约；方法契约由 make_table_object 的实例化检查。
     template <class Impl>
-    concept TableImpl = requires {
+    concept TableImpl = requires(const Impl &impl) {
         typename Impl::row_type;
         typename Impl::views_type;
-        typename Impl::schema;
+
+        requires std::move_constructible<Impl>;
+        requires mcs::vulkan::table::table_views_like<typename Impl::views_type>;
+        requires std::same_as<typename Impl::views_type::row_type,
+                              typename Impl::row_type>;
 
         { Impl::column_count } -> std::convertible_to<std::size_t>;
-        { Impl::columns } -> std::ranges::range;
+        requires TableColumnSpecs<decltype(impl.columns)>;
+        requires std::same_as<std::remove_cvref_t<decltype(impl.config)>, table_config>;
     };
 
     // table interface：只组装通用状态、协议入口和 Impl 转发。
@@ -13017,7 +13057,7 @@ namespace table_ui
 
     auto make_table()
     {
-        auto parsed = parse_rows<backend_row>(kBackendResponseJson);
+        auto parsed = parse_rows<backend_impl::row>(kBackendResponseJson);
         {
             // 行数 ×3：内容超过表格高度，bar 才有比例（静。demo，和 11 �?4 行同理）
             const auto base = parsed;
@@ -13028,12 +13068,12 @@ namespace table_ui
                     parsed.push_back(std::move(r));
                 }
         }
-        mcs::vulkan::table::soa_table<backend_row> storage;
+        mcs::vulkan::table::soa_table<backend_impl::row> storage;
         storage.reserve(parsed.size());
-        for (auto &row : parsed)
-            storage.push_back(std::move(row));
+        for (auto &r : parsed)
+            storage.push_back(std::move(r));
 
-        backend_impl impl{std::move(storage), {}, {}};
+        backend_impl impl{std::move(storage), {}};
         return make_table_object<backend_impl>(std::move(impl));
     }
 
