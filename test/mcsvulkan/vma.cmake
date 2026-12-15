@@ -285,6 +285,8 @@ ADD_MSDF_DEF(${TARGET_NAME})
 
 add_std_glsl_target(test_ui_ability19_table test_ui_ability19.vert test_ui_ability19.frag)
 ADD_MSDF_DEF(${TARGET_NAME})
+add_std_glsl_target(test_ui_ability20_table test_ui_ability19.vert test_ui_ability19.frag)
+ADD_MSDF_DEF(${TARGET_NAME})
 
 # end
 std_glsl_env_destroy()
