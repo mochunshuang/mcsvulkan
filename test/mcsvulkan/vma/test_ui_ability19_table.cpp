@@ -494,7 +494,7 @@ struct UvTransform
 };
 
 //diff: [test_dod16] start
-// ABI v15：拾取像素不再是 (object_key, packed, object_entity) 的人为拼装，
+// ABI v19：拾取像素不再是 (object_key, packed, object_entity) 的人为拼装，
 // 而是 CPU 定义的 hover_data。这里只保留 CPU 侧的 dirty 版本号工具。
 template <std::size_t Bits>
 class render_version
@@ -591,13 +591,13 @@ struct mesh_data
 };
 inline constexpr mesh_data kQuadMesh{4, 0, 0, 6};
 
-#include "test_ui_ability15_dao.hpp"
+#include "test_ui_ability19_dao.hpp"
 #include "test_ui_ability7_shader_buffers.hpp"
 
 using shader_data::UniformBufferObject;
 
 // ═══════════════════════════════════════════════════════════════════════════
-// ABI v15：拾取像素的内容 = hover_data，完全由 CPU 定义。
+// ABI v19：拾取像素的内容 = hover_data，完全由 CPU 定义。
 //   着色器侧只有一条约束：outPicking = inst.hover（逐字搬运）。
 //   因此这里就是唯一解释 hover_data 的地方。
 // ═══════════════════════════════════════════════════════════════════════════
@@ -3572,7 +3572,7 @@ constexpr auto initPipeline(auto &hardwareCtx, auto &descriptorCtx)
     auto pickResourcesBuild = mcs::vulkan::memory::build_simple_resource(
         {.imageType = VK_IMAGE_TYPE_2D,
          .format =
-             VK_FORMAT_R32G32B32A32_UINT, // ABI v15: 128 位 = 一个原样搬运的 hover_data
+             VK_FORMAT_R32G32B32A32_UINT, // ABI v19: 128 位 = 一个原样搬运的 hover_data
          .extent = {.width = WIDTH, .height = HEIGHT, .depth = 1},
          .mipLevels = 1,
          .arrayLayers = 1,
@@ -3755,7 +3755,7 @@ constexpr auto initPipeline(auto &hardwareCtx, auto &descriptorCtx)
                               },
                               //diff: [test_indirectdraw_no_pick] start
                               {
-                                  // location 1 (拾取：ABI v15 原样输出 hover_data，无任何派生)
+                                  // location 1 (拾取：ABI v19 原样输出 hover_data，无任何派生)
                                   .blendEnable = VK_FALSE,
                                   .colorWriteMask = VK_COLOR_COMPONENT_R_BIT |
                                                     VK_COLOR_COMPONENT_G_BIT |
@@ -10277,6 +10277,31 @@ auto &object_pool()
     return pool;
 }
 
+// table 生成的对象根需要同时提供 hover_fn（对象身份）与 hover_protocol /
+// hover_handler（GPU 通知入口）；input_binding 与 input_event 也必须成对出现。
+// 这些概念把原来分散在 asRenderObject 里的四个 requires 探测合并成显式契约。
+template <class Agg>
+concept HasHoverField = requires(Agg &agg) { agg.hover_fn; };
+template <class Agg>
+concept HasHoverProtocol = requires(Agg &agg) {
+    agg.template invoke<"hover_protocol">();
+    requires std::is_pointer_v<
+        std::remove_cvref_t<decltype(agg.template invoke<"hover_protocol">())>>;
+};
+template <class Agg>
+concept HasHoverHandler = requires(Agg &agg) {
+    agg.template invoke<"hover_handler">(std::declval<shader_data::hover_data>(),
+                                         std::declval<InputCtx &>(),
+                                         static_cast<ui_new::ScreenWidget *>(nullptr));
+};
+template <class Agg>
+concept HasInputBinding = requires(Agg &agg) { agg.input_binding; };
+template <class Agg>
+concept HasInputEvent = requires(Agg &agg) {
+    agg.template invoke<"input_event">(
+        std::declval<const mcs::vulkan::event::position2d_event &>());
+};
+
 namespace render
 {
     // NOTE: 实现 RenderObject 的匿名实现类的效果
@@ -10305,7 +10330,10 @@ namespace render
     {
         using D = std::decay_t<Agg>;
         auto renderObject = std::make_unique<AggRenderObject<D>>(std::forward<Agg>(a));
-        if constexpr (requires() { renderObject->agg.hover_fn; })
+        constexpr bool has_hover = HasHoverField<D>;
+        static_assert(has_hover == HasHoverProtocol<D>,
+                      "hover_fn and hover_protocol must be provided together");
+        if constexpr (has_hover)
         {
             using hover_protocol = std::remove_pointer_t<
                 decltype(std::declval<D>().template invoke<"hover_protocol">())>;
@@ -10314,7 +10342,10 @@ namespace render
         }
 
         // CPU raw input 仍按 Widget 订阅；是否激活由该表的 GPU hover 状态决定。
-        if constexpr (requires() { renderObject->agg.input_binding; })
+        constexpr bool has_input = HasInputBinding<D>;
+        static_assert(has_input == HasInputEvent<D>,
+                      "input_binding and input_event must be provided together");
+        if constexpr (has_input)
             inputTranslation().attach(renderObject->agg.input_binding, renderObject->agg);
         return renderObject;
     }
@@ -10791,11 +10822,12 @@ namespace table_ui
     //                  0xFFFFFFFF = 单元本身（面板 / 表头底 / 单元格底）。
     //   y = row     —— 物理行；0xFFFFFFFF = 没有行（面板 / 表头）。
     //   z = column  —— 物理列；0xFFFFFFFF = 没有列（面板）。
-    //   w = object  —— 对象池下标（派发入口）。
+    //   w = object  —— 对象池下标（派发入口）；0xFFFFFFFF = 没有对象。
+    // 四个字段共用同一个无效值（hover_data::none / hover_invalid）。
     // 解释权在 CPU：这三个数怎么读，由写 [column, element] 的人决定。
     // 着色器对这四个字一个字节的解释都没有，只做 outPicking = inst.hover。
     // ═══════════════════════════════════════════════════════════════════════
-    inline constexpr std::uint32_t hover_no_index = 0xFFFFFFFFu;
+    inline constexpr std::uint32_t hover_no_index = shader_data::hover_invalid;
 
     struct hover_pick
     {
@@ -10845,7 +10877,7 @@ namespace table_ui
     //   1. resize 先于 scroll；layout 的输入不含 scroll。
     //   2. window 只引用 view，不复制；大表每帧 O(visible)。
     //   3. view 只在 spec.revision 变化时重建；scroll/resize 不重建。
-    //   4. bars/grip 命中失败看 z==column_bar；hover_none.z == 0。
+    //   4. bars/grip 命中失败看 z==column_bar；hover_none.z == hover_no_index。
     //   5. scissor 用 framebuffer 坐标；rect_ui 是 UI 逻辑坐标。
     //   6. cell 身份 = row+column；hover/active 不按 cell 存对象。
     // ═══════════════════════════════════════════════════════════════════════
@@ -11104,10 +11136,11 @@ namespace table_ui
     // table：约束命名空间。
     //
     // 输入集合（backend_impl / backend_impl2）的元素：
-    //   Data   : views_type / columns / config
+    //   Data   : row_type / views_type / columns / config / noexcept move
     //   Visual : style.theme / style.resize_grip_style
-    //   Render : apply_render / apply_tick
-    //   Events : on_click / on_double_click / on_triple_click
+    //   Render : apply_tick / build_view / apply_render
+    //   Events : on_click / on_right_click / on_double_click /
+    //            on_triple_click / on_key / on_char（均 noexcept）
     //
     // cell/header 内容怎么注入属于 Render 的内部实现，是输入集合里的一个元素；
     // 框架不把它单独拆成概念，只约束 Render 这一步。
@@ -11204,9 +11237,39 @@ namespace table_ui
             { t.dot_x(i) } -> std::convertible_to<float>;
         };
 
-        // ── impl：当前 backend 的具体输入轮廓 ───────────────────────────
-        // 这些概念允许 SoA / 固定数组 / 成员名 / 静态 hook，
-        // 它们是实现选择，不是 table 的哲学定义。
+        // ── impl：table 的输入契约 ─────────────────────────────────────
+        // Impl 只供应 table 消费的数据与钩子。Impl 自己额外的字段、缓存、
+        // 样式和 demo 状态不属于 table 契约，table 也不读取它们。
+        //
+        // 概念只检查“形状”；以下语义同样是接口的一部分，必须由每个 Impl
+        // 遵守（无法用 concept 静态表达）：
+        //
+        //   Data:
+        //     * columns 按 row 字段顺序提供布局宽度；列数 N = tuple_size。
+        //     * views_type 的元素是 row_type；table 只通过 view.index() 与
+        //       row key 读取当前可见行。
+        //     * config 必须是 table_config；table 读取 layout 的尺寸、
+        //       policy 的 min_rows/min_dt/default_dt 等，其余字段留给 Impl。
+        //     * Impl 会被按值移入 table_interface；必须是 noexcept 可移动，
+        //       且移动后仍可使用。Impl 内部若缓存了指向自身的指针，由 Impl
+        //       自己负责清空或重建（view_cache 由 table 所有）。
+        //
+        //   Visual:
+        //     * style.theme / style.resize_grip_style 是 table 通用组件
+        //       （surface / cell / bar / grip）直接消费的最小视觉集合。
+        //
+        //   Render:
+        //     * apply_tick 每帧调用一次，只更新 Impl 自己的状态和
+        //       self.table.view_spec；必须通过 ++view_spec.revision 声明
+        //       “view 需要重建”。不得自己创建 view、frame 或改 pointer_state。
+        //     * build_view 返回当前 spec 对应的 views_type；table 只在
+        //       view_spec.revision 变化时调用它，并拥有 view 缓存。
+        //     * apply_render 只读 table 生成的 frame 与 Impl 数据，通过
+        //       ctx.cmdBuilder 提交实例；不得修改 frame/pointer_state。
+        //
+        //   Events:
+        //     * 只在 table 已完成 hover 过滤并解析出 header/body target 后
+        //       调用；Impl 不需要再次判断鼠标是否在表内。
         namespace impl
         {
             // SoA 数据视图：当前实现的具体形态。
@@ -11218,13 +11281,15 @@ namespace table_ui
             concept ColumnArray =
                 requires { typename std::tuple_size<std::remove_cvref_t<T>>::type; };
 
-            // 数据输入：row 身份 + 数据视图 + 列事实 + 配置。
+            // 数据输入：row 身份 + 数据视图 + 列事实 + 配置 + noexcept 可移动。
             template <class Impl>
             concept Data = requires(Impl &impl) {
                 typename Impl::row_type;
                 typename Impl::views_type;
 
-                requires std::move_constructible<Impl>;
+                // table 会按值把 Impl 搬进聚合对象；允许抛异常的 move 会让
+                // 半构造的 table 无法清理，所以契约要求 noexcept move。
+                requires std::is_nothrow_move_constructible_v<Impl>;
                 requires Views<typename Impl::views_type>;
                 requires std::same_as<typename Impl::views_type::row_type,
                                       typename Impl::row_type>;
@@ -11235,23 +11300,26 @@ namespace table_ui
                                       table_config>;
             };
 
-            // 视觉输入：框架组件能直接消费的 theme / grip style。
+            // 视觉输入：table 通用组件能直接消费的最小 theme / grip style。
             template <class Impl>
             concept Visual = requires(const Impl &impl) {
                 requires ComponentTheme<decltype(impl.style.theme)>;
                 requires ResizeGripStyle<decltype(impl.style.resize_grip_style)>;
             };
 
-            // 渲染输入：整表绘制的两个入口。cell/header 的内容在这个入口内部。
+            // 渲染输入：状态更新、视图构造、内容绘制三个入口。
+            // table 拥有 view_cache / pointer_state / frame 的生命周期。
             template <class Impl, class Self>
             concept Render = requires(Self &self, ui_new::ScreenWidget *screen,
                                       ui_new::Widget *owner, render_context &ctx) {
                 { Impl::apply_render(self, screen, owner, ctx) } -> std::same_as<void>;
                 { Impl::apply_tick(self, screen, owner, ctx) } -> std::same_as<void>;
+                { Impl::build_view(self) } -> std::same_as<typename Impl::views_type>;
             };
 
             // 事件输入：事件范围由 input::input_tree_path + char 直投通道类型定义。
-            // 这里把它投影成 impl 必须提供的 on_xxx 全集。
+            // 这里把它投影成 impl 必须提供的 on_xxx 全集；框架的调用点都是
+            // noexcept，所以钩子也必须是 noexcept（否则抛异常直接 terminate）。
             template <class Impl, class Self>
             concept Events =
                 requires(Self &self, const table_protocol::header_target &header,
@@ -11262,28 +11330,30 @@ namespace table_ui
                          const input::Trait_triple_click::payload_t &triple_click,
                          const input::key_payload &key,
                          const input::char_payload &character) {
-                    { Impl::on_click(self, header, click) } -> std::same_as<void>;
-                    { Impl::on_click(self, body, click) } -> std::same_as<void>;
+                    {
+                        Impl::on_click(self, header, click)
+                    } noexcept -> std::same_as<void>;
+                    { Impl::on_click(self, body, click) } noexcept -> std::same_as<void>;
                     {
                         Impl::on_right_click(self, header, right_click)
-                    } -> std::same_as<void>;
+                    } noexcept -> std::same_as<void>;
                     {
                         Impl::on_right_click(self, body, right_click)
-                    } -> std::same_as<void>;
+                    } noexcept -> std::same_as<void>;
                     {
                         Impl::on_double_click(self, header, double_click)
-                    } -> std::same_as<void>;
+                    } noexcept -> std::same_as<void>;
                     {
                         Impl::on_double_click(self, body, double_click)
-                    } -> std::same_as<void>;
+                    } noexcept -> std::same_as<void>;
                     {
                         Impl::on_triple_click(self, header, triple_click)
-                    } -> std::same_as<void>;
+                    } noexcept -> std::same_as<void>;
                     {
                         Impl::on_triple_click(self, body, triple_click)
-                    } -> std::same_as<void>;
-                    { Impl::on_key(self, key) } -> std::same_as<void>;
-                    { Impl::on_char(self, character) } -> std::same_as<void>;
+                    } noexcept -> std::same_as<void>;
+                    { Impl::on_key(self, key) } noexcept -> std::same_as<void>;
+                    { Impl::on_char(self, character) } noexcept -> std::same_as<void>;
                 };
 
             // 完整输入边界：Data 可以先在工厂入口检查；
@@ -11588,7 +11658,41 @@ namespace table_ui
     inline constexpr std::size_t table_input_column_count =
         std::tuple_size_v<std::remove_cvref_t<decltype(std::declval<Impl &>().columns)>>;
 
+    // table 自己拥有的 view 缓存。views_type 内部保存指向 Impl::data.storage
+    // 的指针，所以移动缓存时只能丢弃 view，等下一次 tick 重建；不能把旧
+    // 地址的视图指针带过去。
+    template <class View>
+    struct table_view_cache
+    {
+        std::optional<View> view;
+        std::uint64_t revision = 0;
+
+        table_view_cache() = default;
+        table_view_cache(const table_view_cache &) = delete;
+        table_view_cache &operator=(const table_view_cache &) = delete;
+        table_view_cache(table_view_cache &&other) noexcept
+            : view{}, revision(other.revision)
+        {
+            other.view.reset();
+            other.revision = 0;
+        }
+        table_view_cache &operator=(table_view_cache &&other) noexcept
+        {
+            if (this != &other)
+            {
+                view.reset();
+                revision = other.revision;
+                other.view.reset();
+                other.revision = 0;
+            }
+            return *this;
+        }
+    };
+
     // table interface：与 row_type 无关的通用状态。
+    // 这里是 table 自己拥有的状态（尺寸/滚动/拖拽/指针/帧/视图规格/view 缓存），
+    // 以及唯一的 Impl 输入实例。Impl 的钩子只通过 self.table.impl 访问自己
+    // 的数据；框架状态字段的更新时机与语义见上方 Render/Data 契约。
     template <class Impl>
     struct table_interface
     {
@@ -11601,6 +11705,7 @@ namespace table_ui
         table_protocol::pointer_state pointer_state{};
         table_view_spec<column_count> view_spec{};
         table_frame<typename Impl::views_type, column_count> frame{};
+        table_view_cache<typename Impl::views_type> view_cache{};
         Impl impl;
 
         explicit table_interface(Impl value)
@@ -12195,14 +12300,18 @@ namespace table_ui
         using row_type = Row;
         using views_type = mcs::vulkan::table::table_views<row_type>;
 
-        struct view_cache
+        table_impl() = default;
+        table_impl(const table_impl &) = delete;
+        table_impl &operator=(const table_impl &) = delete;
+        table_impl(table_impl &&) noexcept = default;
+        table_impl &operator=(table_impl &&) noexcept = default;
+
+        explicit table_impl(mcs::vulkan::table::soa_table<row_type> storage_) noexcept
+            : storage(std::move(storage_))
         {
-            std::optional<views_type> view;
-            std::uint64_t revision = 0;
-        };
+        }
 
         mcs::vulkan::table::soa_table<row_type> storage;
-        view_cache cache;
 
         static constexpr std::size_t column_count = table_column_count<row_type>;
     };
@@ -12409,7 +12518,6 @@ namespace table_ui
         using row_type = row;
         using base = table_impl<row>;
         using views_type = base::views_type;
-        using view_cache = base::view_cache;
         static constexpr std::size_t column_count = base::column_count;
         using style_type = style;
         using traits_type = traits;
@@ -12674,7 +12782,7 @@ namespace table_ui
             auto &f = self.table.frame;
             if (!f.valid)
                 return;
-            auto &view = self.table.impl.data.cache.view;
+            auto &view = self.table.view_cache.view;
             if (!view)
                 return;
             const auto &metrics = f.metrics;
@@ -12955,26 +13063,72 @@ namespace table_ui
                         self.table.impl.style.resize_grip_style);
         }
 
+        // 构建一次当前 demo phase 对应的 view。table 框架只在
+        // view_spec.revision 变化时调用它，并缓存返回值。
         template <class Self>
-        static void apply_tick(Self &self, ui_new::ScreenWidget *screen,
-                               ui_new::Widget *owner, render_context &ctx)
+        static views_type build_view(Self &self)
         {
+            using namespace mcs::vulkan::table;
+            using namespace mcs::vulkan::table::ops_views;
 
-            self.table.owner = owner;
-            self.arbiter.tick(self, app::elapsed_ms());
-            if (owner == nullptr)
-                return;
+            views_type view{self.table.impl.data.storage};
+            auto &demo = self.table.impl.demo;
+            switch (demo.phase)
+            {
+            case 0:
+                break;
+            case 1: {
+                filter_eq<"status", Status> ready{Status::ready};
+                sort_by<"size_bytes"> desc{false};
+                run_views(view, ready, desc);
+                break;
+            }
+            case 2: {
+                filter_eq<"kind", Kind> png{Kind::png};
+                sort_by<"name"> asc{true};
+                run_views(view, png, asc);
+                break;
+            }
+            case 3: {
+                filter_between<"size_bytes"> range{20000, 60000};
+                sort_by<"size_bytes"> desc{false};
+                sort_by<"status"> status{true};
+                run_views(view, range, desc, status);
+                break;
+            }
+            case 4: {
+                filter_in<"status", Status::ready, Status::error> in;
+                sort_by<"id"> desc{false};
+                limit page{0, 4};
+                run_views(view, in, desc, page);
+                break;
+            }
+            case 5: {
+                filter_text_any_contains<"name", "path"> search{"a"};
+                sort_by<"size_bytes"> asc{true};
+                limit page{0, 3};
+                run_views(view, search, asc, page);
+                break;
+            }
+            }
+            std::println("[view] phase={} rows={}", demo.phase, view.size());
+            return view;
+        }
 
+        // 后端只更新自己的策略状态（demo phase -> view_spec）；view 缓存、
+        // pointer_state 清理、frame 几何都由 table 的 tick 统一完成。
+        template <class Self>
+        static void apply_tick(Self &self, ui_new::ScreenWidget *, ui_new::Widget *,
+                               render_context &)
+        {
             // demo 只负责时间；生产输入是 view_spec，缓存失效看 spec.revision。
             auto &demo = self.table.impl.demo;
-            auto &config = self.table.impl.config;
             auto &spec = self.table.view_spec;
             const auto now = std::chrono::steady_clock::now();
             if (demo.last_switch.time_since_epoch().count() == 0)
                 demo.last_switch = now;
             if (now - demo.last_switch >= self.table.impl.demo_cfg.interval)
             {
-                // demo 的唯一输出：把 phase 映射成生产 spec。
                 static constexpr std::size_t phase_count = 6;
                 using columns_type = table_columns<column_count>;
                 static constexpr std::array<columns_type, phase_count> phase_columns{{
@@ -12990,81 +13144,6 @@ namespace table_ui
                 ++spec.revision;
                 demo.last_switch = now;
             }
-
-            // 只有 spec.revision 变化才 O(N) 重建 view；scroll/resize 不进来。
-            if (!self.table.impl.data.cache.view ||
-                self.table.impl.data.cache.revision != spec.revision)
-            {
-                using namespace mcs::vulkan::table;
-                using namespace mcs::vulkan::table::ops_views;
-
-                auto &view = self.table.impl.data.cache.view;
-                // 从全量 index 开始，再 run_views 收窄；只在 revision 变化时做。
-                view.emplace(self.table.impl.data.storage);
-                switch (demo.phase)
-                {
-                case 0:
-                    break;
-                case 1: {
-                    filter_eq<"status", Status> ready{Status::ready};
-                    sort_by<"size_bytes"> desc{false};
-                    run_views(*view, ready, desc);
-                    break;
-                }
-                case 2: {
-                    filter_eq<"kind", Kind> png{Kind::png};
-                    sort_by<"name"> asc{true};
-                    run_views(*view, png, asc);
-                    break;
-                }
-                case 3: {
-                    filter_between<"size_bytes"> range{20000, 60000};
-                    sort_by<"size_bytes"> desc{false};
-                    sort_by<"status"> status{true};
-                    run_views(*view, range, desc, status);
-                    break;
-                }
-                case 4: {
-                    filter_in<"status", Status::ready, Status::error> in;
-                    sort_by<"id"> desc{false};
-                    limit page{0, 4};
-                    run_views(*view, in, desc, page);
-                    break;
-                }
-                case 5: {
-                    filter_text_any_contains<"name", "path"> search{"a"};
-                    sort_by<"size_bytes"> asc{true};
-                    limit page{0, 3};
-                    run_views(*view, search, asc, page);
-                    break;
-                }
-                }
-                self.table.impl.data.cache.revision = spec.revision;
-                // view 变化只让 cell 身份失效。
-                // scroll 是 table intent：x/y 各自属于底部/右侧 bar，
-                // 不因 row set 变化被重置；下一帧 normalize_scroll 只做 clamp。
-                const bool chrome_drag =
-                    self.table.drag_intent.value != table_drag_intent::mode::none &&
-                    self.table.pointer_state.pressed;
-                if (!chrome_drag)
-                {
-                    self.table.pointer_state.hover = shader_data::hover_none;
-                    self.table.pointer_state.press = shader_data::hover_none;
-                    self.table.pointer_state.pressed = false;
-                }
-                std::println("[view] phase={} rows={}", demo.phase, view->size());
-            }
-
-            const auto [sw, sh] = screen->size();
-            const float dt = ctx.clock
-                                 ? std::max(ctx.clock->deltaTime, config.policy.min_dt)
-                                 : config.policy.default_dt;
-            // 同一 tick 用最新 view/spec 重建 frame；render 紧随其后只读。
-            table_geometry::update(
-                owner, *self.table.impl.data.cache.view, self.table.view_spec.columns,
-                self.table.impl.columns, config, self.table.size_intent,
-                self.table.scroll_intent, self.table.pointer_state, self.table.frame,
-                static_cast<float>(sw), static_cast<float>(sh), ctx.fb_w, ctx.fb_h, dt);
         }
 
         template <class Self, class Event>
@@ -13116,9 +13195,8 @@ namespace table_ui
         {
         }
 
-        explicit backend_impl(mcs::vulkan::table::soa_table<row> storage,
-                              view_cache cache)
-            : data{std::move(storage), std::move(cache)}
+        explicit backend_impl(mcs::vulkan::table::soa_table<row> storage)
+            : data{std::move(storage)}
         {
             constexpr auto names = make_column_names<row>();
             for (std::size_t i = 0; i < column_count; ++i)
@@ -13364,7 +13442,6 @@ namespace table_ui
         using row_type = row;
         using base = table_impl<row>;
         using views_type = base::views_type;
-        using view_cache = base::view_cache;
         static constexpr std::size_t column_count = base::column_count;
         using style_type = style;
         using traits_type = traits;
@@ -14087,7 +14164,7 @@ namespace table_ui
             auto &f = self.table.frame;
             if (!f.valid)
                 return;
-            auto &view = self.table.impl.data.cache.view;
+            auto &view = self.table.view_cache.view;
             if (!view)
                 return;
             const auto &metrics = f.metrics;
@@ -14305,16 +14382,72 @@ namespace table_ui
         }
 
         template <class Self>
-        static void apply_tick(Self &self, ui_new::ScreenWidget *screen,
-                               ui_new::Widget *owner, render_context &ctx)
+        static views_type build_view(Self &self)
         {
-            self.table.owner = owner;
-            self.arbiter.tick(self, app::elapsed_ms());
-            if (owner == nullptr)
-                return;
+            using namespace mcs::vulkan::table;
+            using namespace mcs::vulkan::table::ops_views;
 
+            views_type view{self.table.impl.data.storage};
             auto &demo = self.table.impl.demo;
-            auto &config = self.table.impl.config;
+            switch (demo.phase)
+            {
+            case 0: {
+                sort_by<"cpu"> by_cpu{false};
+                run_views(view, by_cpu);
+                demo.sort_column = cpu_column;
+                demo.sort_desc = true;
+                break;
+            }
+            case 1: {
+                filter_in<"state", State::running, State::disk> running;
+                sort_by<"cpu"> by_cpu{false};
+                run_views(view, running, by_cpu);
+                demo.sort_column = cpu_column;
+                demo.sort_desc = true;
+                break;
+            }
+            case 2: {
+                filter_ge<"rss_kb"> heavy{180000};
+                sort_by<"rss_kb"> by_rss{false};
+                run_views(view, heavy, by_rss);
+                demo.sort_column = rss_column;
+                demo.sort_desc = true;
+                break;
+            }
+            case 3: {
+                filter_gt<"threads"> many{18};
+                sort_by<"threads"> by_threads{false};
+                run_views(view, many, by_threads);
+                demo.sort_column = threads_column;
+                demo.sort_desc = true;
+                break;
+            }
+            case 4: {
+                filter_text_any_contains<"name", "command"> gpu{"gpu"};
+                sort_by<"name"> by_name{true};
+                run_views(view, gpu, by_name);
+                demo.sort_column = name_column;
+                demo.sort_desc = false;
+                break;
+            }
+            case 5: {
+                filter_in<"state", State::zombie, State::stopped> dead;
+                sort_by<"uptime_s"> by_uptime{true};
+                run_views(view, dead, by_uptime);
+                demo.sort_column = uptime_column;
+                demo.sort_desc = false;
+                break;
+            }
+            }
+            std::println("[view2] phase={} rows={}", demo.phase, view.size());
+            return view;
+        }
+
+        template <class Self>
+        static void apply_tick(Self &self, ui_new::ScreenWidget *, ui_new::Widget *,
+                               render_context &)
+        {
+            auto &demo = self.table.impl.demo;
             auto &spec = self.table.view_spec;
             const auto now = std::chrono::steady_clock::now();
             if (demo.last_switch.time_since_epoch().count() == 0)
@@ -14326,86 +14459,6 @@ namespace table_ui
                 spec.columns = impl_type::visible_columns();
                 ++spec.revision;
             }
-
-            auto &view = self.table.impl.data.cache.view;
-            if (!view || self.table.impl.data.cache.revision != spec.revision)
-            {
-                using namespace mcs::vulkan::table;
-                using namespace mcs::vulkan::table::ops_views;
-
-                view.emplace(self.table.impl.data.storage);
-                switch (demo.phase)
-                {
-                case 0: {
-                    sort_by<"cpu"> by_cpu{false};
-                    run_views(*view, by_cpu);
-                    demo.sort_column = cpu_column;
-                    demo.sort_desc = true;
-                    break;
-                }
-                case 1: {
-                    filter_in<"state", State::running, State::disk> running;
-                    sort_by<"cpu"> by_cpu{false};
-                    run_views(*view, running, by_cpu);
-                    demo.sort_column = cpu_column;
-                    demo.sort_desc = true;
-                    break;
-                }
-                case 2: {
-                    filter_ge<"rss_kb"> heavy{180000};
-                    sort_by<"rss_kb"> by_rss{false};
-                    run_views(*view, heavy, by_rss);
-                    demo.sort_column = rss_column;
-                    demo.sort_desc = true;
-                    break;
-                }
-                case 3: {
-                    filter_gt<"threads"> many{18};
-                    sort_by<"threads"> by_threads{false};
-                    run_views(*view, many, by_threads);
-                    demo.sort_column = threads_column;
-                    demo.sort_desc = true;
-                    break;
-                }
-                case 4: {
-                    filter_text_any_contains<"name", "command"> gpu{"gpu"};
-                    sort_by<"name"> by_name{true};
-                    run_views(*view, gpu, by_name);
-                    demo.sort_column = name_column;
-                    demo.sort_desc = false;
-                    break;
-                }
-                case 5: {
-                    filter_in<"state", State::zombie, State::stopped> dead;
-                    sort_by<"uptime_s"> by_uptime{true};
-                    run_views(*view, dead, by_uptime);
-                    demo.sort_column = uptime_column;
-                    demo.sort_desc = false;
-                    break;
-                }
-                }
-                self.table.impl.data.cache.revision = spec.revision;
-                const bool chrome_drag =
-                    self.table.drag_intent.value != table_drag_intent::mode::none &&
-                    self.table.pointer_state.pressed;
-                if (!chrome_drag)
-                {
-                    self.table.pointer_state.hover = shader_data::hover_none;
-                    self.table.pointer_state.press = shader_data::hover_none;
-                    self.table.pointer_state.pressed = false;
-                }
-                std::println("[view2] phase={} rows={}", demo.phase, view->size());
-            }
-
-            const auto [sw, sh] = screen->size();
-            const float dt = ctx.clock
-                                 ? std::max(ctx.clock->deltaTime, config.policy.min_dt)
-                                 : config.policy.default_dt;
-            table_geometry::update(owner, *view, spec.columns, self.table.impl.columns,
-                                   config, self.table.size_intent,
-                                   self.table.scroll_intent, self.table.pointer_state,
-                                   self.table.frame, static_cast<float>(sw),
-                                   static_cast<float>(sh), ctx.fb_w, ctx.fb_h, dt);
         }
 
         template <class Self, class Event>
@@ -14502,9 +14555,8 @@ namespace table_ui
             std::println("[input2] char U+{:04X}", e.codepoint);
         }
 
-        explicit backend_impl2(mcs::vulkan::table::soa_table<row> storage,
-                               view_cache cache)
-            : data{std::move(storage), std::move(cache)}
+        explicit backend_impl2(mcs::vulkan::table::soa_table<row> storage)
+            : data{std::move(storage)}
         {
             constexpr auto names = make_column_names<row>();
             for (std::size_t i = 0; i < column_count; ++i)
@@ -14543,6 +14595,169 @@ namespace table_ui
         table::core::Table<decltype(backend_impl2::columns), backend_impl2::views_type,
                            table_frame_for<backend_impl2>>);
 
+    // table 的通用 tick：先让 Impl 更新自己的策略状态，再由 table 统一
+    // 失效/重建 view_cache、清理 pointer_state、更新 frame。
+    // 这样 Impl 不再拥有 view 缓存、指针状态或几何生命周期。
+    template <class Self>
+    inline void table_tick(Self &self, ui_new::ScreenWidget *screen,
+                           ui_new::Widget *owner, render_context &ctx)
+    {
+        using Backend = std::remove_cvref_t<decltype(self.table.impl)>;
+
+        self.table.owner = owner;
+        self.arbiter.tick(self, app::elapsed_ms());
+        if (owner == nullptr)
+            return;
+
+        Backend::apply_tick(self, screen, owner, ctx);
+
+        auto &cache = self.table.view_cache;
+        if (!cache.view || cache.revision != self.table.view_spec.revision)
+        {
+            cache.view.emplace(Backend::build_view(self));
+            cache.revision = self.table.view_spec.revision;
+
+            // view 变化只让 cell 身份失效。scroll 是 table intent：x/y 各自
+            // 属于底部/右侧 bar，不因 row set 变化被重置；下一帧只做 clamp。
+            const bool chrome_drag =
+                self.table.drag_intent.value != table_drag_intent::mode::none &&
+                self.table.pointer_state.pressed;
+            if (!chrome_drag)
+            {
+                self.table.pointer_state.hover = shader_data::hover_none;
+                self.table.pointer_state.press = shader_data::hover_none;
+                self.table.pointer_state.pressed = false;
+            }
+        }
+
+        const auto [sw, sh] = screen->size();
+        const float dt = ctx.clock ? std::max(ctx.clock->deltaTime,
+                                              self.table.impl.config.policy.min_dt)
+                                   : self.table.impl.config.policy.default_dt;
+        table_geometry::update(
+            owner, *cache.view, self.table.view_spec.columns, self.table.impl.columns,
+            self.table.impl.config, self.table.size_intent, self.table.scroll_intent,
+            self.table.pointer_state, self.table.frame, static_cast<float>(sw),
+            static_cast<float>(sh), ctx.fb_w, ctx.fb_h, dt);
+    }
+
+    // ═══════════════════════════════════════════════════════════════════════
+    // headless 自测用的最小 backend。
+    // 它只实现 table::impl::Input 最小集合，验证：
+    //   * 概念边界足够小，不依赖任何 Vulkan / GLFW 窗口；
+    //   * Impl 额外数据（chars）只被自己的钩子使用；
+    //   * 每个 widget 拿到独立的 hover 对象身份，输入按该身份过滤。
+    // ═══════════════════════════════════════════════════════════════════════
+    struct test_backend
+    {
+        struct row
+        {
+            std::int64_t id{};
+        };
+
+        struct theme_type
+        {
+            glm::vec4 background{};
+            glm::vec4 border{};
+            glm::vec4 cell_hover{};
+            glm::vec4 cell_active{};
+            glm::vec4 bar_track{};
+            glm::vec4 bar_track_hover{};
+            glm::vec4 bar_thumb{};
+            glm::vec4 bar_thumb_hover{};
+            glm::vec4 bar_thumb_active{};
+            glm::vec4 grip{};
+            glm::vec4 grip_hover{};
+            glm::vec4 grip_active{};
+            glm::vec4 grip_dot{};
+        };
+        struct resize_grip_style_type
+        {
+            float radius = 4.0F;
+            float dot = 2.0F;
+            float step = 4.0F;
+            float pad = 4.0F;
+            [[nodiscard]] float dot_y(float box_h, int i) const noexcept
+            {
+                return box_h - pad - dot - static_cast<float>(i) * step;
+            }
+            [[nodiscard]] float dot_x(int i) const noexcept
+            {
+                return pad + static_cast<float>(i) * step;
+            }
+        };
+        struct style_type
+        {
+            theme_type theme{};
+            resize_grip_style_type resize_grip_style{};
+        };
+
+        using base = table_impl<row>;
+        using row_type = row;
+        using views_type = base::views_type;
+        static constexpr std::size_t column_count = base::column_count;
+
+        base data;
+        std::array<table_column_spec, column_count> columns{};
+        table_config config{};
+        style_type style{};
+        std::size_t chars = 0;       // 只由 test_backend::on_char 使用
+        std::size_t view_builds = 0; // 只由 test_backend::build_view 使用
+
+        template <class Self>
+        static void apply_render(Self &, ui_new::ScreenWidget *, ui_new::Widget *,
+                                 render_context &) noexcept
+        {
+        }
+        template <class Self>
+        static void apply_tick(Self &, ui_new::ScreenWidget *, ui_new::Widget *,
+                               render_context &) noexcept
+        {
+        }
+        template <class Self>
+        static views_type build_view(Self &self)
+        {
+            ++self.table.impl.view_builds;
+            return views_type{self.table.impl.data.storage};
+        }
+        template <class Self, class Target, class Event>
+        static void on_click(Self &, const Target &, const Event &) noexcept
+        {
+        }
+        template <class Self, class Target, class Event>
+        static void on_right_click(Self &, const Target &, const Event &) noexcept
+        {
+        }
+        template <class Self, class Target, class Event>
+        static void on_double_click(Self &, const Target &, const Event &) noexcept
+        {
+        }
+        template <class Self, class Target, class Event>
+        static void on_triple_click(Self &, const Target &, const Event &) noexcept
+        {
+        }
+        template <class Self>
+        static void on_key(Self &, const input::key_payload &) noexcept
+        {
+        }
+        template <class Self>
+        static void on_char(Self &self, const input::char_payload &) noexcept
+        {
+            ++self.table.impl.chars;
+        }
+    };
+    static_assert(table::impl::Data<test_backend>);
+    static_assert(table::impl::Visual<test_backend>);
+
+    inline test_backend make_test_backend()
+    {
+        test_backend impl{};
+        impl.columns[0] = {"id", 80.0F, false};
+        impl.data.storage.reserve(1);
+        impl.data.storage.push_back(test_backend::row{1});
+        return impl;
+    }
+
     // 自动推出的列数必须和 backend 自己的 schema 一致；不一致在编译期暴露。
     static_assert(table_input_column_count<backend_impl> == backend_impl::column_count);
 
@@ -14576,11 +14791,9 @@ namespace table_ui
                 using Backend = std::remove_cvref_t<decltype(self.table.impl)>;
                 Backend::apply_render(self, screen, owner, ctx);
             }),
-            method<"tick">([](auto &&self, ui_new::ScreenWidget *screen,
-                              ui_new::Widget *owner, render_context &ctx) {
-                using Backend = std::remove_cvref_t<decltype(self.table.impl)>;
-                Backend::apply_tick(self, screen, owner, ctx);
-            }),
+            method<"tick">(
+                [](auto &&self, ui_new::ScreenWidget *screen, ui_new::Widget *owner,
+                   render_context &ctx) { table_tick(self, screen, owner, ctx); }),
             // widget part end
 
             // gpu callback start
@@ -14606,12 +14819,12 @@ namespace table_ui
                     return;
                 }
 
-                // ABI v15：没有枚举、没有位域，只有三个数字�?                //   x = element（就�?[column, element] 的第二个下标�?                //   y = 物理行；0xFFFFFFFF = 没有�?                //   z = 物理列；0xFFFFFFFF = 没有�?                // 怎么解释是设计者的事；这里只把数字读出来�?
+                // ABI v19：x/y/z 只是 CPU 协议数字；框架只做原样读取。
                 const bool has_row = r.y != hover_no_index;
                 const bool has_column = r.z != hover_no_index;
 
                 // 框架只解释协议数字；行内容的解释权在 backend 的 render/hover 定制点。
-                std::println("[hover v15] element={} row={} column={} object={}",
+                std::println("[hover v19] element={} row={} column={} object={}",
                              r.x == hover_no_index ? -1LL : static_cast<long long>(r.x),
                              has_row ? static_cast<long long>(r.y) : -1LL,
                              has_column ? static_cast<long long>(r.z) : -1LL, r.w);
@@ -14729,6 +14942,132 @@ namespace table_ui
         return table;
     }
 
+    // ═══════════════════════════════════════════════════════════════════════
+    // --selftest：table 框架 headless 自测。
+    // 不创建 GLFW 窗口、不创建 Vulkan 设备，直接驱动 aggregate 方法。
+    // ═══════════════════════════════════════════════════════════════════════
+    inline int selftest()
+    {
+        int fails = 0;
+        const auto check = [&](std::string_view what, bool ok) {
+            std::println("  {} {}", ok ? "PASS" : "FAIL", what);
+            if (!ok)
+                ++fails;
+        };
+        check("protocol: hover_none is all invalid",
+              hover_none.x == hover_no_index && hover_none.y == hover_no_index &&
+                  hover_none.z == hover_no_index &&
+                  hover_none.w == hover_no_index);
+
+        // 1) table_impl 只搬运 storage；table_view_cache 移动时必须丢弃
+        //    指向旧 storage 的 view，由下一次 table tick 重建。
+        {
+            test_backend::base a{};
+            a.storage.push_back(test_backend::row{7});
+            test_backend::base b{std::move(a)};
+            check("impl move: storage preserved", b.storage.size() == 1);
+
+            table_view_cache<test_backend::views_type> cache{};
+            cache.view.emplace(b.storage);
+            cache.revision = 3;
+            table_view_cache<test_backend::views_type> moved{std::move(cache)};
+            check("view cache move: view dropped", !moved.view.has_value());
+            check("view cache move: source cleared", !cache.view.has_value());
+            check("view cache move: revision preserved", moved.revision == 3);
+            moved.view.emplace(b.storage);
+            check("view cache rebuild at new address", moved.view->table().size() == 1);
+        }
+
+        // 2) 两个 widget 各自注册 hover_fn，对象身份非 0 且互不相同。
+        auto inputData = inputInit(16.0F / 9.0F);
+        auto inputCtx = InputCtx(inputData);
+        auto widget_a =
+            render::asRenderObject(make_table_object<test_backend>(make_test_backend()));
+        auto widget_b =
+            render::asRenderObject(make_table_object<test_backend>(make_test_backend()));
+        auto &a = widget_a->agg;
+        auto &b = widget_b->agg;
+
+        const auto a_object = a.hover_fn ? a.hover_fn.entity() : hover_no_index;
+        const auto b_object = b.hover_fn ? b.hover_fn.entity() : hover_no_index;
+        check("object id: valid",
+              a_object != hover_no_index && b_object != hover_no_index);
+        check("object id: distinct", a_object != b_object);
+        check("object id: zero is a valid first object", a_object == 0);
+
+        // 2b) table 自己拥有 view 缓存和 frame 生命周期：tick 只构建一次，
+        //     revision 不变时复用，revision 变化时重建。
+        auto root = ui_new::Container("table_root");
+        root.width(800.0).height(600.0).renderObject(std::move(widget_a));
+        std::unique_ptr<ui_new::Widget> root_widget =
+            static_cast<std::unique_ptr<ui_new::Widget>>(std::move(root));
+        ui_new::ScreenWidget screen{ui_new::Size{800.0, 600.0}, std::move(root_widget)};
+        screen.layout();
+        render_context tick_ctx{.cmdBuilder = nullptr,
+                                .input = nullptr,
+                                .clock = nullptr,
+                                .fontSelect = nullptr,
+                                .fb_w = 800.0F,
+                                .fb_h = 600.0F};
+        screen.tick(tick_ctx);
+        check("table tick: builds view once", a.table.impl.view_builds == 1);
+        check("table tick: frame valid", a.table.frame.valid);
+        screen.tick(tick_ctx);
+        check("table tick: view is cached", a.table.impl.view_builds == 1);
+        ++a.table.view_spec.revision;
+        screen.tick(tick_ctx);
+        check("table tick: revision rebuilds view", a.table.impl.view_builds == 2);
+
+        const auto hover_of = [](std::size_t object) {
+            hover_data r{};
+            r.w = static_cast<std::uint32_t>(object);
+            return r;
+        };
+        const auto set_hover = [&](auto &table, const hover_data &r) {
+            table.template invoke<"hover_handler">(r, inputCtx, nullptr);
+        };
+        const auto send_char = [&](auto &table, std::uint32_t cp) {
+            table.template invoke<"input_event">(mcs::vulkan::event::char_event{cp});
+        };
+
+        // 3) 只有 hover.w == 自身 object 的表收到字符。
+        set_hover(a, hover_of(a_object));
+        send_char(a, U'A');
+        send_char(b, U'B');
+        check("filter: hovered table gets char", a.table.impl.chars == 1);
+        check("filter: other table is rejected", b.table.impl.chars == 0);
+
+        // 4) 外部/陈旧 object id 不能唤醒本表。
+        set_hover(a, hover_of(b_object));
+        send_char(a, U'C');
+        check("filter: foreign object is rejected", a.table.impl.chars == 1);
+
+        // 5) leave 清空 hover/press/pressed，之后事件被拒绝。
+        a.table.pointer_state.pressed = true;
+        a.table.pointer_state.press = hover_of(a_object);
+        set_hover(a, hover_none);
+        check("leave: hover cleared", a.table.pointer_state.hover.w == hover_no_index);
+        check("leave: press/pressed cleared",
+              !a.table.pointer_state.pressed &&
+                  a.table.pointer_state.press.w == hover_no_index);
+        send_char(a, U'D');
+        check("leave: later char rejected", a.table.impl.chars == 1);
+
+        // 6) 两个表各自收到自己的 hover，字符互不串扰。
+        set_hover(a, hover_of(a_object));
+        set_hover(b, hover_of(b_object));
+        send_char(a, U'E');
+        send_char(b, U'F');
+        check("two tables: each gets own char",
+              a.table.impl.chars == 2 && b.table.impl.chars == 1);
+        send_char(a, U'G');
+        check("two tables: only A increments",
+              a.table.impl.chars == 3 && b.table.impl.chars == 1);
+
+        std::println("[selftest] table framework: {} failed", fails);
+        return fails;
+    }
+
     auto make_table()
     {
         auto parsed = parse_rows<backend_impl::row>(kBackendResponseJson);
@@ -14747,7 +15086,7 @@ namespace table_ui
         for (auto &r : parsed)
             storage.push_back(std::move(r));
 
-        backend_impl impl{std::move(storage), {}};
+        backend_impl impl{std::move(storage)};
         // 左表：占屏幕 14/25；卡片内边距缩小，给两表并排留空间。
         impl.config.layout.margin = 28.0F;
         impl.config.layout.default_w = 820.0F;
@@ -14769,7 +15108,7 @@ namespace table_ui
         for (auto &r : rows)
             storage.push_back(std::move(r));
 
-        backend_impl2 impl{std::move(storage), {}};
+        backend_impl2 impl{std::move(storage)};
         // 右表：占屏幕 11/25；行更高、表头更高、内容更宽 -> 需要横滚。
         impl.config.layout.margin = 24.0F;
         impl.config.layout.default_w = 760.0F;
@@ -14808,9 +15147,12 @@ namespace table_ui
 
 } // namespace table_ui
 
-int main()
+int main(int argc, char **argv)
 try
 {
+    if (argc > 1 && std::string_view{argv[1]} == "--selftest")
+        return table_ui::selftest();
+
 #ifdef VERT_SHADER_PATH
     std::cout << "VERT_SHADER_PATH: " << VERT_SHADER_PATH << '\n';
 #endif
@@ -15574,7 +15916,10 @@ try
                 .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
                 .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
                 .clearValue = {
-                    .color = {.uint32 = {0, 0, 0, 0}}}}; // ABI v15: 零值 = 无命中
+                    .color = {.uint32 = {shader_data::hover_invalid,
+                                         shader_data::hover_invalid,
+                                         shader_data::hover_invalid,
+                                         shader_data::hover_invalid}}}}; // ABI v19
             VkRenderingAttachmentInfo depth_clear{
                 .sType = sType<VkRenderingAttachmentInfo>(),
                 .imageView = depthResource.imageView(),
@@ -15898,7 +16243,7 @@ try
                                  (currentFrame - 1 + MAX_FRAMES_IN_FLIGHT) %
                                  MAX_FRAMES_IN_FLIGHT;
                              //diff: [test_dod19] start
-                             // ABI v15：回读到的就是 CPU 写进去的 hover_data，不再解码拼装。
+                             // ABI v19：回读到的就是 CPU 写进去的 hover_data，不再解码拼装。
                              auto *data = static_cast<shader_data::hover_data *>(
                                  pickingFrames[readIdx].mapPtr());
                              shader_data::hover_data r = *data;
@@ -15919,7 +16264,7 @@ try
                              const auto notify =
                                  [&](std::uint32_t object,
                                      const shader_data::hover_data &value) {
-                                     if (object == shader_data::hover_none.w)
+                                     if (object == shader_data::hover_invalid)
                                          return;
                                      if (!pool.contains(object))
                                          return;
