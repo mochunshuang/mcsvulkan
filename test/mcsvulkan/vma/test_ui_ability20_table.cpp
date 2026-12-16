@@ -1,4 +1,4 @@
-#include <any>
+﻿#include <any>
 #include <array>
 #include <bit>
 #include <cassert>
@@ -10829,16 +10829,6 @@ namespace table_ui
     // ═══════════════════════════════════════════════════════════════════════
     inline constexpr std::uint32_t hover_no_index = shader_data::hover_invalid;
 
-    struct hover_pick
-    {
-        static constexpr hover_data make(std::uint32_t element, std::uint32_t row,
-                                         std::uint32_t column,
-                                         std::uint32_t object) noexcept
-        {
-            return {element, row, column, object};
-        }
-    };
-
     // ═══════════════════════════════════════════════════════════════════════
     // 表格滚动 / resize 总纲
     // -----------------------------------------------------------------------
@@ -11039,6 +11029,15 @@ namespace table_ui
             }
         };
 
+        // hover_data 的唯一合成函数：table 拥有 element/row/column/object 协议。
+        // 0 是合法值；hover_no_index (0xFFFFFFFF) 才表示该维不存在。
+        [[nodiscard]] inline constexpr shader_data::hover_data make_hover(
+            std::uint32_t element, std::uint32_t row, std::uint32_t column,
+            std::uint32_t object) noexcept
+        {
+            return {element, row, column, object};
+        }
+
         // hover_data → 逻辑组件 part；只有 column_bar 段才算 chrome。
         [[nodiscard]] inline part part_from_hover(
             const shader_data::hover_data &r) noexcept
@@ -11135,10 +11134,36 @@ namespace table_ui
     // ═══════════════════════════════════════════════════════════════════════
     // table：约束命名空间。
     //
+    // 所有权矩阵（ability20 切片，代码即契约）：
+    //   table owns:
+    //     view_spec(columns+revision) / view_cache / frame(metrics/layout/limits/
+    //     window/bars/grip/hover_cell/active_cell/scissors) / pointer_state /
+    //     scroll/size/drag intent / owner / tick 与 render 相位/scissor /
+    //     通用 chrome(surface/bars/grip) / object id→hover_data.w /
+    //     行 key→hover_data.y / 命中协议组装 / DrawSink 适配。
+    //   Impl provides:
+    //     row SoA + schema/columns width + config/theme/resize_grip_style。
+    //     apply_tick(Impl&) -> tick_result（invalidate_view / columns）；
+    //     build_view(Impl&) -> views_type。
+    //     apply_render(Impl&, render_context&, phase) → header/body 内容。
+    //     on_click/... = 语义 target + 自己的状态；on_key 用只读 event_context。
+    //   Impl never sees:
+    //     Self& / frame / pointer_state / view_cache / view_spec / hover_fn /
+    //     object_pool。输出只能走 draw_context(Sink)，命中只能走 hit_*。
+    //   Draw:
+    //     table 做 DrawSink 适配并负责 chrome/scissor 顺序；Impl 提交 UI 实例
+    //     或切 pipeline/camera/mesh 状态后提交 MeshQuad（同一出口）。
+    //   Hit:
+    //     GPU 回读 hover_data；table 解析 target/chrome，Impl 只在 hit_* 给语义
+    //     element/row/column；0 是合法对象/元素/列；0xFFFFFFFF 才是无效值。
+    //   Lifecycle:
+    //     tick → table 执行请求/revision/重建/清 pointer/更新 frame。
+    //     render → table chrome + Impl header→body；events → table 过滤并定 target。
+    //
     // 输入集合（backend_impl / backend_impl2）的元素：
     //   Data   : row_type / views_type / columns / config / noexcept move
     //   Visual : style.theme / style.resize_grip_style
-    //   Render : apply_tick / build_view / apply_render
+    //   Render : apply_tick / build_view / apply_render(header/body phase)
     //   Events : on_click / on_right_click / on_double_click /
     //            on_triple_click / on_key / on_char（均 noexcept）
     //
@@ -11148,7 +11173,8 @@ namespace table_ui
     // 函数形状：
     //   template <table::impl::Data Impl>
     //   auto make_table_object(Impl) -> Object
-    //   入口检查 impl::Data；组装 Object；再用 impl::Input<Impl, Object> 检查完整输入。
+    //   入口检查 impl::Data；组装 Object；再用 impl::Input<Impl> 检查完整输入。
+    //   （Input 不再依赖 Self）。
     // ═══════════════════════════════════════════════════════════════════════
     namespace table
     {
@@ -11237,135 +11263,181 @@ namespace table_ui
             { t.dot_x(i) } -> std::convertible_to<float>;
         };
 
-        // ── impl：table 的输入契约 ─────────────────────────────────────
-        // Impl 只供应 table 消费的数据与钩子。Impl 自己额外的字段、缓存、
-        // 样式和 demo 状态不属于 table 契约，table 也不读取它们。
-        //
-        // 概念只检查“形状”；以下语义同样是接口的一部分，必须由每个 Impl
-        // 遵守（无法用 concept 静态表达）：
-        //
-        //   Data:
-        //     * columns 按 row 字段顺序提供布局宽度；列数 N = tuple_size。
-        //     * views_type 的元素是 row_type；table 只通过 view.index() 与
-        //       row key 读取当前可见行。
-        //     * config 必须是 table_config；table 读取 layout 的尺寸、
-        //       policy 的 min_rows/min_dt/default_dt 等，其余字段留给 Impl。
-        //     * Impl 会被按值移入 table_interface；必须是 noexcept 可移动，
-        //       且移动后仍可使用。Impl 内部若缓存了指向自身的指针，由 Impl
-        //       自己负责清空或重建（view_cache 由 table 所有）。
-        //
-        //   Visual:
-        //     * style.theme / style.resize_grip_style 是 table 通用组件
-        //       （surface / cell / bar / grip）直接消费的最小视觉集合。
-        //
-        //   Render:
-        //     * apply_tick 每帧调用一次，只更新 Impl 自己的状态和
-        //       self.table.view_spec；必须通过 ++view_spec.revision 声明
-        //       “view 需要重建”。不得自己创建 view、frame 或改 pointer_state。
-        //     * build_view 返回当前 spec 对应的 views_type；table 只在
-        //       view_spec.revision 变化时调用它，并拥有 view 缓存。
-        //     * apply_render 只读 table 生成的 frame 与 Impl 数据，通过
-        //       ctx.cmdBuilder 提交实例；不得修改 frame/pointer_state。
-        //
-        //   Events:
-        //     * 只在 table 已完成 hover 过滤并解析出 header/body target 后
-        //       调用；Impl 不需要再次判断鼠标是否在表内。
-        namespace impl
+        // ── 输出边界：绘制出口 / 语义命中 / 帧相位 ────────────────────────
+        // DrawSink 是 table、Impl 与 GPU 的唯一出口：状态切换 + 实例提交。
+        // 不绑定 command::record_builder，也不绑定 ui_dao；UI 与 3D 走同一个出口。
+        // draw_context 由 table 生成；Impl 只提交绘制项、读取像素尺寸、用 hit_*
+        // 取语义命中身份（object/row/column/element 的合成由 table 完成）。
+        enum class render_phase : std::uint8_t
         {
-            // SoA 数据视图：当前实现的具体形态。
+            header,
+            body
+        };
+
+        template <class Sink>
+        concept DrawSink =
+            requires(Sink &sink, const shader_data::Shape &shape,
+                     const shader_data::TexQuad &tex_quad,
+                     const shader_data::MeshQuad &mesh_instance, VkRect2D scissor,
+                     VkPipeline pipeline, VkPipelineLayout pipeline_layout,
+                     VkDescriptorSet descriptor_set, VkViewport viewport,
+                     std::uint32_t camera_index, mesh_data mesh,
+                     std::optional<std::uint32_t> stencil_ref, bool dynamic_ui,
+                     std::array<VkBool32, 2> blend_enable,
+                     std::array<VkColorBlendEquationEXT, 2> blend_equation,
+                     std::array<VkColorComponentFlags, 2> color_write,
+                     VkBool32 alpha_to_coverage, VkBool32 stencil_test,
+                     VkStencilOpState stencil_op) {
+                sink.set_scissor(scissor);
+                sink.set_pipeline(pipeline);
+                sink.set_pipeline_layout(pipeline_layout);
+                sink.set_descriptor_set(descriptor_set);
+                sink.set_viewport(viewport);
+                sink.set_camera_index(camera_index);
+                sink.set_mesh(mesh);
+                sink.set_stencil_ref(stencil_ref);
+                sink.set_dynamic_ui(dynamic_ui);
+                sink.set_blend_state(blend_enable, blend_equation, color_write);
+                sink.set_alpha_to_coverage(alpha_to_coverage);
+                sink.set_stencil_test(stencil_test);
+                sink.set_stencil_op(stencil_op);
+                sink.submit(shape);
+                sink.submit(tex_quad);
+                sink.submit(mesh_instance);
+            };
+
+        // 只用于 concept 检查的 Sink 探针；submit 丢弃实例。
+        struct sink_probe
+        {
             template <class T>
-            concept Views = mcs::vulkan::table::table_views_like<T>;
+            void submit(T &&)
+            {
+            }
+            void set_scissor(VkRect2D) {}
+            void set_pipeline(VkPipeline) {}
+            void set_pipeline_layout(VkPipelineLayout) {}
+            void set_descriptor_set(VkDescriptorSet) {}
+            void set_viewport(VkViewport) {}
+            void set_camera_index(std::uint32_t) {}
+            void set_mesh(mesh_data) {}
+            void set_stencil_ref(std::optional<std::uint32_t>) {}
+            void set_dynamic_ui(bool) {}
+            void set_blend_state(std::array<VkBool32, 2>,
+                                 std::array<VkColorBlendEquationEXT, 2>,
+                                 std::array<VkColorComponentFlags, 2>)
+            {
+            }
+            void set_alpha_to_coverage(VkBool32) {}
+            void set_stencil_test(VkBool32) {}
+            void set_stencil_op(VkStencilOpState) {}
+        };
+        static_assert(DrawSink<sink_probe>);
 
-            // 列数 N 从输入的 columns 数组推出；当前实现要求定长数组。
+        // Impl / table chrome 共用的绘制 + 命中上下文。
+        // sink 由 table 绑定；pixels 是 UI 像素尺寸；object 是 table-owned 对象身份。
+        template <class Sink>
+        struct draw_context
+        {
+            ui_dao::view pixels{};
+
+            draw_context() = default;
+            draw_context(Sink *sink, ui_dao::view view, std::uint32_t object) noexcept
+                : pixels(view), sink_(sink), object_(object)
+            {
+            }
+
             template <class T>
-            concept ColumnArray =
-                requires { typename std::tuple_size<std::remove_cvref_t<T>>::type; };
+            void submit(T &&instance) const
+            {
+                sink_->submit(std::forward<T>(instance));
+            }
 
-            // 数据输入：row 身份 + 数据视图 + 列事实 + 配置 + noexcept 可移动。
-            template <class Impl>
-            concept Data = requires(Impl &impl) {
-                typename Impl::row_type;
-                typename Impl::views_type;
+            void set_scissor(VkRect2D scissor) const
+            {
+                sink_->set_scissor(scissor);
+            }
+            void set_pipeline(VkPipeline pipeline) const
+            {
+                sink_->set_pipeline(pipeline);
+            }
+            void set_pipeline_layout(VkPipelineLayout layout) const
+            {
+                sink_->set_pipeline_layout(layout);
+            }
+            void set_descriptor_set(VkDescriptorSet set) const
+            {
+                sink_->set_descriptor_set(set);
+            }
+            void set_viewport(VkViewport viewport) const
+            {
+                sink_->set_viewport(viewport);
+            }
+            void set_camera_index(std::uint32_t index) const
+            {
+                sink_->set_camera_index(index);
+            }
+            void set_mesh(mesh_data mesh) const
+            {
+                sink_->set_mesh(mesh);
+            }
+            void set_stencil_ref(std::optional<std::uint32_t> ref) const
+            {
+                sink_->set_stencil_ref(ref);
+            }
+            void set_dynamic_ui(bool enabled) const
+            {
+                sink_->set_dynamic_ui(enabled);
+            }
+            void set_blend_state(std::array<VkBool32, 2> enable,
+                                 std::array<VkColorBlendEquationEXT, 2> equation,
+                                 std::array<VkColorComponentFlags, 2> mask) const
+            {
+                sink_->set_blend_state(enable, equation, mask);
+            }
+            void set_alpha_to_coverage(VkBool32 enabled) const
+            {
+                sink_->set_alpha_to_coverage(enabled);
+            }
+            void set_stencil_test(VkBool32 enabled) const
+            {
+                sink_->set_stencil_test(enabled);
+            }
+            void set_stencil_op(VkStencilOpState op) const
+            {
+                sink_->set_stencil_op(op);
+            }
 
-                // table 会按值把 Impl 搬进聚合对象；允许抛异常的 move 会让
-                // 半构造的 table 无法清理，所以契约要求 noexcept move。
-                requires std::is_nothrow_move_constructible_v<Impl>;
-                requires Views<typename Impl::views_type>;
-                requires std::same_as<typename Impl::views_type::row_type,
-                                      typename Impl::row_type>;
+            // 语义 hit → hover_data 的唯一合成点：object/row/column/element 的
+            // 协议由 table 决定；Impl 只给语义坐标，不接触 object_pool / hover_fn。
+            [[nodiscard]] shader_data::hover_data hit_surface() const noexcept
+            {
+                return table_protocol::make_hover(hover_no_index, hover_no_index,
+                                                  hover_no_index, object_);
+            }
+            [[nodiscard]] shader_data::hover_data hit_header(
+                std::uint32_t column,
+                std::uint32_t element = hover_no_index) const noexcept
+            {
+                return table_protocol::make_hover(element, hover_no_index, column,
+                                                  object_);
+            }
+            [[nodiscard]] shader_data::hover_data hit_cell(
+                std::uint32_t row_key, std::uint32_t column,
+                std::uint32_t element = hover_no_index) const noexcept
+            {
+                return table_protocol::make_hover(element, row_key, column, object_);
+            }
+            [[nodiscard]] shader_data::hover_data hit_chrome(
+                std::uint32_t element) const noexcept
+            {
+                return table_protocol::make_hover(element, hover_no_index, column_bar,
+                                                  object_);
+            }
 
-                requires core::Schema<decltype(impl.columns)>;
-                requires ColumnArray<decltype(impl.columns)>;
-                requires std::same_as<std::remove_cvref_t<decltype(impl.config)>,
-                                      table_config>;
-            };
-
-            // 视觉输入：table 通用组件能直接消费的最小 theme / grip style。
-            template <class Impl>
-            concept Visual = requires(const Impl &impl) {
-                requires ComponentTheme<decltype(impl.style.theme)>;
-                requires ResizeGripStyle<decltype(impl.style.resize_grip_style)>;
-            };
-
-            // 渲染输入：状态更新、视图构造、内容绘制三个入口。
-            // table 拥有 view_cache / pointer_state / frame 的生命周期。
-            template <class Impl, class Self>
-            concept Render = requires(Self &self, ui_new::ScreenWidget *screen,
-                                      ui_new::Widget *owner, render_context &ctx) {
-                { Impl::apply_render(self, screen, owner, ctx) } -> std::same_as<void>;
-                { Impl::apply_tick(self, screen, owner, ctx) } -> std::same_as<void>;
-                { Impl::build_view(self) } -> std::same_as<typename Impl::views_type>;
-            };
-
-            // 事件输入：事件范围由 input::input_tree_path + char 直投通道类型定义。
-            // 这里把它投影成 impl 必须提供的 on_xxx 全集；框架的调用点都是
-            // noexcept，所以钩子也必须是 noexcept（否则抛异常直接 terminate）。
-            template <class Impl, class Self>
-            concept Events =
-                requires(Self &self, const table_protocol::header_target &header,
-                         const table_protocol::body_target &body,
-                         const input::Trait_click::payload_t &click,
-                         const input::Trait_right_click::payload_t &right_click,
-                         const input::Trait_double_click::payload_t &double_click,
-                         const input::Trait_triple_click::payload_t &triple_click,
-                         const input::key_payload &key,
-                         const input::char_payload &character) {
-                    {
-                        Impl::on_click(self, header, click)
-                    } noexcept -> std::same_as<void>;
-                    { Impl::on_click(self, body, click) } noexcept -> std::same_as<void>;
-                    {
-                        Impl::on_right_click(self, header, right_click)
-                    } noexcept -> std::same_as<void>;
-                    {
-                        Impl::on_right_click(self, body, right_click)
-                    } noexcept -> std::same_as<void>;
-                    {
-                        Impl::on_double_click(self, header, double_click)
-                    } noexcept -> std::same_as<void>;
-                    {
-                        Impl::on_double_click(self, body, double_click)
-                    } noexcept -> std::same_as<void>;
-                    {
-                        Impl::on_triple_click(self, header, triple_click)
-                    } noexcept -> std::same_as<void>;
-                    {
-                        Impl::on_triple_click(self, body, triple_click)
-                    } noexcept -> std::same_as<void>;
-                    { Impl::on_key(self, key) } noexcept -> std::same_as<void>;
-                    { Impl::on_char(self, character) } noexcept -> std::same_as<void>;
-                };
-
-            // 完整输入边界：Data 可以先在工厂入口检查；
-            // Render / Events 依赖 make_table_object 组装出来的 Self，在工厂内检查。
-            //
-            // 为什么 Input 带 Self：render/tick/events 是 backend 在对象根上的操作，
-            // 对象根里才有 frame / view / pointer_state；Self 由工厂生成，不由输入作者命名。
-            template <class Impl, class Self>
-            concept Input =
-                Data<Impl> && Visual<Impl> && Render<Impl, Self> && Events<Impl, Self>;
-
-        } // namespace impl
+          private:
+            Sink *sink_{};
+            std::uint32_t object_{hover_no_index};
+        };
 
     } // namespace table
 
@@ -11374,16 +11446,15 @@ namespace table_ui
     {
         rect_ui rect{};
 
-        template <class Submit, class DaoView, table::SurfaceTheme Theme>
-        void draw(Submit &submit, const DaoView &view, std::uint32_t object,
-                  const Theme &theme, const table_style &layout) const
+        template <class Sink, table::SurfaceTheme Theme>
+        void draw(const table::draw_context<Sink> &draw, const Theme &theme,
+                  const table_style &layout) const
         {
-            const auto hover =
-                hover_pick::make(hover_no_index, hover_no_index, hover_no_index, object);
-            submit(ui_dao::sdf_shape(rect, view, layout.table_radius, theme.background,
-                                     {}, 0.0F, 0.0F, 1.0F, hover));
-            submit(ui_dao::shape_border(rect, view, layout.table_radius, theme.border,
-                                        layout.border_width, hover));
+            const auto hover = draw.hit_surface();
+            draw.submit(ui_dao::sdf_shape(rect, draw.pixels, layout.table_radius,
+                                          theme.background, {}, 0.0F, 0.0F, 1.0F, hover));
+            draw.submit(ui_dao::shape_border(rect, draw.pixels, layout.table_radius,
+                                             theme.border, layout.border_width, hover));
         }
     };
 
@@ -11407,14 +11478,12 @@ namespace table_ui
         }
 
         // 同一个 Shape 同时承担背景与 picking：空闲时 alpha=0，仍写 hover_data。
-        template <class Submit, class DaoView, table::CellTheme Theme>
-        void draw(Submit &submit, const DaoView &view, std::uint32_t object,
-                  const Theme &theme) const
+        template <class Sink, table::CellTheme Theme>
+        void draw(const table::draw_context<Sink> &draw, const Theme &theme) const
         {
-            const hover_data hover =
-                hover_pick::make(hover_no_index, cell.row, cell.column, object);
-            submit(ui_dao::sdf_shape(rect, view, 0.0F, background_fill(theme), {}, 0.0F,
-                                     0.0F, 1.0F, hover));
+            const hover_data hover = draw.hit_cell(cell.row, cell.column);
+            draw.submit(ui_dao::sdf_shape(rect, draw.pixels, 0.0F, background_fill(theme),
+                                          {}, 0.0F, 0.0F, 1.0F, hover));
         }
     };
 
@@ -11425,6 +11494,8 @@ namespace table_ui
     {
         std::array<std::size_t, N> order{};
         std::size_t count = N;
+
+        [[nodiscard]] bool operator==(const table_columns &) const noexcept = default;
     };
 
     template <std::size_t N>
@@ -11438,7 +11509,8 @@ namespace table_ui
     }
 
     // 生产输入：filter / sort / limit / columns 的规格。
-    // revision 是 view_cache 的失效键；改 spec 必须 ++revision。
+    // revision 是 table-owned 的 view_cache 失效键：只由 table_tick 递增。
+    // Impl 通过 tick_result 请求，不能直接改它。spec 的 columns 变化时，table
     // revision 只影响 row identity，不重置 scroll intent。
     template <std::size_t N>
     struct table_view_spec
@@ -11551,9 +11623,8 @@ namespace table_ui
         }
 
         // 组件自绘：track → thumb；颜色由 hover/active 决定。
-        template <class Submit, class DaoView, table::ScrollBarTheme Theme>
-        void draw(Submit &submit, const DaoView &view, std::uint32_t object,
-                  const Theme &theme) const
+        template <class Sink, table::ScrollBarTheme Theme>
+        void draw(const table::draw_context<Sink> &draw, const Theme &theme) const
         {
             const std::uint32_t track_el =
                 axis == bar_axis::vertical ? bar_track : hbar_track;
@@ -11561,12 +11632,12 @@ namespace table_ui
                 axis == bar_axis::vertical ? bar_thumb : hbar_thumb;
             const float radius =
                 axis == bar_axis::vertical ? track.w * 0.5F : track.h * 0.5F;
-            submit(ui_dao::sdf_shape(
-                track, view, radius, track_fill(theme), {}, 0.0F, 0.0F, 1.0F,
-                hover_pick::make(track_el, hover_no_index, column_bar, object)));
-            submit(ui_dao::sdf_shape(
-                thumb, view, radius, thumb_fill(theme), {}, 0.0F, 0.0F, 1.0F,
-                hover_pick::make(thumb_el, hover_no_index, column_bar, object)));
+            draw.submit(ui_dao::sdf_shape(track, draw.pixels, radius, track_fill(theme),
+                                          {}, 0.0F, 0.0F, 1.0F,
+                                          draw.hit_chrome(track_el)));
+            draw.submit(ui_dao::sdf_shape(thumb, draw.pixels, radius, thumb_fill(theme),
+                                          {}, 0.0F, 0.0F, 1.0F,
+                                          draw.hit_chrome(thumb_el)));
         }
     };
 
@@ -11588,20 +11659,19 @@ namespace table_ui
         }
 
         // 组件自绘：底板 + 三个点；状态只影响底板。
-        template <class Submit, class DaoView, table::GripTheme Theme,
-                  table::ResizeGripStyle Style>
-        void draw(Submit &submit, const DaoView &view, std::uint32_t object,
-                  const Theme &theme, const Style &style) const
+        template <class Sink, table::GripTheme Theme, table::ResizeGripStyle Style>
+        void draw(const table::draw_context<Sink> &draw, const Theme &theme,
+                  const Style &style) const
         {
-            submit(ui_dao::sdf_shape(
-                rect, view, style.radius, fill(theme), {}, 0.0F, 0.0F, 1.0F,
-                hover_pick::make(resize_grip, hover_no_index, column_bar, object)));
+            const auto hover = draw.hit_chrome(resize_grip);
+            draw.submit(ui_dao::sdf_shape(rect, draw.pixels, style.radius, fill(theme),
+                                          {}, 0.0F, 0.0F, 1.0F, hover));
             for (int i = 0; i < 3; ++i)
-                submit(ui_dao::sdf_shape(
+                draw.submit(ui_dao::sdf_shape(
                     {rect.x + style.dot_x(i), rect.y + style.dot_y(rect.h, i), style.dot,
                      style.dot},
-                    view, style.dot * 0.5F, theme.grip_dot, {}, 0.0F, 0.0F, 1.0F,
-                    hover_pick::make(resize_grip, hover_no_index, column_bar, object)));
+                    draw.pixels, style.dot * 0.5F, theme.grip_dot, {}, 0.0F, 0.0F, 1.0F,
+                    hover));
         }
     };
 
@@ -11658,6 +11728,255 @@ namespace table_ui
     inline constexpr std::size_t table_input_column_count =
         std::tuple_size_v<std::remove_cvref_t<decltype(std::declval<Impl &>().columns)>>;
 
+    namespace table
+    {
+        // Impl 在 apply_tick 里返回的 view 请求。table 拥有 view_spec.revision /
+        // view_cache / frame / pointer_state：Impl 只声明“按我的状态需要什么”，
+        // 由 table 决定是否递增 revision、重建 view、清 pointer 与更新 frame。
+        //   invalidate_view : filter/sort/limit 变化，行数/行集变了。
+        //   columns         : 有值则以它替换当前列子集（与旧值不同则自动失效）。
+        template <std::size_t N>
+        struct tick_result
+        {
+            bool invalidate_view = false;
+            std::optional<table_columns<N>> columns{};
+        };
+
+        // Impl render 的只读上下文：只暴露几何、可见窗口、hover/active 语义。
+        // 像素尺寸在 draw_context。不暴露 frame / pointer_state / view_cache / Self。
+        // 语义命中统一走 draw.hit_*；row_key 是数据行身份，不是可见行下标。
+        template <class View, std::size_t N, class Sink>
+        struct render_context
+        {
+            const table_layout<N> &layout;
+            const table_column_geometry<N> &columns;
+            const range_window<View> &window;
+            float body_y = 0.0F; // body.y - frac_y：第一个可见行的内容 y
+            table_protocol::cell hover_cell{};
+            table_protocol::cell active_cell{};
+            draw_context<Sink> draw{};
+
+            [[nodiscard]] std::size_t visible_count() const noexcept
+            {
+                return window.size();
+            }
+            [[nodiscard]] std::uint32_t row_key(std::size_t visible_index) const noexcept
+            {
+                return static_cast<std::uint32_t>(window.key(visible_index));
+            }
+            [[nodiscard]] bool cell_hovered(std::uint32_t row,
+                                            std::uint32_t column) const noexcept
+            {
+                return hover_cell.row == row && hover_cell.column == column;
+            }
+            [[nodiscard]] bool cell_active(std::uint32_t row,
+                                           std::uint32_t column) const noexcept
+            {
+                return active_cell.row == row && active_cell.column == column;
+            }
+            [[nodiscard]] bool header_hovered(std::uint32_t column) const noexcept
+            {
+                return cell_hovered(hover_no_index, column);
+            }
+            [[nodiscard]] bool header_active(std::uint32_t column) const noexcept
+            {
+                return cell_active(hover_no_index, column);
+            }
+            [[nodiscard]] bool row_hovered(std::uint32_t row) const noexcept
+            {
+                return hover_cell.row == row && hover_cell.column != hover_no_index;
+            }
+            [[nodiscard]] bool row_active(std::uint32_t row) const noexcept
+            {
+                return active_cell.row == row && active_cell.column != hover_no_index;
+            }
+            template <std::size_t I>
+            [[nodiscard]] auto column() const noexcept
+            {
+                return window.template column<I>();
+            }
+        };
+
+        // Impl 事件钩子（目前只有 on_key 需要表状态）的只读窄上下文。
+        template <class View, std::size_t N>
+        class event_context
+        {
+          public:
+            explicit event_context(const table_frame<View, N> &frame) noexcept
+                : frame_(&frame)
+            {
+            }
+            [[nodiscard]] bool valid() const noexcept
+            {
+                return frame_ != nullptr && frame_->valid;
+            }
+            [[nodiscard]] std::size_t visible_count() const noexcept
+            {
+                return frame_ ? frame_->window.size() : 0;
+            }
+            [[nodiscard]] std::uint32_t visible_key(
+                std::size_t visible_index) const noexcept
+            {
+                return static_cast<std::uint32_t>(frame_->window.key(visible_index));
+            }
+
+          private:
+            const table_frame<View, N> *frame_{};
+        };
+
+        template <class Impl, class Sink>
+        using render_context_for = render_context<typename Impl::views_type,
+                                                  table_input_column_count<Impl>, Sink>;
+        template <class Impl>
+        using key_event_context_for =
+            event_context<typename Impl::views_type, table_input_column_count<Impl>>;
+
+        // ── impl：table 的输入契约 ────────────────────────────────────────
+        // Impl 只提供 table 消费的数据与钩子。Impl 自己额外的字段、缓存、
+        // 样式与 demo 状态不属于 table 契约，table 也不读取它们。
+        // 钩子不再接收 Self&：table-owned 状态由 table 在 tick/render/input
+        // 统一执行；Impl 只拿 Impl&（自己的数据）和只读上下文 draw_context。
+        //
+        // 概念只检查“形状”；以下语义同样是接口的一部分，必须由每个 Impl 遵守。
+        //
+        //   Data:
+        //     * columns 按 row 字段顺序提供布局宽度；列数 N = tuple_size。
+        //     * views_type 的元素是 row_type；table 只通过 view.index()/key()
+        //       通过 row accessor 读当前可见行。
+        //     * config 必须是 table_config；table 读取 layout/policy。
+        //     * Impl 会被按值移动进 table_interface；必须 noexcept 可移动。
+        //
+        //   Visual:
+        //     * style.theme / style.resize_grip_style 是 table 通用 chrome
+        //       （surface / bar / grip）直接消费的最小视觉集合。
+        //     * cell 主题 token 在 Impl 构造 table_cell_view 时使用。
+        //
+        //   Render:
+        //     * apply_tick(Impl&) -> tick_result<N>：只更新 Impl 自己的状态并返回
+        //       请求。不得直接写 view_spec/view_cache/frame/pointer_state；
+        //       table 负责递增 revision、重建 view、清 pointer、更新 frame。
+        //     * build_view(Impl&) -> views_type：table 仅在 view 失效时调用并缓存。
+        //       可以读写 Impl 自己的 demo/排序状态。
+        //     * apply_render(Impl&, const render_context&, render_phase)。
+        //       table 拥有 scissor、chrome 与 header→body 相位顺序；Impl 只提供
+        //       header/body 内容。输出只能走 ctx.draw（DrawSink）；命中身份只能
+        //       通过 ctx.draw.hit_*，不得接触 object_pool / hover_fn.entity()。
+        //     * table 拥有 view_cache / frame / pointer_state / 绘制出口的生命周期。
+        //
+        //   Events:
+        //     * table 完成 GPU hover 对象过滤、hover/active 派生与 header/body
+        //       target 解析后才调用；Impl 不判断鼠标是否在表内、不读 pointer_state。
+        //     * on_click/on_right_click/on_double_click/on_triple_click 接收语义
+        //       target + payload；on_key 额外接收只读 event_context（可见窗口）。
+        //       on_char 只接收 payload。所有事件钩子必须 noexcept。
+        namespace impl
+        {
+            // SoA 数据视图：当前实现的具体形态。
+            template <class T>
+            concept Views = mcs::vulkan::table::table_views_like<T>;
+
+            // 列数 N 从输入的 columns 数组推出；当前实现要求定长数组。
+            template <class T>
+            concept ColumnArray =
+                requires { typename std::tuple_size<std::remove_cvref_t<T>>::type; };
+
+            // 数据输入：row 身份 + 数据视图 + 列事实 + 配置 + noexcept 可移动。
+            template <class Impl>
+            concept Data = requires(Impl &impl) {
+                typename Impl::row_type;
+                typename Impl::views_type;
+
+                requires std::is_nothrow_move_constructible_v<Impl>;
+                requires Views<typename Impl::views_type>;
+                requires std::same_as<typename Impl::views_type::row_type,
+                                      typename Impl::row_type>;
+
+                requires core::Schema<decltype(impl.columns)>;
+                requires ColumnArray<decltype(impl.columns)>;
+                requires std::same_as<std::remove_cvref_t<decltype(impl.config)>,
+                                      table_config>;
+            };
+
+            // 视觉输入：table 通用组件能直接消费的最小 theme / grip style。
+            template <class Impl>
+            concept Visual = requires(const Impl &impl) {
+                requires ComponentTheme<decltype(impl.style.theme)>;
+                requires ResizeGripStyle<decltype(impl.style.resize_grip_style)>;
+            };
+
+            // 渲染输入按真实 backend 需求拆成三个检查点，但仍是同一个 Impl：
+            // tick（请求）、build_view（数据）、apply_render（header/body 内容）。
+            template <class Impl>
+            concept Tick = requires(Impl &impl) {
+                {
+                    Impl::apply_tick(impl)
+                } -> std::same_as<tick_result<table_input_column_count<Impl>>>;
+            };
+            template <class Impl>
+            concept BuildView = requires(Impl &impl) {
+                { Impl::build_view(impl) } -> std::same_as<typename Impl::views_type>;
+            };
+            template <class Impl>
+            concept Draw =
+                requires(Impl &impl, const render_context_for<Impl, sink_probe> &ctx) {
+                    {
+                        Impl::apply_render(impl, ctx, render_phase::header)
+                    } -> std::same_as<void>;
+                    {
+                        Impl::apply_render(impl, ctx, render_phase::body)
+                    } -> std::same_as<void>;
+                };
+            template <class Impl>
+            concept Render = Tick<Impl> && BuildView<Impl> && Draw<Impl>;
+
+            // 事件输入：事件范围由 input::input_tree_path + char 直投通道类型定义。
+            // 框架调用点都是 noexcept，所以钩子也必须是 noexcept。
+            template <class Impl>
+            concept Events =
+                requires(Impl &impl, const key_event_context_for<Impl> &event_ctx,
+                         const table_protocol::header_target &header,
+                         const table_protocol::body_target &body,
+                         const input::Trait_click::payload_t &click,
+                         const input::Trait_right_click::payload_t &right_click,
+                         const input::Trait_double_click::payload_t &double_click,
+                         const input::Trait_triple_click::payload_t &triple_click,
+                         const input::key_payload &key,
+                         const input::char_payload &character) {
+                    {
+                        Impl::on_click(impl, header, click)
+                    } noexcept -> std::same_as<void>;
+                    { Impl::on_click(impl, body, click) } noexcept -> std::same_as<void>;
+                    {
+                        Impl::on_right_click(impl, header, right_click)
+                    } noexcept -> std::same_as<void>;
+                    {
+                        Impl::on_right_click(impl, body, right_click)
+                    } noexcept -> std::same_as<void>;
+                    {
+                        Impl::on_double_click(impl, header, double_click)
+                    } noexcept -> std::same_as<void>;
+                    {
+                        Impl::on_double_click(impl, body, double_click)
+                    } noexcept -> std::same_as<void>;
+                    {
+                        Impl::on_triple_click(impl, header, triple_click)
+                    } noexcept -> std::same_as<void>;
+                    {
+                        Impl::on_triple_click(impl, body, triple_click)
+                    } noexcept -> std::same_as<void>;
+                    { Impl::on_key(impl, event_ctx, key) } noexcept -> std::same_as<void>;
+                    { Impl::on_char(impl, character) } noexcept -> std::same_as<void>;
+                };
+
+            // 完整输入边界：不再需要 Self。Data/Visual/Render/Events 四项由两个
+            // 真实 backend 与最小 test_backend 同时需要，因此不拆成多个 Impl 对象。
+            // 差异体现在 row schema、columns、style、render 内容与事件语义。
+            template <class Impl>
+            concept Input = Data<Impl> && Visual<Impl> && Render<Impl> && Events<Impl>;
+
+        } // namespace impl
+    } // namespace table
+
     // table 自己拥有的 view 缓存。views_type 内部保存指向 Impl::data.storage
     // 的指针，所以移动缓存时只能丢弃 view，等下一次 tick 重建；不能把旧
     // 地址的视图指针带过去。
@@ -11691,8 +12010,8 @@ namespace table_ui
 
     // table interface：与 row_type 无关的通用状态。
     // 这里是 table 自己拥有的状态（尺寸/滚动/拖拽/指针/帧/视图规格/view 缓存），
-    // 以及唯一的 Impl 输入实例。Impl 的钩子只通过 self.table.impl 访问自己
-    // 的数据；框架状态字段的更新时机与语义见上方 Render/Data 契约。
+    // 以及唯一的 Impl 输入实例。Impl 的钩子不再拿 Self&，只拿 Impl& 与上面的
+    // tick_result / render_context / event_context / draw_context。
     template <class Impl>
     struct table_interface
     {
@@ -11992,7 +12311,8 @@ namespace table_ui
                 return shader_data::hover_none;
             const auto &r = f.grip.rect;
             if (x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h)
-                return hover_pick::make(resize_grip, hover_no_index, column_bar, object);
+                return table_protocol::make_hover(resize_grip, hover_no_index, column_bar,
+                                                  object);
             return shader_data::hover_none;
         }
 
@@ -12008,11 +12328,13 @@ namespace table_ui
                 return px >= r.x && px < r.x + r.w && py >= r.y && py < r.y + r.h;
             };
             if (f.limits.has_v && in(x, y, f.vbar.track))
-                return hover_pick::make(in(x, y, f.vbar.thumb) ? bar_thumb : bar_track,
-                                        hover_no_index, column_bar, object);
+                return table_protocol::make_hover(in(x, y, f.vbar.thumb) ? bar_thumb
+                                                                         : bar_track,
+                                                  hover_no_index, column_bar, object);
             if (f.limits.has_h && in(x, y, f.hbar.track))
-                return hover_pick::make(in(x, y, f.hbar.thumb) ? hbar_thumb : hbar_track,
-                                        hover_no_index, column_bar, object);
+                return table_protocol::make_hover(in(x, y, f.hbar.thumb) ? hbar_thumb
+                                                                         : hbar_track,
+                                                  hover_no_index, column_bar, object);
             return shader_data::hover_none;
         }
 
@@ -12078,7 +12400,7 @@ namespace table_ui
                                std::is_same_v<Target, table_protocol::body_target>)
             {
                 using Impl = std::remove_cvref_t<decltype(self.table.impl)>;
-                Impl::on_click(self, target, e);
+                Impl::on_click(self.table.impl, target, e);
             }
             else
                 (void)self, (void)e;
@@ -12092,7 +12414,7 @@ namespace table_ui
                           std::is_same_v<Target, table_protocol::body_target>)
             {
                 using Impl = std::remove_cvref_t<decltype(self.table.impl)>;
-                Impl::on_right_click(self, target, e);
+                Impl::on_right_click(self.table.impl, target, e);
             }
             else
                 (void)self, (void)e;
@@ -12111,7 +12433,7 @@ namespace table_ui
                                std::is_same_v<Target, table_protocol::body_target>)
             {
                 using Impl = std::remove_cvref_t<decltype(self.table.impl)>;
-                Impl::on_triple_click(self, target, e);
+                Impl::on_triple_click(self.table.impl, target, e);
             }
             else
                 (void)self, (void)e;
@@ -12130,7 +12452,7 @@ namespace table_ui
                                std::is_same_v<Target, table_protocol::body_target>)
             {
                 using Impl = std::remove_cvref_t<decltype(self.table.impl)>;
-                Impl::on_double_click(self, target, e);
+                Impl::on_double_click(self.table.impl, target, e);
             }
             else
                 (void)self, (void)e;
@@ -12566,9 +12888,9 @@ namespace table_ui
             return out;
         }
 
-        template <class Submit, class View>
-        static constexpr void table_draw_text(Submit &submit, const View &view, float cx,
-                                              float cy, float cw, float ch, float x0,
+        template <class Draw>
+        static constexpr void table_draw_text(const Draw &draw, float cx, float cy,
+                                              float cw, float ch, float x0,
                                               std::string_view s, float px,
                                               glm::vec4 color, hover_data hover,
                                               const text_style &text_style)
@@ -12596,9 +12918,9 @@ namespace table_ui
                 UvTransform uv{};
                 uv.scale = {g.uv.z - g.uv.x, g.uv.w - g.uv.y};
                 uv.offset = {g.uv.x, g.uv.y};
-                submit(ui_dao::glyph_quad({left, top, right - left, bottom - top}, view,
-                                          g.tex, g.samp, g.shaderFont, g.pxRange, color,
-                                          uv, hover));
+                draw.submit(ui_dao::glyph_quad({left, top, right - left, bottom - top},
+                                               draw.pixels, g.tex, g.samp, g.shaderFont,
+                                               g.pxRange, color, uv, hover));
                 pen += g.advance * px;
             }
         }
@@ -12680,13 +13002,12 @@ namespace table_ui
                     table_measure_text(s, style.text_px, text_style) + style.pill_extra_w;
                 const float y = d.y0 + static_cast<float>(r) * d.layout.row_h;
                 const auto c = status_color(status[r], d.style.theme);
-                d.submit(ui_dao::sdf_shape(
+                d.draw.submit(ui_dao::sdf_shape(
                     {d.x[status_column] + style.pad_x, y + style.pill_y(d.layout.row_h),
                      pw, style.pill_h},
-                    d.view, style.pill_radius(), {c.r, c.g, c.b, style.pill_alpha}, {},
-                    0.0F, 0.0F, 1.0F,
-                    hover_pick::make(style.element_pill, d.submit.row_of(r),
-                                     status_column, d.submit.object)));
+                    d.draw.pixels, style.pill_radius(), {c.r, c.g, c.b, style.pill_alpha},
+                    {}, 0.0F, 0.0F, 1.0F,
+                    d.draw.hit_cell(d.row_of(r), status_column, style.element_pill)));
             }
         }
 
@@ -12700,14 +13021,13 @@ namespace table_ui
             for (std::size_t r = 0; r < d.rows; ++r)
             {
                 const auto c = status_color(status[r], d.style.theme);
-                table_draw_text(d.submit, d.view, d.x[status_column],
-                                d.y0 + static_cast<float>(r) * d.layout.row_h,
-                                d.w[status_column], d.layout.row_h,
-                                d.x[status_column] + style.label_x(),
-                                std::string{status_name(status[r])}, style.text_px, c,
-                                hover_pick::make(style.element_label, d.submit.row_of(r),
-                                                 status_column, d.submit.object),
-                                text_style);
+                table_draw_text(
+                    d.draw, d.x[status_column],
+                    d.y0 + static_cast<float>(r) * d.layout.row_h, d.w[status_column],
+                    d.layout.row_h, d.x[status_column] + style.label_x(),
+                    std::string{status_name(status[r])}, style.text_px, c,
+                    d.draw.hit_cell(d.row_of(r), status_column, style.element_label),
+                    text_style);
             }
         }
 
@@ -12718,15 +13038,14 @@ namespace table_ui
                 return;
             const auto &style = d.style.kind_cell_style;
             for (std::size_t r = 0; r < d.rows; ++r)
-                d.submit(ui_dao::sdf_shape(
+                d.draw.submit(ui_dao::sdf_shape(
                     {d.x[kind_column] + style.pad_x,
                      d.y0 + static_cast<float>(r) * d.layout.row_h +
                          style.dot_y(d.layout.row_h),
                      style.dot, style.dot},
-                    d.view, style.dot_radius(), kind_color(kind[r], d.style.theme), {},
-                    0.0F, 0.0F, 1.0F,
-                    hover_pick::make(style.element_dot, d.submit.row_of(r), kind_column,
-                                     d.submit.object)));
+                    d.draw.pixels, style.dot_radius(), kind_color(kind[r], d.style.theme),
+                    {}, 0.0F, 0.0F, 1.0F,
+                    d.draw.hit_cell(d.row_of(r), kind_column, style.element_dot)));
         }
 
         template <class Draw, class Values>
@@ -12737,15 +13056,14 @@ namespace table_ui
             const auto &style = d.style.kind_cell_style;
             const auto &text_style = d.style.text_style;
             for (std::size_t r = 0; r < d.rows; ++r)
-                table_draw_text(d.submit, d.view, d.x[kind_column],
-                                d.y0 + static_cast<float>(r) * d.layout.row_h,
-                                d.w[kind_column], d.layout.row_h,
-                                d.x[kind_column] + style.label_x(),
-                                std::string{kind_name(kind[r])}, style.text_px,
-                                kind_color(kind[r], d.style.theme),
-                                hover_pick::make(style.element_label, d.submit.row_of(r),
-                                                 kind_column, d.submit.object),
-                                text_style);
+                table_draw_text(
+                    d.draw, d.x[kind_column],
+                    d.y0 + static_cast<float>(r) * d.layout.row_h, d.w[kind_column],
+                    d.layout.row_h, d.x[kind_column] + style.label_x(),
+                    std::string{kind_name(kind[r])}, style.text_px,
+                    kind_color(kind[r], d.style.theme),
+                    d.draw.hit_cell(d.row_of(r), kind_column, style.element_label),
+                    text_style);
         }
 
         template <class Draw, class Values>
@@ -12766,89 +13084,26 @@ namespace table_ui
                 draw_kind_label(d, kind);
         }
 
-        template <class Self>
-        static void apply_render(Self &self, ui_new::ScreenWidget *screen,
-                                 ui_new::Widget *owner, render_context &ctx)
+        template <class Sink>
+        static void apply_render(
+            impl_type &self,
+            const table::render_context<views_type, column_count, Sink> &ctx,
+            table::render_phase phase)
         {
-
-            self.table.owner = owner;
-
-            // render 只读 frame：layout/limits/window/bars 都在 tick 里算好。
             using namespace mcs::vulkan::table;
             using namespace mcs::vulkan::table::ops_views;
 
-            const std::uint32_t object =
-                self.hover_fn ? self.hover_fn.entity() : hover_no_index;
-            auto &f = self.table.frame;
-            if (!f.valid)
-                return;
-            auto &view = self.table.view_cache.view;
-            if (!view)
-                return;
-            const auto &metrics = f.metrics;
-            const auto &vp = f.layout;
-            // frame.window 是行数据的唯一入口；列位置 = layout + scroll_x。
-            const auto &win = f.window;
-
-            struct table_draw_impl
-            {
-                render_context *ctx{};
-                std::uint32_t object{hover_no_index};
-                const std::uint32_t *row_keys{};
-                const table_protocol::cell *hover_cell{};
-                const table_protocol::cell *active_cell{};
-
-                std::uint32_t row_of(std::size_t r) const noexcept
-                {
-                    return row_keys ? row_keys[r] : static_cast<std::uint32_t>(r);
-                }
-
-                [[nodiscard]] bool cell_hovered(std::uint32_t row,
-                                                std::uint32_t column) const noexcept
-                {
-                    return hover_cell && hover_cell->row == row &&
-                           hover_cell->column == column;
-                }
-                [[nodiscard]] bool cell_active(std::uint32_t row,
-                                               std::uint32_t column) const noexcept
-                {
-                    return active_cell && active_cell->row == row &&
-                           active_cell->column == column;
-                }
-
-                void operator()(const shader_data::Shape &s) const
-                {
-                    ctx->cmdBuilder->addInsteance(s);
-                }
-                void operator()(const shader_data::TexQuad &q) const
-                {
-                    ctx->cmdBuilder->addInsteance(q);
-                }
-            };
-
-            using Submit = table_draw_impl;
-            const std::uint32_t *row_keys =
-                win.count != 0 ? view->index().data() + win.first : nullptr;
-            Submit submit{&ctx, object, row_keys, &f.hover_cell, &f.active_cell};
-
-            const float table_x = vp.table.x;
-            const float table_y = vp.table.y;
-            const float table_w = vp.table.w;
-            const float table_h = vp.table.h;
-            const float body_y = vp.body.y;
-            const float body_h = vp.body.h;
-            const auto [screen_w, screen_h] = screen->size();
-            const ui_dao::view dao_view{static_cast<float>(screen_w),
-                                        static_cast<float>(screen_h)};
-
-            const auto columns = table_geometry::column_geometry(
-                vp, metrics, static_cast<float>(f.scroll_x));
+            // render 只读 table 给出的几何、可见窗口/命中语义；scissor、chrome 与
+            // 相位顺序都由 table 负责，Impl 这里只生产 header / body 内容。
+            const auto &vp = ctx.layout;
+            const auto &win = ctx.window;
+            const auto &columns = ctx.columns;
 
             // 一次 render 的公共输入；列数据仍由各渲染函数单独接收。
             struct table_draw
             {
-                Submit &submit;
-                ui_dao::view view;
+                const table::draw_context<Sink> &draw;
+                const table::render_context<views_type, column_count, Sink> &ctx;
                 const std::array<float, impl_type::column_count> &x;
                 const std::array<float, impl_type::column_count> &w;
                 float y0;
@@ -12856,16 +13111,25 @@ namespace table_ui
                 const style_type &style;
                 const table_style &layout;
                 const std::array<table_column_spec, impl_type::column_count> &specs;
+
+                std::uint32_t row_of(std::size_t r) const noexcept
+                {
+                    return ctx.row_key(r);
+                }
+                [[nodiscard]] bool cell_hovered(std::uint32_t row,
+                                                std::uint32_t column) const noexcept
+                {
+                    return ctx.cell_hovered(row, column);
+                }
+                [[nodiscard]] bool cell_active(std::uint32_t row,
+                                               std::uint32_t column) const noexcept
+                {
+                    return ctx.cell_active(row, column);
+                }
             };
-            const table_draw header_draw{submit,
-                                         dao_view,
-                                         columns.x,
-                                         columns.w,
-                                         table_y,
-                                         0,
-                                         self.table.impl.style,
-                                         self.table.impl.config.layout,
-                                         self.table.impl.columns};
+            const table_draw header_draw{ctx.draw,    ctx, columns.x,  columns.w,
+                                         vp.table.y,  0,   self.style, self.config.layout,
+                                         self.columns};
 
             // 列 accessor 只覆盖 window；不可见列 col_w=0，由 column_visible 跳过。
             auto id = win.template column<0>();
@@ -12876,18 +13140,11 @@ namespace table_ui
             auto kind = win.template column<5>();
             auto path = win.template column<6>();
 
-            const table_surface surface{{table_x, table_y, table_w, table_h}};
-            surface.draw(submit, dao_view, object, self.table.impl.style.theme,
-                         self.table.impl.config.layout);
-
             // 列是否参与当前 layout；w=0 只表示不可见，不是数据被选中。
             static constexpr auto column_visible = [](const auto &w,
                                                       std::uint32_t column) {
                 return w[column] > 0.0F;
             };
-
-            // window 的 r → view 的物理行；Submit 只带一次指针偏移。
-            submit.row_keys = row_keys;
 
             // 表头背景：只画 opaque 底和背景 hover；身份 element=0。
             static constexpr auto header_background = [](const table_draw &d,
@@ -12895,12 +13152,11 @@ namespace table_ui
                 if (!column_visible(d.w, col))
                     return;
                 const hover_data hover =
-                    hover_pick::make(d.style.header_style.element_background,
-                                     hover_no_index, col, d.submit.object);
-                const bool hot = d.submit.cell_hovered(hover_no_index, col) ||
-                                 d.submit.cell_active(hover_no_index, col);
-                d.submit(ui_dao::sdf_shape(
-                    {d.x[col], d.y0, d.w[col], d.layout.header_h}, d.view, 0.0F,
+                    d.draw.hit_header(col, d.style.header_style.element_background);
+                const bool hot = d.cell_hovered(hover_no_index, col) ||
+                                 d.cell_active(hover_no_index, col);
+                d.draw.submit(ui_dao::sdf_shape(
+                    {d.x[col], d.y0, d.w[col], d.layout.header_h}, d.draw.pixels, 0.0F,
                     hot ? d.style.theme.header_hover : d.style.theme.header_bg, {}, 0.0F,
                     0.0F, 1.0F, hover));
             };
@@ -12911,12 +13167,11 @@ namespace table_ui
                 if (!column_visible(d.w, col))
                     return;
                 const hover_data hover =
-                    hover_pick::make(d.style.header_style.element_text, hover_no_index,
-                                     col, d.submit.object);
-                table_draw_text(d.submit, d.view, d.x[col], d.y0, d.w[col],
-                                d.layout.header_h, d.x[col] + d.style.header_style.pad_x,
-                                d.specs[col].name, d.style.header_style.text_px,
-                                d.style.theme.header_text, hover, d.style.text_style);
+                    d.draw.hit_header(col, d.style.header_style.element_text);
+                table_draw_text(d.draw, d.x[col], d.y0, d.w[col], d.layout.header_h,
+                                d.x[col] + d.style.header_style.pad_x, d.specs[col].name,
+                                d.style.header_style.text_px, d.style.theme.header_text,
+                                hover, d.style.text_style);
             };
             static constexpr auto text_column = [](const table_draw &d, std::uint32_t col,
                                                    const auto &values, glm::vec4 color,
@@ -12934,13 +13189,11 @@ namespace table_ui
                         right ? d.x[col] + d.w[col] - d.style.text_cell_style.pad_x - tw
                               : d.x[col] + d.style.text_cell_style.pad_x;
                     // element 由调用点给；row/column 是物理身份。
-                    const hover_data hover = hover_pick::make(element, d.submit.row_of(r),
-                                                              col, d.submit.object);
-                    table_draw_text(d.submit, d.view, d.x[col],
-                                    d.y0 + static_cast<float>(r) * d.layout.row_h,
-                                    d.w[col], d.layout.row_h, tx, s,
-                                    d.style.text_cell_style.text_px, color, hover,
-                                    d.style.text_style);
+                    const hover_data hover = d.draw.hit_cell(d.row_of(r), col, element);
+                    table_draw_text(
+                        d.draw, d.x[col], d.y0 + static_cast<float>(r) * d.layout.row_h,
+                        d.w[col], d.layout.row_h, tx, s, d.style.text_cell_style.text_px,
+                        color, hover, d.style.text_style);
                 }
             };
 
@@ -12954,92 +13207,92 @@ namespace table_ui
                 impl_type::render_kind(d, kind, part);
             };
 
-            // render_function 只在 render 内部定义和使用�?
-            static constexpr auto render_function = make_aggregate<
-                "render_function", "cell_surface", "status", "kind", "id_text",
-                "name_text", "size_text", "modified_text", "path_text",
-                "header_background", "header_text">(
-                // cell_surface：填满整格的背景/picking；每个可见 cell 一个 Shape。
-                [](auto &&, const table_draw &d) {
-                    for (std::uint32_t c = 0; c < impl_type::column_count; ++c)
-                    {
-                        if (!column_visible(d.w, c))
-                            continue;
-                        for (std::size_t r = 0; r < d.rows; ++r)
+            // render_function 只在 render 内部定义和使用。
+            static constexpr auto render_function =
+                make_aggregate<"render_function", "cell_surface", "status", "kind",
+                               "id_text", "name_text", "size_text", "modified_text",
+                               "path_text", "header_background", "header_text">(
+                    // cell_surface：填满整格的背景/picking；每个可见 cell 一个 Shape。
+                    [](auto &&, const table_draw &d) {
+                        for (std::uint32_t c = 0; c < impl_type::column_count; ++c)
                         {
-                            const std::uint32_t row = d.submit.row_of(r);
-                            const table_cell_view cell{
-                                {row, c},
-                                {d.x[c], d.y0 + static_cast<float>(r) * d.layout.row_h,
-                                 d.w[c], d.layout.row_h},
-                                d.submit.cell_hovered(row, c),
-                                d.submit.cell_active(row, c)};
-                            cell.draw(d.submit, d.view, d.submit.object, d.style.theme);
+                            if (!column_visible(d.w, c))
+                                continue;
+                            for (std::size_t r = 0; r < d.rows; ++r)
+                            {
+                                const std::uint32_t row = d.row_of(r);
+                                const table_cell_view cell{
+                                    {row, c},
+                                    {d.x[c],
+                                     d.y0 + static_cast<float>(r) * d.layout.row_h,
+                                     d.w[c], d.layout.row_h},
+                                    d.cell_hovered(row, c),
+                                    d.cell_active(row, c)};
+                                cell.draw(d.draw, d.style.theme);
+                            }
                         }
-                    }
-                },
-                // 一个逻辑列一个入口；part 选择 pass。
-                status_render, kind_render,
-                // [0,0]
-                [](auto &&, const table_draw &d, const auto &id) {
-                    text_column(d, impl_type::id_column, id, d.style.theme.cell_text,
-                                d.specs[impl_type::id_column].right, impl_type::format_id,
-                                d.style.text_cell_style.element_text);
-                },
-                // [1,0]
-                [](auto &&, const table_draw &d, const auto &name) {
-                    text_column(d, impl_type::name_column, name, d.style.theme.cell_text,
-                                d.specs[impl_type::name_column].right, impl_type::plain,
-                                d.style.text_cell_style.element_text);
-                },
-                // [3,0]
-                [](auto &&, const table_draw &d, const auto &size) {
-                    text_column(d, impl_type::size_column, size, d.style.theme.cell_text,
-                                d.specs[impl_type::size_column].right,
-                                impl_type::format_size,
-                                d.style.text_cell_style.element_text);
-                },
-                // [4,0]
-                [](auto &&, const table_draw &d, const auto &modified) {
-                    text_column(d, impl_type::modified_column, modified,
-                                d.style.theme.cell_text,
-                                d.specs[impl_type::modified_column].right,
-                                impl_type::plain, d.style.text_cell_style.element_text);
-                },
-                // [6,0]
-                [](auto &&, const table_draw &d, const auto &path) {
-                    text_column(d, impl_type::path_column, path, d.style.theme.path_text,
-                                d.specs[impl_type::path_column].right, impl_type::plain,
-                                d.style.text_cell_style.element_text);
-                },
-                // header_background：所有列的 Shape，一次连续 Shape batch。
-                [](auto &&, const table_draw &d) {
-                    for (std::uint32_t c = 0; c < impl_type::column_count; ++c)
-                        header_background(d, c);
-                },
-                // header_text：所有列的 Glyph，一次连续 Glyph batch。
-                [](auto &&, const table_draw &d) {
-                    for (std::uint32_t c = 0; c < impl_type::column_count; ++c)
-                        header_text(d, c);
-                });
+                    },
+                    // 一个逻辑列一个入口；part 选择 pass。
+                    status_render, kind_render,
+                    // [0,0]
+                    [](auto &&, const table_draw &d, const auto &id) {
+                        text_column(d, impl_type::id_column, id, d.style.theme.cell_text,
+                                    d.specs[impl_type::id_column].right,
+                                    impl_type::format_id,
+                                    d.style.text_cell_style.element_text);
+                    },
+                    // [1,0]
+                    [](auto &&, const table_draw &d, const auto &name) {
+                        text_column(
+                            d, impl_type::name_column, name, d.style.theme.cell_text,
+                            d.specs[impl_type::name_column].right, impl_type::plain,
+                            d.style.text_cell_style.element_text);
+                    },
+                    // [3,0]
+                    [](auto &&, const table_draw &d, const auto &size) {
+                        text_column(
+                            d, impl_type::size_column, size, d.style.theme.cell_text,
+                            d.specs[impl_type::size_column].right, impl_type::format_size,
+                            d.style.text_cell_style.element_text);
+                    },
+                    // [4,0]
+                    [](auto &&, const table_draw &d, const auto &modified) {
+                        text_column(d, impl_type::modified_column, modified,
+                                    d.style.theme.cell_text,
+                                    d.specs[impl_type::modified_column].right,
+                                    impl_type::plain,
+                                    d.style.text_cell_style.element_text);
+                    },
+                    // [6,0]
+                    [](auto &&, const table_draw &d, const auto &path) {
+                        text_column(
+                            d, impl_type::path_column, path, d.style.theme.path_text,
+                            d.specs[impl_type::path_column].right, impl_type::plain,
+                            d.style.text_cell_style.element_text);
+                    },
+                    // header_background：所有列的 Shape，一次连续 Shape batch。
+                    [](auto &&, const table_draw &d) {
+                        for (std::uint32_t c = 0; c < impl_type::column_count; ++c)
+                            header_background(d, c);
+                    },
+                    // header_text：所有列的 Glyph，一次连续 Glyph batch。
+                    [](auto &&, const table_draw &d) {
+                        for (std::uint32_t c = 0; c < impl_type::column_count; ++c)
+                            header_text(d, c);
+                    });
 
-            // ── 表头：先全部 Shape 底，再全部 Glyph 字 ────────────────
-            ctx.cmdBuilder->setScissor(vp.header_scissor);
-            render_function.template invoke<"header_background">(header_draw);
-            render_function.template invoke<"header_text">(header_draw);
+            if (phase == table::render_phase::header)
+            {
+                // 表头：先全部 Shape 底，再全部 Glyph 字。
+                render_function.template invoke<"header_background">(header_draw);
+                render_function.template invoke<"header_text">(header_draw);
+                return;
+            }
 
-            // ── 表体：scissor 后先铺 cell_surface，再画内容 ───────────
-            ctx.cmdBuilder->setScissor(vp.body_scissor);
-            const float body_text_y = body_y - f.frac_y;
-            const table_draw body_draw{submit,
-                                       dao_view,
-                                       columns.x,
-                                       columns.w,
-                                       body_text_y,
-                                       win.size(),
-                                       self.table.impl.style,
-                                       self.table.impl.config.layout,
-                                       self.table.impl.columns};
+            // 表体：先画 cell_surface，再画内容。
+            const table_draw body_draw{
+                ctx.draw,   ctx,        columns.x,          columns.w,   ctx.body_y,
+                win.size(), self.style, self.config.layout, self.columns};
             render_function.template invoke<"cell_surface">(body_draw);
             render_function.template invoke<"status">(body_draw, status,
                                                       status_part::pill);
@@ -13052,27 +13305,17 @@ namespace table_ui
             render_function.template invoke<"modified_text">(body_draw, modified);
             render_function.template invoke<"kind">(body_draw, kind, kind_part::label);
             render_function.template invoke<"path_text">(body_draw, path);
-
-            // ── 滚动条 / 手柄组件自绘：render 只决定“是否出现” ─────────
-            ctx.cmdBuilder->setScissor(f.full_scissor);
-            if (f.limits.has_v)
-                f.vbar.draw(submit, dao_view, object, self.table.impl.style.theme);
-            if (f.limits.has_h)
-                f.hbar.draw(submit, dao_view, object, self.table.impl.style.theme);
-            f.grip.draw(submit, dao_view, object, self.table.impl.style.theme,
-                        self.table.impl.style.resize_grip_style);
         }
 
         // 构建一次当前 demo phase 对应的 view。table 框架只在
-        // view_spec.revision 变化时调用它，并缓存返回值。
-        template <class Self>
-        static views_type build_view(Self &self)
+        // tick_result 请求失效时调用它，并缓存返回值。
+        static views_type build_view(backend_impl &self)
         {
             using namespace mcs::vulkan::table;
             using namespace mcs::vulkan::table::ops_views;
 
-            views_type view{self.table.impl.data.storage};
-            auto &demo = self.table.impl.demo;
+            views_type view{self.data.storage};
+            auto &demo = self.demo;
             switch (demo.phase)
             {
             case 0:
@@ -13115,19 +13358,18 @@ namespace table_ui
             return view;
         }
 
-        // 后端只更新自己的策略状态（demo phase -> view_spec）；view 缓存、
+        // 后端只更新自己的策略状态并返回 view 请求；view_spec.revision、
         // pointer_state 清理、frame 几何都由 table 的 tick 统一完成。
-        template <class Self>
-        static void apply_tick(Self &self, ui_new::ScreenWidget *, ui_new::Widget *,
-                               render_context &)
+        static table::tick_result<column_count> apply_tick(backend_impl &self)
         {
-            // demo 只负责时间；生产输入是 view_spec，缓存失效看 spec.revision。
-            auto &demo = self.table.impl.demo;
-            auto &spec = self.table.view_spec;
+            table::tick_result<column_count> out{};
+            // demo 只负责时间；行集/排序变化请求重建 view，列子集变化时 table
+            // 比较 columns 后自动失效。
+            auto &demo = self.demo;
             const auto now = std::chrono::steady_clock::now();
             if (demo.last_switch.time_since_epoch().count() == 0)
                 demo.last_switch = now;
-            if (now - demo.last_switch >= self.table.impl.demo_cfg.interval)
+            if (now - demo.last_switch >= self.demo_cfg.interval)
             {
                 static constexpr std::size_t phase_count = 6;
                 using columns_type = table_columns<column_count>;
@@ -13140,60 +13382,59 @@ namespace table_ui
                     columns_type{{0, 1, 3}, 3},
                 }};
                 demo.phase = (demo.phase + 1) % phase_count;
-                spec.columns = phase_columns[demo.phase];
-                ++spec.revision;
+                out.columns = phase_columns[demo.phase];
+                out.invalidate_view = true;
                 demo.last_switch = now;
             }
+            return out;
         }
 
-        template <class Self, class Event>
-        static void on_click(Self &, const table_protocol::header_target &,
+        template <class Event>
+        static void on_click(backend_impl &, const table_protocol::header_target &,
                              const Event &) noexcept
         {
         }
-        template <class Self, class Event>
-        static void on_click(Self &, const table_protocol::body_target &,
+        template <class Event>
+        static void on_click(backend_impl &, const table_protocol::body_target &,
                              const Event &) noexcept
         {
         }
-        template <class Self, class Event>
-        static void on_double_click(Self &, const table_protocol::header_target &,
+        template <class Event>
+        static void on_double_click(backend_impl &, const table_protocol::header_target &,
                                     const Event &) noexcept
         {
         }
-        template <class Self, class Event>
-        static void on_double_click(Self &, const table_protocol::body_target &,
+        template <class Event>
+        static void on_double_click(backend_impl &, const table_protocol::body_target &,
                                     const Event &) noexcept
         {
         }
-        template <class Self, class Event>
-        static void on_triple_click(Self &, const table_protocol::header_target &,
+        template <class Event>
+        static void on_triple_click(backend_impl &, const table_protocol::header_target &,
                                     const Event &) noexcept
         {
         }
-        template <class Self, class Event>
-        static void on_triple_click(Self &, const table_protocol::body_target &,
+        template <class Event>
+        static void on_triple_click(backend_impl &, const table_protocol::body_target &,
                                     const Event &) noexcept
         {
         }
-        template <class Self, class Event>
-        static void on_right_click(Self &, const table_protocol::header_target &,
+        template <class Event>
+        static void on_right_click(backend_impl &, const table_protocol::header_target &,
                                    const Event &) noexcept
         {
         }
-        template <class Self, class Event>
-        static void on_right_click(Self &, const table_protocol::body_target &,
+        template <class Event>
+        static void on_right_click(backend_impl &, const table_protocol::body_target &,
                                    const Event &) noexcept
         {
         }
-        template <class Self>
-        static void on_key(Self &, const input::key_payload &) noexcept
+        static void on_key(backend_impl &,
+                           const table::event_context<views_type, column_count> &,
+                           const input::key_payload &) noexcept
         {
         }
-        template <class Self>
-        static void on_char(Self &, const input::char_payload &) noexcept
-        {
-        }
+        static void on_char(backend_impl &, const input::char_payload &) noexcept {}
 
         explicit backend_impl(mcs::vulkan::table::soa_table<row> storage)
             : data{std::move(storage)}
@@ -13559,9 +13800,9 @@ namespace table_ui
             return out;
         }
 
-        template <class Submit, class View>
-        static constexpr void table_draw_text(Submit &submit, const View &view, float cx,
-                                              float cy, float cw, float ch, float x0,
+        template <class Draw>
+        static constexpr void table_draw_text(const Draw &draw, float cx, float cy,
+                                              float cw, float ch, float x0,
                                               std::string_view s, float px,
                                               glm::vec4 color, hover_data hover,
                                               const text_style &ts)
@@ -13589,9 +13830,9 @@ namespace table_ui
                 UvTransform uv{};
                 uv.scale = {g.uv.z - g.uv.x, g.uv.w - g.uv.y};
                 uv.offset = {g.uv.x, g.uv.y};
-                submit(ui_dao::glyph_quad({left, top, right - left, bottom - top}, view,
-                                          g.tex, g.samp, g.shaderFont, g.pxRange, color,
-                                          uv, hover));
+                draw.submit(ui_dao::glyph_quad({left, top, right - left, bottom - top},
+                                               draw.pixels, g.tex, g.samp, g.shaderFont,
+                                               g.pxRange, color, uv, hover));
                 pen += g.advance * px;
             }
         }
@@ -13600,8 +13841,8 @@ namespace table_ui
         static void shape(const Draw &d, const rect_ui &r, float radius, glm::vec4 color,
                           hover_data hover = hover_none)
         {
-            d.submit(
-                ui_dao::sdf_shape(r, d.view, radius, color, {}, 0.0F, 0.0F, 1.0F, hover));
+            d.draw.submit(ui_dao::sdf_shape(r, d.draw.pixels, radius, color, {}, 0.0F,
+                                            0.0F, 1.0F, hover));
         }
 
         template <class Draw>
@@ -13670,10 +13911,9 @@ namespace table_ui
                 const float w = d.w[pid_column];
                 const std::string text = std::to_string(pids[r]);
                 const float tw = table_measure_text(text, 11.0F, d.style.text_style);
-                table_draw_text(d.submit, d.view, x, y + 2.0F, w, 20.0F,
-                                x + w - st.pad_x - tw, text, 11.0F,
-                                d.style.theme.cell_muted, d.pick(pid_column, r, 0),
-                                d.style.text_style);
+                table_draw_text(d.draw, x, y + 2.0F, w, 20.0F, x + w - st.pad_x - tw,
+                                text, 11.0F, d.style.theme.cell_muted,
+                                d.pick(pid_column, r, 0), d.style.text_style);
             }
         }
 
@@ -13697,13 +13937,13 @@ namespace table_ui
                       st.dot * 0.5F, c, d.pick(name_column, r, st.element_dot));
                 const float tx = x + st.pad_x + st.dot + 8.0F;
                 const std::string name{names[r]};
-                table_draw_text(d.submit, d.view, x, y + 3.0F, w, 20.0F, tx, name,
-                                st.name_px, d.style.theme.cell_text,
+                table_draw_text(d.draw, x, y + 3.0F, w, 20.0F, tx, name, st.name_px,
+                                d.style.theme.cell_text,
                                 d.pick(name_column, r, st.element_name),
                                 d.style.text_style);
                 const std::string user = std::format("@{}", users[r]);
-                table_draw_text(d.submit, d.view, x, y + 21.0F, w, 18.0F, tx, user,
-                                st.user_px, d.style.theme.cell_muted,
+                table_draw_text(d.draw, x, y + 21.0F, w, 18.0F, tx, user, st.user_px,
+                                d.style.theme.cell_muted,
                                 d.pick(name_column, r, st.element_user),
                                 d.style.text_style);
             }
@@ -13731,7 +13971,7 @@ namespace table_ui
                       {c.r, c.g, c.b, 0.20F}, d.pick(state_column, r, st.element_pill));
                 shape(d, {x + 7.0F, y + (st.state_h - 5.0F) * 0.5F, 5.0F, 5.0F}, 2.5F, c,
                       d.pick(state_column, r, st.element_label));
-                table_draw_text(d.submit, d.view, x, y, pw, st.state_h, x + 15.0F, label,
+                table_draw_text(d.draw, x, y, pw, st.state_h, x + 15.0F, label,
                                 st.state_px, c, d.pick(state_column, r, st.element_label),
                                 d.style.text_style);
             }
@@ -13754,14 +13994,13 @@ namespace table_ui
                 const float h = d.layout.row_h;
                 const std::string text = std::format("{:.1f}%", value);
                 const float tw = table_measure_text(text, st.cpu_px, d.style.text_style);
-                table_draw_text(d.submit, d.view, x, y + 2.0F, w, 20.0F,
-                                x + w - st.pad_x - tw, text, st.cpu_px, c,
-                                d.pick(cpu_column, r, st.element_cpu_text),
-                                d.style.text_style);
+                table_draw_text(
+                    d.draw, x, y + 2.0F, w, 20.0F, x + w - st.pad_x - tw, text, st.cpu_px,
+                    c, d.pick(cpu_column, r, st.element_cpu_text), d.style.text_style);
                 const auto &hist = histories[r];
                 const std::string_view trend = hist.back() >= hist.front() ? "^" : "v";
-                table_draw_text(d.submit, d.view, x, y + 2.0F, w, 20.0F, x + st.pad_x,
-                                trend, 10.0F, d.style.theme.cell_muted,
+                table_draw_text(d.draw, x, y + 2.0F, w, 20.0F, x + st.pad_x, trend, 10.0F,
+                                d.style.theme.cell_muted,
                                 d.pick(cpu_column, r, st.element_cpu_trend),
                                 d.style.text_style);
                 const float bx = x + st.pad_x;
@@ -13829,10 +14068,10 @@ namespace table_ui
                 const float h = d.layout.row_h;
                 const std::string text = format_mb(rss[r]);
                 const float tw = table_measure_text(text, st.rss_px, d.style.text_style);
-                table_draw_text(
-                    d.submit, d.view, x, y + 2.0F, w, 20.0F, x + w - st.pad_x - tw, text,
-                    st.rss_px, d.style.theme.cell_text,
-                    d.pick(rss_column, r, st.element_rss_text), d.style.text_style);
+                table_draw_text(d.draw, x, y + 2.0F, w, 20.0F, x + w - st.pad_x - tw,
+                                text, st.rss_px, d.style.theme.cell_text,
+                                d.pick(rss_column, r, st.element_rss_text),
+                                d.style.text_style);
                 const float area_w = w - 2.0F * st.pad_x;
                 if (area_w <= 0.0F)
                     continue;
@@ -13873,8 +14112,8 @@ namespace table_ui
                 const float w = d.w[threads_column];
                 const float h = d.layout.row_h;
                 const std::string text = std::to_string(threads[r]);
-                table_draw_text(d.submit, d.view, x, y + 2.0F, w, 20.0F, x + st.pad_x,
-                                text, st.threads_px, d.style.theme.cell_text,
+                table_draw_text(d.draw, x, y + 2.0F, w, 20.0F, x + st.pad_x, text,
+                                st.threads_px, d.style.theme.cell_text,
                                 d.pick(threads_column, r, st.element_threads_text),
                                 d.style.text_style);
                 const float area_w = w - 2.0F * st.pad_x;
@@ -13916,8 +14155,8 @@ namespace table_ui
                 const float w = d.w[uptime_column];
                 const float h = d.layout.row_h;
                 const std::string text = format_uptime(uptime[r]);
-                table_draw_text(d.submit, d.view, x, y + 2.0F, w, 20.0F, x + st.pad_x,
-                                text, st.uptime_px, d.style.theme.cell_text,
+                table_draw_text(d.draw, x, y + 2.0F, w, 20.0F, x + st.pad_x, text,
+                                st.uptime_px, d.style.theme.cell_text,
                                 d.pick(uptime_column, r, st.element_uptime_text),
                                 d.style.text_style);
                 const float area_w = w - 2.0F * st.pad_x;
@@ -13961,8 +14200,8 @@ namespace table_ui
                 shape(d, {cx, cy, cw, st.chip_h}, st.chip_h * 0.5F,
                       {c.r, c.g, c.b, 0.16F},
                       d.pick(priority_column, r, st.element_priority_chip));
-                table_draw_text(d.submit, d.view, cx, cy, cw, st.chip_h,
-                                cx + st.chip_pad_x, text, st.priority_px, c,
+                table_draw_text(d.draw, cx, cy, cw, st.chip_h, cx + st.chip_pad_x, text,
+                                st.priority_px, c,
                                 d.pick(priority_column, r, st.element_priority_text),
                                 d.style.text_style);
             }
@@ -13981,8 +14220,8 @@ namespace table_ui
                 const float w = d.w[command_column];
                 const float h = d.layout.row_h;
                 const std::string_view cmd = commands[r];
-                table_draw_text(d.submit, d.view, x, y + 2.0F, w, 20.0F, x + st.pad_x,
-                                cmd, st.command_px, d.style.theme.cell_muted,
+                table_draw_text(d.draw, x, y + 2.0F, w, 20.0F, x + st.pad_x, cmd,
+                                st.command_px, d.style.theme.cell_muted,
                                 d.pick(command_column, r, st.element_command_text),
                                 d.style.text_style);
                 const bool gpu = cmd.find("--gpu") != std::string_view::npos;
@@ -13996,8 +14235,8 @@ namespace table_ui
                     shape(d, {cx, cy, cw, st.tag_h}, st.tag_h * 0.5F,
                           d.style.theme.tag_bg,
                           d.pick(command_column, r, st.element_command_tag));
-                    table_draw_text(d.submit, d.view, cx, cy, cw, st.tag_h, cx + 5.0F,
-                                    tag, st.tag_px, d.style.theme.tag_text,
+                    table_draw_text(d.draw, cx, cy, cw, st.tag_h, cx + 5.0F, tag,
+                                    st.tag_px, d.style.theme.tag_text,
                                     d.pick(command_column, r, st.element_command_tag),
                                     d.style.text_style);
                 }
@@ -14010,12 +14249,12 @@ namespace table_ui
             const auto &th = d.style.theme;
             for (std::size_t r = 0; r < d.rows; ++r)
             {
-                const std::uint32_t row = d.submit.row_of(r);
+                const std::uint32_t row = d.row_of(r);
                 const float y = d.y0 + static_cast<float>(r) * d.layout.row_h;
                 glm::vec4 band = (r % 2 == 0) ? th.row_even : th.row_odd;
                 if (d.selected == row)
                     band = th.row_selected;
-                else if (d.submit.row_hovered(row))
+                else if (d.row_hovered(row))
                     band = th.row_hover;
                 if (band.a > 0.0F)
                     shape(d, {d.body.x, y, d.body.w, d.layout.row_h}, 0.0F, band,
@@ -14037,14 +14276,14 @@ namespace table_ui
                     continue;
                 for (std::size_t r = 0; r < d.rows; ++r)
                 {
-                    const std::uint32_t row = d.submit.row_of(r);
+                    const std::uint32_t row = d.row_of(r);
                     const table_cell_view cell{
                         {row, c},
                         {d.x[c], d.y0 + static_cast<float>(r) * d.layout.row_h, d.w[c],
                          d.layout.row_h},
-                        d.submit.cell_hovered(row, c),
-                        d.submit.cell_active(row, c)};
-                    cell.draw(d.submit, d.view, d.submit.object, d.style.theme);
+                        d.cell_hovered(row, c),
+                        d.cell_active(row, c)};
+                    cell.draw(d.draw, d.style.theme);
                 }
             }
         }
@@ -14058,10 +14297,9 @@ namespace table_ui
             {
                 if (!visible(d, c))
                     continue;
-                const hover_data hover = hover_pick::make(
-                    hs.element_background, hover_no_index, c, d.submit.object);
-                const bool hot = d.submit.cell_hovered(hover_no_index, c) ||
-                                 d.submit.cell_active(hover_no_index, c);
+                const hover_data hover = d.header_pick(c, hs.element_background);
+                const bool hot =
+                    d.cell_hovered(hover_no_index, c) || d.cell_active(hover_no_index, c);
                 shape(d, {d.x[c], d.y0, d.w[c], d.layout.header_h}, 0.0F,
                       hot ? th.header_hover : th.header_bg, hover);
                 const bool sorted = c == d.sort_column;
@@ -14122,18 +14360,18 @@ namespace table_ui
                 const float w = d.w[c];
                 const bool sorted = c == d.sort_column;
                 const auto title_color = sorted ? th.accent : th.header_text;
-                table_draw_text(d.submit, d.view, x, y + 2.0F, w, hs.title_ch,
-                                x + hs.pad_x, h.title, hs.title_px, title_color,
+                table_draw_text(d.draw, x, y + 2.0F, w, hs.title_ch, x + hs.pad_x,
+                                h.title, hs.title_px, title_color,
                                 d.header_pick(c, hs.element_title), ts);
                 if (!h.subtitle.empty())
-                    table_draw_text(d.submit, d.view, x, y + hs.subtitle_dy, w,
-                                    hs.subtitle_ch, x + hs.pad_x, h.subtitle,
-                                    hs.subtitle_px, th.header_sub,
-                                    d.header_pick(c, hs.element_subtitle), ts);
+                    table_draw_text(d.draw, x, y + hs.subtitle_dy, w, hs.subtitle_ch,
+                                    x + hs.pad_x, h.subtitle, hs.subtitle_px,
+                                    th.header_sub, d.header_pick(c, hs.element_subtitle),
+                                    ts);
                 if (sorted)
                 {
                     const std::string_view arrow = d.sort_desc ? "v" : "^";
-                    table_draw_text(d.submit, d.view, x, y + 2.0F, w, hs.title_ch,
+                    table_draw_text(d.draw, x, y + 2.0F, w, hs.title_ch,
                                     x + w - hs.pad_x - hs.sort_px, arrow, hs.sort_px,
                                     th.accent, d.header_pick(c, hs.element_sort), ts);
                 }
@@ -14146,90 +14384,28 @@ namespace table_ui
                 else if (!h.unit.empty())
                 {
                     const float uw = table_measure_text(h.unit, hs.subtitle_px, ts);
-                    table_draw_text(d.submit, d.view, x, y + hs.subtitle_dy, w,
-                                    hs.subtitle_ch, x + w - hs.pad_x - uw, h.unit,
-                                    hs.subtitle_px, th.header_sub,
-                                    d.header_pick(c, hs.element_subtitle), ts);
+                    table_draw_text(d.draw, x, y + hs.subtitle_dy, w, hs.subtitle_ch,
+                                    x + w - hs.pad_x - uw, h.unit, hs.subtitle_px,
+                                    th.header_sub, d.header_pick(c, hs.element_subtitle),
+                                    ts);
                 }
             }
         }
 
-        template <class Self>
-        static void apply_render(Self &self, ui_new::ScreenWidget *screen,
-                                 ui_new::Widget *owner, render_context &ctx)
+        template <class Sink>
+        static void apply_render(
+            impl_type &self,
+            const table::render_context<views_type, column_count, Sink> &ctx,
+            table::render_phase phase)
         {
-            self.table.owner = owner;
-            const std::uint32_t object =
-                self.hover_fn ? self.hover_fn.entity() : hover_no_index;
-            auto &f = self.table.frame;
-            if (!f.valid)
-                return;
-            auto &view = self.table.view_cache.view;
-            if (!view)
-                return;
-            const auto &metrics = f.metrics;
-            const auto &vp = f.layout;
-            const auto &win = f.window;
-
-            struct table_draw_impl
-            {
-                render_context *ctx{};
-                std::uint32_t object{hover_no_index};
-                const std::uint32_t *row_keys{};
-                const table_protocol::cell *hover_cell{};
-                const table_protocol::cell *active_cell{};
-
-                std::uint32_t row_of(std::size_t r) const noexcept
-                {
-                    return row_keys ? row_keys[r] : static_cast<std::uint32_t>(r);
-                }
-                bool cell_hovered(std::uint32_t row, std::uint32_t column) const noexcept
-                {
-                    return hover_cell && hover_cell->row == row &&
-                           hover_cell->column == column;
-                }
-                bool cell_active(std::uint32_t row, std::uint32_t column) const noexcept
-                {
-                    return active_cell && active_cell->row == row &&
-                           active_cell->column == column;
-                }
-                bool row_hovered(std::uint32_t row) const noexcept
-                {
-                    return hover_cell && hover_cell->row == row &&
-                           hover_cell->column != hover_no_index;
-                }
-                void operator()(const shader_data::Shape &s) const
-                {
-                    ctx->cmdBuilder->addInsteance(s);
-                }
-                void operator()(const shader_data::TexQuad &q) const
-                {
-                    ctx->cmdBuilder->addInsteance(q);
-                }
-            };
-
-            using Submit = table_draw_impl;
-            const std::uint32_t *row_keys =
-                win.count != 0 ? view->index().data() + win.first : nullptr;
-            Submit submit{&ctx, object, row_keys, &f.hover_cell, &f.active_cell};
-
-            const float table_x = vp.table.x;
-            const float table_y = vp.table.y;
-            const float table_w = vp.table.w;
-            const float table_h = vp.table.h;
-            const float body_y = vp.body.y;
-            const float body_h = vp.body.h;
-            const auto [screen_w, screen_h] = screen->size();
-            const ui_dao::view dao_view{static_cast<float>(screen_w),
-                                        static_cast<float>(screen_h)};
-
-            const auto columns = table_geometry::column_geometry(
-                vp, metrics, static_cast<float>(f.scroll_x));
+            const auto &vp = ctx.layout;
+            const auto &win = ctx.window;
+            const auto &columns = ctx.columns;
 
             struct table_draw
             {
-                Submit &submit;
-                ui_dao::view view;
+                const table::draw_context<Sink> &draw;
+                const table::render_context<views_type, column_count, Sink> &ctx;
                 const std::array<float, impl_type::column_count> &x;
                 const std::array<float, impl_type::column_count> &w;
                 float y0;
@@ -14245,36 +14421,46 @@ namespace table_ui
 
                 std::uint32_t row_of(std::size_t r) const noexcept
                 {
-                    return submit.row_of(r);
+                    return ctx.row_key(r);
+                }
+                bool cell_hovered(std::uint32_t row, std::uint32_t column) const noexcept
+                {
+                    return ctx.cell_hovered(row, column);
+                }
+                bool cell_active(std::uint32_t row, std::uint32_t column) const noexcept
+                {
+                    return ctx.cell_active(row, column);
+                }
+                bool row_hovered(std::uint32_t row) const noexcept
+                {
+                    return ctx.row_hovered(row);
                 }
                 hover_data pick(std::uint32_t column, std::size_t r,
                                 std::uint32_t element) const noexcept
                 {
-                    return hover_pick::make(element, submit.row_of(r), column,
-                                            submit.object);
+                    return draw.hit_cell(row_of(r), column, element);
                 }
                 hover_data header_pick(std::uint32_t column,
                                        std::uint32_t element) const noexcept
                 {
-                    return hover_pick::make(element, hover_no_index, column,
-                                            submit.object);
+                    return draw.hit_header(column, element);
                 }
             };
 
-            const table_draw header_draw{submit,
-                                         dao_view,
+            const table_draw header_draw{ctx.draw,
+                                         ctx,
                                          columns.x,
                                          columns.w,
-                                         table_y,
+                                         vp.table.y,
                                          0,
-                                         self.table.impl,
-                                         self.table.impl.style,
-                                         self.table.impl.config.layout,
-                                         self.table.impl.columns,
+                                         self,
+                                         self.style,
+                                         self.config.layout,
+                                         self.columns,
                                          vp.body,
-                                         self.table.impl.selected_key,
-                                         self.table.impl.demo.sort_column,
-                                         self.table.impl.demo.sort_desc};
+                                         self.selected_key,
+                                         self.demo.sort_column,
+                                         self.demo.sort_desc};
 
             auto pid = win.template column<pid_column>();
             auto name = win.template column<name_column>();
@@ -14287,10 +14473,6 @@ namespace table_ui
             auto uptime = win.template column<uptime_column>();
             auto priority = win.template column<priority_column>();
             auto command = win.template column<command_column>();
-
-            const table_surface surface{{table_x, table_y, table_w, table_h}};
-            surface.draw(submit, dao_view, object, self.table.impl.style.theme,
-                         self.table.impl.config.layout);
 
             static constexpr auto render_function =
                 make_aggregate<"render_function", "row_band", "cell_surface", "pid_cell",
@@ -14338,27 +14520,27 @@ namespace table_ui
                         impl_type::draw_header_content(d);
                     });
 
-            ctx.cmdBuilder->setScissor(vp.header_scissor);
-            render_function.template invoke<"header_background">(header_draw);
-            render_function.template invoke<"header_content">(header_draw);
+            if (phase == table::render_phase::header)
+            {
+                render_function.template invoke<"header_background">(header_draw);
+                render_function.template invoke<"header_content">(header_draw);
+                return;
+            }
 
-            ctx.cmdBuilder->setScissor(vp.body_scissor);
-            const float body_text_y = body_y - f.frac_y;
-            const table_draw body_draw{submit,
-                                       dao_view,
+            const table_draw body_draw{ctx.draw,
+                                       ctx,
                                        columns.x,
                                        columns.w,
-                                       body_text_y,
+                                       ctx.body_y,
                                        win.size(),
-                                       self.table.impl,
-                                       self.table.impl.style,
-                                       self.table.impl.config.layout,
-                                       self.table.impl.columns,
+                                       self,
+                                       self.style,
+                                       self.config.layout,
+                                       self.columns,
                                        vp.body,
-                                       self.table.impl.selected_key,
-                                       self.table.impl.demo.sort_column,
-                                       self.table.impl.demo.sort_desc};
-
+                                       self.selected_key,
+                                       self.demo.sort_column,
+                                       self.demo.sort_desc};
             render_function.template invoke<"row_band">(body_draw);
             render_function.template invoke<"cell_surface">(body_draw);
             render_function.template invoke<"pid_cell">(body_draw, pid);
@@ -14371,24 +14553,15 @@ namespace table_ui
             render_function.template invoke<"uptime_cell">(body_draw, uptime);
             render_function.template invoke<"priority_cell">(body_draw, priority);
             render_function.template invoke<"command_cell">(body_draw, command);
-
-            ctx.cmdBuilder->setScissor(f.full_scissor);
-            if (f.limits.has_v)
-                f.vbar.draw(submit, dao_view, object, self.table.impl.style.theme);
-            if (f.limits.has_h)
-                f.hbar.draw(submit, dao_view, object, self.table.impl.style.theme);
-            f.grip.draw(submit, dao_view, object, self.table.impl.style.theme,
-                        self.table.impl.style.resize_grip_style);
         }
 
-        template <class Self>
-        static views_type build_view(Self &self)
+        static views_type build_view(backend_impl2 &self)
         {
             using namespace mcs::vulkan::table;
             using namespace mcs::vulkan::table::ops_views;
 
-            views_type view{self.table.impl.data.storage};
-            auto &demo = self.table.impl.demo;
+            views_type view{self.data.storage};
+            auto &demo = self.demo;
             switch (demo.phase)
             {
             case 0: {
@@ -14443,84 +14616,88 @@ namespace table_ui
             return view;
         }
 
-        template <class Self>
-        static void apply_tick(Self &self, ui_new::ScreenWidget *, ui_new::Widget *,
-                               render_context &)
+        static table::tick_result<column_count> apply_tick(backend_impl2 &self)
         {
-            auto &demo = self.table.impl.demo;
-            auto &spec = self.table.view_spec;
+            table::tick_result<column_count> out{};
+            auto &demo = self.demo;
             const auto now = std::chrono::steady_clock::now();
             if (demo.last_switch.time_since_epoch().count() == 0)
                 demo.last_switch = now;
-            if (now - demo.last_switch >= self.table.impl.demo_cfg.interval)
+            if (now - demo.last_switch >= self.demo_cfg.interval)
             {
                 demo.phase = (demo.phase + 1) % 6;
                 demo.last_switch = now;
-                spec.columns = impl_type::visible_columns();
-                ++spec.revision;
+                out.columns = impl_type::visible_columns();
+                out.invalidate_view = true;
             }
+            return out;
         }
 
-        template <class Self, class Event>
-        static void on_click(Self &self, const table_protocol::body_target &target,
+        template <class Event>
+        static void on_click(backend_impl2 &self,
+                             const table_protocol::body_target &target,
                              const Event &) noexcept
         {
-            self.table.impl.selected_key = target.cell.row;
+            self.selected_key = target.cell.row;
         }
-        template <class Self, class Event>
-        static void on_click(Self &, const table_protocol::header_target &,
+        template <class Event>
+        static void on_click(backend_impl2 &, const table_protocol::header_target &,
                              const Event &) noexcept
         {
         }
-        template <class Self, class Event>
-        static void on_double_click(Self &, const table_protocol::header_target &,
+        template <class Event>
+        static void on_double_click(backend_impl2 &,
+                                    const table_protocol::header_target &,
                                     const Event &) noexcept
         {
         }
-        template <class Self, class Event>
-        static void on_double_click(Self &, const table_protocol::body_target &,
+        template <class Event>
+        static void on_double_click(backend_impl2 &, const table_protocol::body_target &,
                                     const Event &) noexcept
         {
         }
-        template <class Self, class Event>
-        static void on_triple_click(Self &, const table_protocol::header_target &,
+        template <class Event>
+        static void on_triple_click(backend_impl2 &,
+                                    const table_protocol::header_target &,
                                     const Event &) noexcept
         {
         }
-        template <class Self, class Event>
-        static void on_triple_click(Self &, const table_protocol::body_target &,
+        template <class Event>
+        static void on_triple_click(backend_impl2 &, const table_protocol::body_target &,
                                     const Event &) noexcept
         {
         }
-        template <class Self, class Event>
-        static void on_right_click(Self &self, const table_protocol::body_target &target,
+        template <class Event>
+        static void on_right_click(backend_impl2 &self,
+                                   const table_protocol::body_target &target,
                                    const Event &) noexcept
         {
-            self.table.impl.selected_key = target.cell.row;
+            self.selected_key = target.cell.row;
             std::println("[input2] right_click row={}", target.cell.row);
         }
-        template <class Self, class Event>
-        static void on_right_click(Self &, const table_protocol::header_target &,
+        template <class Event>
+        static void on_right_click(backend_impl2 &, const table_protocol::header_target &,
                                    const Event &) noexcept
         {
         }
-        template <class Self>
-        static void on_key(Self &self, const input::key_payload &e) noexcept
+        static void on_key(backend_impl2 &self,
+                           const table::event_context<views_type, column_count> &ctx,
+                           const input::key_payload &e) noexcept
         {
             std::println("[input2] key={} {}", static_cast<int>(e.key),
                          e.transition == input_frame::Transition::Press ? "down" : "up");
             if (e.transition != input_frame::Transition::Press)
                 return;
-            auto &f = self.table.frame;
-            if (!f.valid || f.window.count == 0)
+            if (!ctx.valid() || ctx.visible_count() == 0)
                 return;
 
-            auto &selected = self.table.impl.selected_key;
+            const std::size_t visible = ctx.visible_count();
+            auto &selected = self.selected_key;
             std::size_t pos = 0;
             bool found = false;
-            for (std::size_t i = 0; i < f.window.count; ++i)
+            for (std::size_t i = 0; i < visible; ++i)
             {
-                if (f.window.key(i) == selected)
+                if (ctx.visible_key(i) == selected)
                 {
                     pos = i;
                     found = true;
@@ -14530,16 +14707,16 @@ namespace table_ui
             switch (e.key)
             {
             case Key::eDOWN:
-                pos = found ? std::min(pos + 1, f.window.count - 1) : 0;
+                pos = found ? std::min(pos + 1, visible - 1) : 0;
                 break;
             case Key::eUP:
-                pos = found ? (pos == 0 ? 0 : pos - 1) : f.window.count - 1;
+                pos = found ? (pos == 0 ? 0 : pos - 1) : visible - 1;
                 break;
             case Key::eHOME:
                 pos = 0;
                 break;
             case Key::eEND:
-                pos = f.window.count - 1;
+                pos = visible - 1;
                 break;
             case Key::eESCAPE:
                 selected = hover_no_index;
@@ -14547,10 +14724,9 @@ namespace table_ui
             default:
                 return;
             }
-            selected = f.window.key(pos);
+            selected = ctx.visible_key(pos);
         }
-        template <class Self>
-        static void on_char(Self &, const input::char_payload &e) noexcept
+        static void on_char(backend_impl2 &, const input::char_payload &e) noexcept
         {
             std::println("[input2] char U+{:04X}", e.codepoint);
         }
@@ -14595,9 +14771,124 @@ namespace table_ui
         table::core::Table<decltype(backend_impl2::columns), backend_impl2::views_type,
                            table_frame_for<backend_impl2>>);
 
-    // table 的通用 tick：先让 Impl 更新自己的策略状态，再由 table 统一
-    // 失效/重建 view_cache、清理 pointer_state、更新 frame。
-    // 这样 Impl 不再拥有 view 缓存、指针状态或几何生命周期。
+    // command::record_builder 的绘制出口适配器：table/Impl 只看见 DrawSink。
+    // 这里把状态切换与任意实例提交转给现有命令层（不把 table 锁死在 cmdBuilder）。
+    struct command_draw_sink
+    {
+        command::record_builder &builder;
+
+        template <class T>
+        void submit(T &&data)
+        {
+            builder.addInsteance(std::forward<T>(data));
+        }
+        void set_scissor(VkRect2D scissor)
+        {
+            builder.setScissor(scissor);
+        }
+        void set_pipeline(VkPipeline pipeline)
+        {
+            builder.setPipeline(pipeline);
+        }
+        void set_pipeline_layout(VkPipelineLayout layout)
+        {
+            builder.setPipelineLayout(layout);
+        }
+        void set_descriptor_set(VkDescriptorSet set)
+        {
+            builder.setDescriptorSet(set);
+        }
+        void set_viewport(VkViewport viewport)
+        {
+            builder.setViewport(viewport);
+        }
+        void set_camera_index(std::uint32_t index)
+        {
+            builder.setCameraIndex(index);
+        }
+        void set_mesh(mesh_data mesh)
+        {
+            builder.setMesh(mesh);
+        }
+        void set_stencil_ref(std::optional<std::uint32_t> ref)
+        {
+            builder.setStencilRef(ref);
+        }
+        void set_dynamic_ui(bool enabled)
+        {
+            builder.setDynamicUI(enabled);
+        }
+        void set_blend_state(std::array<VkBool32, 2> enable,
+                             std::array<VkColorBlendEquationEXT, 2> equation,
+                             std::array<VkColorComponentFlags, 2> mask)
+        {
+            builder.setBlendState(enable, equation, mask);
+        }
+        void set_alpha_to_coverage(VkBool32 enabled)
+        {
+            builder.setAlphaToCoverage(enabled);
+        }
+        void set_stencil_test(VkBool32 enabled)
+        {
+            builder.setStencilTest(enabled);
+        }
+        void set_stencil_op(VkStencilOpState op)
+        {
+            builder.setStencilOp(op);
+        }
+    };
+    static_assert(table::DrawSink<command_draw_sink>);
+
+    // table 通用 render：table 拥有 scissor、chrome（surface/bars/grip）和
+    // header→body 相位顺序；Impl 只生产两个相位的内容，经同一个 DrawSink 提交。
+    // 也供 headless 测试直接传入 mock sink 验证 UI + 非 UI 命令边界。
+    template <class Self, class Sink>
+    inline void table_render(Self &self, ui_new::ScreenWidget *screen, Sink &sink)
+    {
+        static_assert(table::DrawSink<Sink>);
+        using Backend = std::remove_cvref_t<decltype(self.table.impl)>;
+        using View = typename Backend::views_type;
+        constexpr std::size_t N = table_input_column_count<Backend>;
+
+        auto &f = self.table.frame;
+        auto &cache = self.table.view_cache;
+        if (screen == nullptr || !f.valid || !cache.view)
+            return;
+
+        const auto [sw, sh] = screen->size();
+        const ui_dao::view pixels{static_cast<float>(sw), static_cast<float>(sh)};
+        const std::uint32_t object =
+            self.hover_fn ? self.hover_fn.entity() : hover_no_index;
+        table::draw_context<Sink> draw{&sink, pixels, object};
+        const auto columns = table_geometry::column_geometry(
+            f.layout, f.metrics, static_cast<float>(f.scroll_x));
+        table::render_context<View, N, Sink> ctx{
+            f.layout,     columns,       f.window, f.layout.body.y - f.frac_y,
+            f.hover_cell, f.active_cell, draw};
+        auto &impl = self.table.impl;
+
+        // 抽屉顺序固定：全屏 → 表体容器 → header → body → 全屏 chrome。
+        // 当前契约假设 body 返回时 sink 仍处于进入 render 的 UI 状态：
+        // Impl 若在 body 中切 3D pipeline/mesh，必须自己恢复；table 不持有
+        // UI pipeline/descriptor/viewport 句柄。完整 3D 混合需要后续把
+        // UI state 快照/恢复纳入 DrawSink 或由宿主在 table_render 后重设。
+        draw.set_scissor(f.full_scissor);
+        table_surface{{f.layout.table}}.draw(draw, impl.style.theme, impl.config.layout);
+        draw.set_scissor(f.layout.header_scissor);
+        Backend::apply_render(impl, ctx, table::render_phase::header);
+        draw.set_scissor(f.layout.body_scissor);
+        Backend::apply_render(impl, ctx, table::render_phase::body);
+        draw.set_scissor(f.full_scissor);
+        if (f.limits.has_v)
+            f.vbar.draw(draw, impl.style.theme);
+        if (f.limits.has_h)
+            f.hbar.draw(draw, impl.style.theme);
+        f.grip.draw(draw, impl.style.theme, impl.style.resize_grip_style);
+    }
+
+    // table 的通用 tick：先让 Impl 更新自己的策略状态并返回 tick_result，
+    // 再由 table 统一处理列子集、递增 revision、重建 view_cache、清
+    // pointer_state、更新 frame。Impl 不接触 revision/view 缓存/指针状态。
     template <class Self>
     inline void table_tick(Self &self, ui_new::ScreenWidget *screen,
                            ui_new::Widget *owner, render_context &ctx)
@@ -14609,13 +14900,21 @@ namespace table_ui
         if (owner == nullptr)
             return;
 
-        Backend::apply_tick(self, screen, owner, ctx);
+        auto request = Backend::apply_tick(self.table.impl);
+        auto &spec = self.table.view_spec;
+        if (request.columns && !(*request.columns == spec.columns))
+        {
+            spec.columns = *request.columns;
+            request.invalidate_view = true;
+        }
+        if (request.invalidate_view)
+            ++spec.revision;
 
         auto &cache = self.table.view_cache;
-        if (!cache.view || cache.revision != self.table.view_spec.revision)
+        if (!cache.view || cache.revision != spec.revision)
         {
-            cache.view.emplace(Backend::build_view(self));
-            cache.revision = self.table.view_spec.revision;
+            cache.view.emplace(Backend::build_view(self.table.impl));
+            cache.revision = spec.revision;
 
             // view 变化只让 cell 身份失效。scroll 是 table intent：x/y 各自
             // 属于底部/右侧 bar，不因 row set 变化被重置；下一帧只做 clamp。
@@ -14703,51 +15002,89 @@ namespace table_ui
         style_type style{};
         std::size_t chars = 0;       // 只由 test_backend::on_char 使用
         std::size_t view_builds = 0; // 只由 test_backend::build_view 使用
+        std::size_t ticks = 0;       // table tick 调用次数
+        bool request_view = false;   // 测试用 tick 请求：行数/行集变了
+        bool request_columns = false;
+        table_columns<column_count> next_columns = all_columns<column_count>();
 
-        template <class Self>
-        static void apply_render(Self &, ui_new::ScreenWidget *, ui_new::Widget *,
-                                 render_context &) noexcept
+        // 边界探针：body 相位提交一个 UI Shape（hit 身份由 table 合成），再切换
+        // 到非 UI 管线/网格状态并提交一个 MeshQuad；header 相位提交另一个语义 hit。
+        // 只在 headless 测试直接以 mock sink 调用 table_render 时被观察。
+        template <class Sink>
+        static void apply_render(
+            test_backend &,
+            const table::render_context<views_type, column_count, Sink> &ctx,
+            table::render_phase phase)
+        {
+            const std::uint32_t row_key = ctx.visible_count() != 0 ? ctx.row_key(0) : 0;
+            if (phase == table::render_phase::header)
+            {
+                ctx.draw.submit(ui_dao::sdf_shape(
+                    {ctx.layout.table.x, ctx.layout.table.y, 10.0F, 10.0F},
+                    ctx.draw.pixels, 0.0F, {1.0F, 1.0F, 1.0F, 1.0F}, {}, 0.0F, 0.0F, 1.0F,
+                    ctx.draw.hit_header(0, 3)));
+                return;
+            }
+            ctx.draw.submit(
+                ui_dao::sdf_shape({ctx.layout.body.x, ctx.body_y, 10.0F, 10.0F},
+                                  ctx.draw.pixels, 0.0F, {1.0F, 1.0F, 1.0F, 1.0F}, {},
+                                  0.0F, 0.0F, 1.0F, ctx.draw.hit_cell(row_key, 0, 7)));
+            ctx.draw.set_camera_index(0);
+            ctx.draw.set_pipeline(
+                reinterpret_cast<VkPipeline>(static_cast<std::uintptr_t>(0x1234)));
+            ctx.draw.set_mesh(mesh_data{
+                .vertexCount = 1, .vertexOffset = 0, .indexOffset = 0, .indexCount = 3});
+            shader_data::MeshQuad mesh{};
+            mesh.hover = ctx.draw.hit_cell(row_key, 0, 8);
+            ctx.draw.submit(mesh);
+        }
+        static table::tick_result<column_count> apply_tick(test_backend &self) noexcept
+        {
+            ++self.ticks;
+            table::tick_result<column_count> out{};
+            out.invalidate_view = std::exchange(self.request_view, false);
+            if (std::exchange(self.request_columns, false))
+                out.columns = self.next_columns;
+            return out;
+        }
+        static views_type build_view(test_backend &self)
+        {
+            ++self.view_builds;
+            return views_type{self.data.storage};
+        }
+        template <class Target, class Event>
+        static void on_click(test_backend &, const Target &, const Event &) noexcept
         {
         }
-        template <class Self>
-        static void apply_tick(Self &, ui_new::ScreenWidget *, ui_new::Widget *,
-                               render_context &) noexcept
+        template <class Target, class Event>
+        static void on_right_click(test_backend &, const Target &, const Event &) noexcept
         {
         }
-        template <class Self>
-        static views_type build_view(Self &self)
-        {
-            ++self.table.impl.view_builds;
-            return views_type{self.table.impl.data.storage};
-        }
-        template <class Self, class Target, class Event>
-        static void on_click(Self &, const Target &, const Event &) noexcept
+        template <class Target, class Event>
+        static void on_double_click(test_backend &, const Target &,
+                                    const Event &) noexcept
         {
         }
-        template <class Self, class Target, class Event>
-        static void on_right_click(Self &, const Target &, const Event &) noexcept
+        template <class Target, class Event>
+        static void on_triple_click(test_backend &, const Target &,
+                                    const Event &) noexcept
         {
         }
-        template <class Self, class Target, class Event>
-        static void on_double_click(Self &, const Target &, const Event &) noexcept
+        static void on_key(test_backend &,
+                           const table::event_context<views_type, column_count> &,
+                           const input::key_payload &) noexcept
         {
         }
-        template <class Self, class Target, class Event>
-        static void on_triple_click(Self &, const Target &, const Event &) noexcept
+        static void on_char(test_backend &self, const input::char_payload &) noexcept
         {
-        }
-        template <class Self>
-        static void on_key(Self &, const input::key_payload &) noexcept
-        {
-        }
-        template <class Self>
-        static void on_char(Self &self, const input::char_payload &) noexcept
-        {
-            ++self.table.impl.chars;
+            ++self.chars;
         }
     };
     static_assert(table::impl::Data<test_backend>);
     static_assert(table::impl::Visual<test_backend>);
+    static_assert(table::impl::Render<test_backend>);
+    static_assert(table::impl::Events<test_backend>);
+    static_assert(table::impl::Input<test_backend>);
 
     inline test_backend make_test_backend()
     {
@@ -14761,14 +15098,15 @@ namespace table_ui
     // 自动推出的列数必须和 backend 自己的 schema 一致；不一致在编译期暴露。
     static_assert(table_input_column_count<backend_impl> == backend_impl::column_count);
 
-    // table 的输入边界由 table::impl::Data / table::impl::Visual / table::impl::Render / table::impl::Events
+    // table 的输入边界由 table::impl::Data / Visual / Render / Events 组合。
     // 组合成 table::impl::Input；这里只做两件事：组装对象根，检查完整输入。
     //
     // 工厂契约：
     //   * 入口只要求 table::impl::Data（views / columns / config）；
-    //   * 组装出 Self 后，static_assert table::impl::Input<Impl, Self> 检查
+    //   * static_assert table::impl::Input<Impl> 检查 render / tick / build_view /
     //     render / tick / events / visual，缺什么在工厂边界报错；
-    //   * cell/header 注入属于 Impl::apply_render 内部，不在工厂契约里拆开。
+    //   * cell/header 内容注入属于 Impl::apply_render（header/body 相位）内部，
+    //     通用 chrome 与 scissor 由 table_render 统一负责。
     template <table::impl::Data Impl>
     auto make_table_object(Impl impl)
     {
@@ -14788,8 +15126,11 @@ namespace table_ui
             field<"table">(std::move(table_state)),
             method<"render">([](auto &&self, ui_new::ScreenWidget *screen,
                                 ui_new::Widget *owner, render_context &ctx) {
-                using Backend = std::remove_cvref_t<decltype(self.table.impl)>;
-                Backend::apply_render(self, screen, owner, ctx);
+                (void)owner;
+                if (ctx.cmdBuilder == nullptr)
+                    return;
+                command_draw_sink sink{*ctx.cmdBuilder};
+                table_render(self, screen, sink);
             }),
             method<"tick">(
                 [](auto &&self, ui_new::ScreenWidget *screen, ui_new::Widget *owner,
@@ -14928,15 +15269,18 @@ namespace table_ui
                 }),
             method<"on_key">([](auto &&self, const Trait_key::payload_t &e) noexcept {
                 using Backend = std::remove_cvref_t<decltype(self.table.impl)>;
-                Backend::on_key(self, e);
+                const table::event_context<typename Backend::views_type,
+                                           table_input_column_count<Backend>>
+                    event_ctx{self.table.frame};
+                Backend::on_key(self.table.impl, event_ctx, e);
             }),
             method<"on_char">([](auto &&self, const input::char_payload &e) noexcept {
                 using Backend = std::remove_cvref_t<decltype(self.table.impl)>;
-                Backend::on_char(self, e);
+                Backend::on_char(self.table.impl, e);
             })
             // input part end
         );
-        static_assert(table::impl::Input<Impl, decltype(table)>,
+        static_assert(table::impl::Input<Impl>,
                       "table input must satisfy table::impl::Input "
                       "(Data + Visual + Render + Events)");
         return table;
@@ -14956,8 +15300,7 @@ namespace table_ui
         };
         check("protocol: hover_none is all invalid",
               hover_none.x == hover_no_index && hover_none.y == hover_no_index &&
-                  hover_none.z == hover_no_index &&
-                  hover_none.w == hover_no_index);
+                  hover_none.z == hover_no_index && hover_none.w == hover_no_index);
 
         // 1) table_impl 只搬运 storage；table_view_cache 移动时必须丢弃
         //    指向旧 storage 的 view，由下一次 table tick 重建。
@@ -15014,9 +15357,121 @@ namespace table_ui
         check("table tick: frame valid", a.table.frame.valid);
         screen.tick(tick_ctx);
         check("table tick: view is cached", a.table.impl.view_builds == 1);
-        ++a.table.view_spec.revision;
+        a.table.impl.request_view = true;
         screen.tick(tick_ctx);
-        check("table tick: revision rebuilds view", a.table.impl.view_builds == 2);
+        check("table tick: impl request rebuilds view", a.table.impl.view_builds == 2);
+        check("table tick: impl tick invoked", a.table.impl.ticks == 3);
+
+        // table 自己比较 columns 并递增 revision：Impl 只返回想要的列子集，
+        // 不需要（也不能）手工 ++revision。改列子集单独就能触发重建。
+        a.table.impl.next_columns = table_columns<test_backend::column_count>{{0}, 0};
+        a.table.impl.request_columns = true;
+        screen.tick(tick_ctx);
+        check("table tick: column request rebuilds view", a.table.impl.view_builds == 3);
+        check("table tick: table applied requested columns",
+              a.table.view_spec.columns.count == 0);
+        a.table.impl.next_columns = all_columns<test_backend::column_count>();
+        a.table.impl.request_columns = true;
+        screen.tick(tick_ctx);
+        check("table tick: restore columns rebuilds view", a.table.impl.view_builds == 4);
+
+        // 2c) 新绘制/命中边界：table 拥有 scissor、chrome、object 身份、
+        //     hover_data 合成；Impl 只提交绘制项和语义 hit 坐标。用 mock sink
+        //     同时验证 UI 实例与非 UI（pipeline/mesh/MeshQuad）命令可表达。
+        {
+            struct capture_sink
+            {
+                int shapes = 0;
+                int texquads = 0;
+                int mesh_instances = 0;
+                int pipeline_switches = 0;
+                int mesh_switches = 0;
+                int camera_switches = 0;
+                int scissor_switches = 0;
+                std::uint32_t camera = hover_no_index;
+                VkPipeline pipeline{};
+                mesh_data mesh{};
+                std::vector<hover_data> hovers;
+
+                [[nodiscard]] bool has(hover_data value) const
+                {
+                    for (const auto &h : hovers)
+                        if (h == value)
+                            return true;
+                    return false;
+                }
+                void submit(const shader_data::Shape &data)
+                {
+                    ++shapes;
+                    hovers.push_back(data.hover);
+                }
+                void submit(const shader_data::TexQuad &data)
+                {
+                    ++texquads;
+                    hovers.push_back(data.hover);
+                }
+                void submit(const shader_data::MeshQuad &data)
+                {
+                    ++mesh_instances;
+                    hovers.push_back(data.hover);
+                }
+                void set_scissor(VkRect2D)
+                {
+                    ++scissor_switches;
+                }
+                void set_pipeline(VkPipeline value)
+                {
+                    ++pipeline_switches;
+                    pipeline = value;
+                }
+                void set_pipeline_layout(VkPipelineLayout) {}
+                void set_descriptor_set(VkDescriptorSet) {}
+                void set_viewport(VkViewport) {}
+                void set_camera_index(std::uint32_t value)
+                {
+                    ++camera_switches;
+                    camera = value;
+                }
+                void set_mesh(mesh_data value)
+                {
+                    ++mesh_switches;
+                    mesh = value;
+                }
+                void set_stencil_ref(std::optional<std::uint32_t>) {}
+                void set_dynamic_ui(bool) {}
+                void set_blend_state(std::array<VkBool32, 2>,
+                                     std::array<VkColorBlendEquationEXT, 2>,
+                                     std::array<VkColorComponentFlags, 2>)
+                {
+                }
+                void set_alpha_to_coverage(VkBool32) {}
+                void set_stencil_test(VkBool32) {}
+                void set_stencil_op(VkStencilOpState) {}
+            };
+            capture_sink sink{};
+            table_render(a, &screen, sink);
+            const auto row_key =
+                a.table.frame.window.count != 0
+                    ? static_cast<std::uint32_t>(a.table.frame.window.key(0))
+                    : 0U;
+            const hover_data cell_hit{7, row_key, 0, a_object};
+            const hover_data mesh_hit{8, row_key, 0, a_object};
+            const hover_data header_hit{3, hover_no_index, 0, a_object};
+            const hover_data grip_hit{resize_grip, hover_no_index, column_bar, a_object};
+            const hover_data surface_hit{hover_no_index, hover_no_index, hover_no_index,
+                                         a_object};
+            check("draw boundary: UI instance submitted", sink.shapes > 0);
+            check("draw boundary: non-UI state switched",
+                  sink.pipeline_switches == 1 && sink.mesh_switches == 1 &&
+                      sink.camera_switches == 1 && sink.camera == 0);
+            check("draw boundary: non-UI instance submitted", sink.mesh_instances == 1);
+            check("hit: table assembles cell identity (0 is valid)",
+                  sink.has(cell_hit) && cell_hit.w == 0 && cell_hit.z == 0);
+            check("hit: table assembles mesh identity", sink.has(mesh_hit));
+            check("hit: table assembles header identity", sink.has(header_hit));
+            check("hit: grip chrome uses column_bar", sink.has(grip_hit));
+            check("hit: surface keeps object identity", sink.has(surface_hit));
+        }
 
         const auto hover_of = [](std::size_t object) {
             hover_data r{};
@@ -15072,7 +15527,7 @@ namespace table_ui
     {
         auto parsed = parse_rows<backend_impl::row>(kBackendResponseJson);
         {
-            // 行数 ×3：内容超过表格高度，bar 才有比例（静。demo，和 11 �?4 行同理）
+            // 行数 ×3：内容超过表格高度，bar 才有比例（静态 demo，和 11 × 4 行同理）
             const auto base = parsed;
             for (std::int64_t k = 1; k <= 2; ++k)
                 for (auto r : base)
