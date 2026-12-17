@@ -15557,27 +15557,70 @@ namespace table_ui
 
     auto make_table2()
     {
-        auto rows = backend_impl2::make_rows();
-        mcs::vulkan::table::soa_table<backend_impl2::row> storage;
-        storage.reserve(rows.size());
-        for (auto &r : rows)
-            storage.push_back(std::move(r));
+        using input::Trait_click;
+        using input::Trait_double_click;
+        using input::Trait_triple_click;
+        using input::Trait_drag;
+        using input::Trait_wheel;
 
-        backend_impl2 impl{std::move(storage)};
-        // 右表：占屏幕 11/25；行更高、表头更高、内容更宽 -> 需要横滚。
-        impl.config.layout.margin = 24.0F;
-        impl.config.layout.default_w = 760.0F;
-        impl.config.layout.default_h = 920.0F;
-        impl.config.layout.row_h = 44.0F;
-        impl.config.layout.header_h = 56.0F;
-        impl.config.layout.table_radius = 12.0F;
-        impl.config.layout.border_width = 1.0F;
-        impl.config.policy.min_w = 360.0F;
-        impl.config.policy.min_rows = 3;
-        impl.config.policy.overscan = 2;
-        impl.config.policy.wheel_rows = 3;
-        impl.config.policy.hscroll_step = 48.0F;
-        return make_table_object<backend_impl2>(std::move(impl));
+        return make_aggregate<"table">(
+            // widget part start
+            // 输入只写 intent/spec/demo；render/hit 只读 frame。
+            field<"owner">(static_cast<ui_new::Widget *>(nullptr)),
+            field<"size_intent">(table_size_intent{}),
+            field<"scroll_intent">(table_scroll_intent{}),
+            field<"drag_intent">(table_drag_intent{}),
+            method<"render">([](auto &&self, ui_new::ScreenWidget *screen,
+                                ui_new::Widget *owner, render_context &ctx) {
+                self.owner = owner;
+            }),
+            method<"tick">([](auto &&self, ui_new::ScreenWidget *screen,
+                              ui_new::Widget *owner, render_context &ctx) {
+
+            }),
+            // widget part end
+
+            // gpu callback start
+            field<"hover_fn">(ProxyObject{}),
+            method<"hover_protocol">([](auto &&self) consteval noexcept {
+                using Self = std::remove_cvref_t<decltype(self)>;
+                return static_cast<Protocol<Self> *>(nullptr);
+            }),
+            method<"hover_handler">([](auto &&self, hover_data r, InputCtx &input,
+                                       ui_new::ScreenWidget *screen) noexcept {
+
+            }),
+            // gpu callback end
+
+            // input part start
+            // input 相关定义的数据段
+            field<"arbiter">(intent::debug_arbiter<input::input_tree_path>{}),
+            field<"input_state">(input_frame::event_context{}),
+            field<"input_binding">(glfw_input_translation::scoped_binding{}),
+            method<"input_event">([](auto &&self, auto e) noexcept {
+
+            }),
+            method<"on_click">([](auto &&self, const Trait_click::payload_t &e) noexcept {
+
+            }),
+            method<"on_double_click">(
+                [](auto &&self, const Trait_double_click::payload_t &e) noexcept {
+
+                }),
+            method<"on_triple_click">(
+                [](auto &&self, const Trait_triple_click::payload_t &e) noexcept {
+
+                }),
+            method<"on_drag">([](auto &&self, const Trait_drag::payload_t &e) noexcept {
+
+            }),
+            method<"on_hover">(
+                [](auto &&self) noexcept { std::println("  >>> 悬停    进入窗口"); }),
+            method<"on_wheel">([](auto &&self, const Trait_wheel::payload_t &e) noexcept {
+
+            })
+            // input part end
+        );
     }
 
     auto makeTableRenderObject2()
