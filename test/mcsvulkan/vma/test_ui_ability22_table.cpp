@@ -15371,6 +15371,847 @@ namespace table_ui
         return render::asRenderObject(make_table());
     }
 
+    namespace column_probe
+    {
+        struct column_layout
+        {
+            float x;
+            float y;
+            float w;
+            float h;
+        };
+
+        inline float measure_ascii(std::string_view text, float px)
+        {
+            const auto &glyphs = uiAsciiGlyphs();
+            float total = 0.0F;
+            for (char ch : text)
+            {
+                const auto it = glyphs.find(static_cast<char32_t>(
+                    static_cast<unsigned char>(ch)));
+                if (it != glyphs.end())
+                    total += it->second.advance;
+                else if (ch == ' ')
+                    total += 0.5F;
+            }
+            return total * px;
+        }
+
+        inline void emit_ascii(std::string_view text, float x, float baseline,
+                               float px, glm::vec4 color,
+                               const ui_dao::view &view, render_context &ctx)
+        {
+            const auto &glyphs = uiAsciiGlyphs();
+            float pen = x;
+            for (char ch : text)
+            {
+                const auto it = glyphs.find(static_cast<char32_t>(
+                    static_cast<unsigned char>(ch)));
+                if (it == glyphs.end())
+                {
+                    if (ch == ' ')
+                        pen += 0.5F * px;
+                    continue;
+                }
+                const text_glyph &g = it->second;
+                const float ydir = g.yDown ? 1.0F : -1.0F;
+                const float left = pen + g.plane.x * px;
+                const float right = pen + g.plane.z * px;
+                const float top = baseline + ydir * g.plane.y * px;
+                const float bottom = baseline + ydir * g.plane.w * px;
+                if (right > left)
+                {
+                    shader_instance::TexQuadLayers l{};
+                    l.mvp.model = ui_dao::model_for(
+                        {left, top, right - left, bottom - top}, view);
+                    l.geometry.px_size = {1.0F, 1.0F};
+                    l.geometry.shape = {0.0F, 0.0F};
+                    l.style.color = color;
+                    l.style.opacity = 1.0F;
+                    l.texture.uvTransform.scale = {g.uv.z - g.uv.x,
+                                                  g.uv.w - g.uv.y};
+                    l.texture.uvTransform.offset = {g.uv.x, g.uv.y};
+                    l.texture.textureIndex = g.tex;
+                    l.texture.samplerIndex = g.samp;
+                    l.glyph.glyph_mode = g.shaderFont;
+                    l.glyph.px_range = g.pxRange;
+                    l.glyph.glyph_flags = 3U;
+                    ctx.cmdBuilder->addInsteance(shader_instance::assemble(l));
+                }
+                pen += g.advance * px;
+            }
+        }
+
+        inline void emit_fitted(std::string_view text, float x, float baseline,
+                                float px, float max_w, glm::vec4 color,
+                                const ui_dao::view &view, render_context &ctx)
+        {
+            if (text.empty() || max_w <= 0.0F)
+                return;
+            const float width = measure_ascii(text, px);
+            if (width > max_w)
+                px *= max_w / width;
+            emit_ascii(text, x, baseline, px, color, view, ctx);
+        }
+
+        // Raw backend schemas. Their values live in the render fixture;
+        // column_probe only owns the types and the rendering rules.
+        struct process_row
+        {
+            std::string_view name;
+            std::string_view detail;
+            std::string_view badge;
+            float usage;
+            glm::vec4 accent;
+            bool selected;
+            bool hovered;
+        };
+
+        struct process_data
+        {
+            std::array<process_row, 5> rows;
+        };
+
+        struct resource_row
+        {
+            std::string_view label;
+            float value;
+            std::string_view delta;
+            std::array<float, 8> trend;
+            glm::vec4 accent;
+            bool selected;
+        };
+
+        struct resource_data
+        {
+            std::array<resource_row, 5> rows;
+        };
+
+        // Metadata, format and cell style are separate components.
+        struct column_meta
+        {
+            std::string_view title;
+            std::string_view field;
+        };
+
+        struct text_style
+        {
+            float px;
+            glm::vec4 color;
+        };
+
+        struct texture_ref
+        {
+            std::uint32_t texture;
+            std::uint32_t sampler;
+        };
+
+        struct percent_format
+        {
+            int decimals{0};
+
+            std::string operator()(float value) const
+            {
+                const float scaled = value * 100.0F;
+                switch (decimals)
+                {
+                case 0:
+                    return std::format("{:.0f}%", scaled);
+                case 1:
+                    return std::format("{:.1f}%", scaled);
+                case 2:
+                    return std::format("{:.2f}%", scaled);
+                default:
+                    return std::format("{:.0f}%", scaled);
+                }
+            }
+        };
+
+        struct process_style
+        {
+            text_style title;
+            text_style detail;
+            texture_ref avatar;
+            float row_height;
+            float row_gap;
+            float card_radius;
+            glm::vec4 card_base;
+            glm::vec4 card_hovered;
+            glm::vec4 card_selected;
+        };
+
+        struct resource_style
+        {
+            text_style label;
+            text_style value;
+            text_style delta;
+            float row_height;
+            float row_gap;
+            float card_radius;
+            float sparkline_width;
+            glm::vec4 card_base;
+            glm::vec4 card_selected;
+        };
+
+        // Recipe = data meta + format + style (style carries the texture handle).
+        struct process_recipe
+        {
+            column_meta meta;
+            percent_format format;
+            process_style style;
+        };
+
+        struct resource_recipe
+        {
+            column_meta meta;
+            percent_format format;
+            resource_style style;
+        };
+
+        // Composed render data: raw row + meta + format + style + derived text.
+        struct process_render_row
+        {
+            const process_row &raw;
+            const column_meta &meta;
+            const percent_format &format;
+            const process_style &style;
+            std::string usage_text;
+        };
+
+        struct resource_render_row
+        {
+            const resource_row &raw;
+            const column_meta &meta;
+            const percent_format &format;
+            const resource_style &style;
+            std::string value_text;
+        };
+
+        inline process_render_row compose_cell(const process_row &raw,
+                                               const process_recipe &recipe)
+        {
+            return process_render_row{
+                raw, recipe.meta, recipe.format, recipe.style,
+                recipe.format(raw.usage)};
+        }
+
+        inline resource_render_row compose_cell(const resource_row &raw,
+                                                const resource_recipe &recipe)
+        {
+            return resource_render_row{
+                raw, recipe.meta, recipe.format, recipe.style,
+                recipe.format(raw.value)};
+        }
+
+        // A column is a raw-data view plus its recipe and paint interface.
+        template <class RawData, class Recipe>
+        struct layer_column
+        {
+            using paint_fn = void (*)(const RawData &, const Recipe &,
+                                      const column_layout &, render_context &,
+                                      const ui_dao::view &);
+
+            const RawData &raw;
+            Recipe recipe;
+            paint_fn paint_impl{nullptr};
+
+            layer_column(const RawData &raw_data, Recipe value, paint_fn fn)
+                : raw(raw_data), recipe(std::move(value)), paint_impl(fn)
+            {
+            }
+
+            void paint(const column_layout &layout, render_context &ctx,
+                       const ui_dao::view &view) const
+            {
+                if (paint_impl != nullptr)
+                    paint_impl(raw, recipe, layout, ctx, view);
+            }
+        };
+
+        inline void paint_process_column(const process_data &data,
+                                         const process_recipe &recipe,
+                                         const column_layout &layout,
+                                         render_context &ctx,
+                                         const ui_dao::view &view)
+        {
+            const float pad = 12.0F;
+            const float header_h = 30.0F;
+            const float header_gap = 12.0F;
+            const float row_h = recipe.style.row_height;
+            const float row_gap = recipe.style.row_gap;
+            const float card_x = layout.x + pad;
+            const float card_w = layout.w - pad * 2.0F;
+            const float rows_y = layout.y + 10.0F + header_h + header_gap;
+
+            {
+                shader_instance::ShapeLayers l{};
+                const rect_ui r{layout.x, layout.y, layout.w, layout.h};
+                l.mvp.model = ui_dao::model_for(r, view);
+                l.geometry.px_size = {r.w, r.h};
+                l.geometry.radii_px = glm::vec4(16.0F);
+                l.geometry.border_px = 1.0F;
+                l.geometry.border_soft_px = 0.8F;
+                l.effect.effects =
+                    shader_data::FX_FILL | shader_data::FX_BORDER;
+                for (int i = 0; i < 4; ++i)
+                    l.style.colors[i] = {0.075F, 0.090F, 0.120F, 1.0F};
+                l.style.border_color = {1.0F, 1.0F, 1.0F, 0.06F};
+                ctx.cmdBuilder->addInsteance(shader_instance::assemble(l));
+            }
+
+            struct CellRule
+            {
+                std::function<void(const process_render_row &, const rect_ui &)> paint;
+            };
+            std::vector<CellRule> rules;
+            rules.reserve(14);
+            auto add_rule =
+                [&](std::function<void(const process_render_row &, const rect_ui &)> fn) {
+                    rules.push_back({std::move(fn)});
+                };
+
+            add_rule([&](const process_render_row &row, const rect_ui &cell) {
+                shader_instance::ShapeLayers l{};
+                l.mvp.model = ui_dao::model_for(cell, view);
+                l.geometry.px_size = {cell.w, cell.h};
+                l.geometry.radii_px = glm::vec4(row.style.card_radius);
+                l.geometry.border_px = 1.0F;
+                l.geometry.border_soft_px = 0.8F;
+                l.effect.effects = shader_data::FX_FILL |
+                                   shader_data::FX_BORDER |
+                                   shader_data::FX_SHADOW;
+                l.effect.shadow_offset_px = {0.0F, 5.0F};
+                l.effect.blur_px = 12.0F;
+                l.effect.spread = 0.97F;
+
+                const glm::vec4 base =
+                    row.raw.selected ? row.style.card_selected
+                    : row.raw.hovered ? row.style.card_hovered
+                                      : row.style.card_base;
+                l.style.gradient = {0.0F, 0.0F, 0.0F, 0.0F};
+                l.style.colors[0] =
+                    base + glm::vec4{0.035F, 0.045F, 0.060F, 0.0F};
+                l.style.colors[1] =
+                    base + glm::vec4{0.010F, 0.012F, 0.018F, 0.0F};
+                l.style.colors[2] =
+                    base - glm::vec4{0.015F, 0.018F, 0.020F, 0.0F};
+                l.style.colors[3] = base;
+                l.style.border_color =
+                    row.raw.selected
+                        ? glm::vec4{row.raw.accent.r, row.raw.accent.g,
+                                    row.raw.accent.b, 0.82F}
+                    : row.raw.hovered ? glm::vec4{1.0F, 1.0F, 1.0F, 0.20F}
+                                      : glm::vec4{1.0F, 1.0F, 1.0F, 0.08F};
+                l.style.shadow_color = {0.0F, 0.0F, 0.0F, 0.38F};
+                ctx.cmdBuilder->addInsteance(shader_instance::assemble(l));
+            });
+
+            add_rule([&](const process_render_row &row, const rect_ui &cell) {
+                if (!row.raw.selected)
+                    return;
+                shader_instance::ShapeLayers l{};
+                const rect_ui r{cell.x, cell.y + 14.0F, 4.0F,
+                                cell.h - 28.0F};
+                l.mvp.model = ui_dao::model_for(r, view);
+                l.geometry.px_size = {r.w, r.h};
+                l.geometry.radii_px = glm::vec4(2.0F);
+                l.effect.effects = shader_data::FX_FILL;
+                for (int i = 0; i < 4; ++i)
+                    l.style.colors[i] = row.raw.accent;
+                ctx.cmdBuilder->addInsteance(shader_instance::assemble(l));
+            });
+
+            add_rule([&](const process_render_row &row, const rect_ui &cell) {
+                constexpr float halo = 60.0F;
+                const rect_ui r{cell.x + 14.0F,
+                                cell.y + (cell.h - halo) * 0.5F, halo, halo};
+                shader_instance::ShapeLayers l{};
+                l.mvp.model = ui_dao::model_for(r, view);
+                l.geometry.px_size = {halo, halo};
+                l.geometry.radii_px = glm::vec4(halo * 0.5F);
+                l.effect.effects = shader_data::FX_FILL;
+                l.style.gradient = {1.0F, halo * 0.5F, halo * 0.5F,
+                                    halo * 0.47F};
+                const float a = row.raw.selected ? 0.36F
+                                : row.raw.hovered ? 0.28F
+                                                  : 0.20F;
+                l.style.colors[0] = {row.raw.accent.r, row.raw.accent.g,
+                                     row.raw.accent.b, a};
+                l.style.colors[1] = {row.raw.accent.r, row.raw.accent.g,
+                                     row.raw.accent.b, 0.02F};
+                ctx.cmdBuilder->addInsteance(shader_instance::assemble(l));
+            });
+
+            add_rule([&](const process_render_row &row, const rect_ui &cell) {
+                constexpr float size = 52.0F;
+                const rect_ui r{cell.x + 18.0F,
+                                cell.y + (cell.h - size) * 0.5F, size, size};
+                shader_instance::TexQuadLayers l{};
+                l.mvp.model = ui_dao::model_for(r, view);
+                l.geometry.px_size = {size, size};
+                l.geometry.shape = {size * 0.5F, 1.0F};
+                l.style.color = {1.0F, 1.0F, 1.0F, 1.0F};
+                l.style.opacity = 1.0F;
+                l.texture.textureIndex = row.style.avatar.texture;
+                l.texture.samplerIndex = row.style.avatar.sampler;
+                ctx.cmdBuilder->addInsteance(shader_instance::assemble(l));
+            });
+
+            add_rule([&](const process_render_row &, const rect_ui &cell) {
+                constexpr float ring = 16.0F;
+                const rect_ui r{cell.x + 54.0F, cell.y + 58.0F, ring, ring};
+                shader_instance::ShapeLayers l{};
+                l.mvp.model = ui_dao::model_for(r, view);
+                l.geometry.px_size = {ring, ring};
+                l.geometry.radii_px = glm::vec4(ring * 0.5F);
+                l.effect.effects = shader_data::FX_FILL;
+                for (int i = 0; i < 4; ++i)
+                    l.style.colors[i] = {0.06F, 0.08F, 0.11F, 1.0F};
+                ctx.cmdBuilder->addInsteance(shader_instance::assemble(l));
+            });
+
+            add_rule([&](const process_render_row &row, const rect_ui &cell) {
+                const rect_ui r{cell.x + 57.0F, cell.y + 61.0F, 10.0F,
+                                10.0F};
+                shader_instance::ShapeLayers l{};
+                l.mvp.model = ui_dao::model_for(r, view);
+                l.geometry.px_size = {r.w, r.h};
+                l.geometry.radii_px = glm::vec4(5.0F);
+                l.effect.effects = shader_data::FX_FILL;
+                for (int i = 0; i < 4; ++i)
+                    l.style.colors[i] = row.raw.accent;
+                ctx.cmdBuilder->addInsteance(shader_instance::assemble(l));
+            });
+
+            add_rule([&](const process_render_row &row, const rect_ui &cell) {
+                constexpr float badge_w = 56.0F;
+                const float badge_x = cell.x + cell.w - 44.0F - badge_w;
+                const float max_w = badge_x - 14.0F - (cell.x + 84.0F);
+                emit_fitted(row.raw.name, cell.x + 84.0F, cell.y + 34.0F,
+                            row.style.title.px, max_w, row.style.title.color,
+                            view, ctx);
+            });
+
+            add_rule([&](const process_render_row &row, const rect_ui &cell) {
+                constexpr float badge_w = 56.0F;
+                const float badge_x = cell.x + cell.w - 44.0F - badge_w;
+                const float max_w = badge_x - 14.0F - (cell.x + 84.0F);
+                emit_fitted(row.raw.detail, cell.x + 84.0F, cell.y + 53.0F,
+                            row.style.detail.px, max_w,
+                            row.style.detail.color, view, ctx);
+            });
+
+            add_rule([&](const process_render_row &row, const rect_ui &cell) {
+                constexpr float badge_w = 56.0F;
+                constexpr float badge_h = 22.0F;
+                const rect_ui r{cell.x + cell.w - 44.0F - badge_w,
+                                cell.y + 15.0F, badge_w, badge_h};
+                shader_instance::ShapeLayers l{};
+                l.mvp.model = ui_dao::model_for(r, view);
+                l.geometry.px_size = {badge_w, badge_h};
+                l.geometry.radii_px = glm::vec4(badge_h * 0.5F);
+                l.geometry.border_px = 1.0F;
+                l.geometry.border_soft_px = 0.75F;
+                l.effect.effects =
+                    shader_data::FX_FILL | shader_data::FX_BORDER;
+                const float a = row.raw.selected ? 0.24F : 0.16F;
+                for (int i = 0; i < 4; ++i)
+                    l.style.colors[i] = {row.raw.accent.r, row.raw.accent.g,
+                                         row.raw.accent.b, a};
+                l.style.border_color =
+                    {row.raw.accent.r, row.raw.accent.g, row.raw.accent.b,
+                     0.58F};
+                ctx.cmdBuilder->addInsteance(shader_instance::assemble(l));
+            });
+
+            add_rule([&](const process_render_row &row, const rect_ui &cell) {
+                constexpr float badge_w = 56.0F;
+                const float badge_x = cell.x + cell.w - 44.0F - badge_w;
+                const float tw = measure_ascii(row.raw.badge, 10.0F);
+                emit_fitted(row.raw.badge,
+                            badge_x + (badge_w - tw) * 0.5F,
+                            cell.y + 30.0F, 10.0F, badge_w - 16.0F,
+                            glm::vec4{row.raw.accent.r, row.raw.accent.g,
+                                      row.raw.accent.b, 0.96F},
+                            view, ctx);
+            });
+
+            add_rule([&](const process_render_row &, const rect_ui &cell) {
+                const float track_w =
+                    std::max(40.0F, cell.w - 84.0F - 142.0F);
+                constexpr float track_h = 5.0F;
+                const rect_ui r{cell.x + 84.0F, cell.y + 71.0F, track_w,
+                                track_h};
+                shader_instance::ShapeLayers l{};
+                l.mvp.model = ui_dao::model_for(r, view);
+                l.geometry.px_size = {r.w, r.h};
+                l.geometry.radii_px = glm::vec4(track_h * 0.5F);
+                l.effect.effects = shader_data::FX_FILL;
+                for (int i = 0; i < 4; ++i)
+                    l.style.colors[i] = {1.0F, 1.0F, 1.0F, 0.08F};
+                ctx.cmdBuilder->addInsteance(shader_instance::assemble(l));
+            });
+
+            add_rule([&](const process_render_row &row, const rect_ui &cell) {
+                const float track_w =
+                    std::max(40.0F, cell.w - 84.0F - 142.0F);
+                const float fill_w =
+                    std::max(2.0F, track_w *
+                                       std::clamp(row.raw.usage, 0.0F, 1.0F));
+                constexpr float track_h = 5.0F;
+                const rect_ui r{cell.x + 84.0F, cell.y + 71.0F, fill_w,
+                                track_h};
+                shader_instance::ShapeLayers l{};
+                l.mvp.model = ui_dao::model_for(r, view);
+                l.geometry.px_size = {r.w, r.h};
+                l.geometry.radii_px = glm::vec4(track_h * 0.5F);
+                l.effect.effects = shader_data::FX_FILL;
+                l.style.gradient = {0.0F, 0.0F, 0.0F, 0.0F};
+                for (int i = 0; i < 4; ++i)
+                    l.style.colors[i] = {row.raw.accent.r, row.raw.accent.g,
+                                         row.raw.accent.b, 1.0F};
+                l.style.colors[0].r =
+                    std::min(1.0F, row.raw.accent.r + 0.10F);
+                l.style.colors[1].r =
+                    std::min(1.0F, row.raw.accent.r + 0.10F);
+                ctx.cmdBuilder->addInsteance(shader_instance::assemble(l));
+            });
+
+            add_rule([&](const process_render_row &row, const rect_ui &cell) {
+                const float track_w =
+                    std::max(40.0F, cell.w - 84.0F - 142.0F);
+                emit_fitted(std::string_view{row.usage_text},
+                            cell.x + 84.0F + track_w + 10.0F,
+                            cell.y + 78.0F, 10.5F, 44.0F,
+                            glm::vec4{row.raw.accent.r, row.raw.accent.g,
+                                      row.raw.accent.b, 0.95F},
+                            view, ctx);
+            });
+
+            add_rule([&](const process_render_row &row, const rect_ui &cell) {
+                const rect_ui r{cell.x + cell.w - 32.0F, cell.y + 38.0F,
+                                10.0F, 20.0F};
+                shader_instance::PathStrokeLayers l{};
+                l.mvp.model = ui_dao::model_for(r, view);
+                l.geometry.px_size = {r.w, r.h};
+                l.geometry.width = 2.2F;
+                l.geometry.point_count = 3;
+                l.geometry.cap = 1;
+                l.geometry.dash = {0.0F, 0.0F};
+                l.geometry.curve_count = 0;
+                l.geometry.points[0] = {0.25F, 0.15F};
+                l.geometry.points[1] = {0.75F, 0.50F};
+                l.geometry.points[2] = {0.25F, 0.85F};
+                l.style.color = {0.72F, 0.78F, 0.88F,
+                                 row.raw.hovered || row.raw.selected ? 0.92F
+                                                                     : 0.58F};
+                l.style.color_b = l.style.color;
+                l.effect.aa_width = 1.0F;
+                ctx.cmdBuilder->addInsteance(shader_instance::assemble(l));
+            });
+
+            {
+                shader_instance::ShapeLayers hl{};
+                const rect_ui hr{card_x, layout.y + 10.0F, card_w, header_h};
+                hl.mvp.model = ui_dao::model_for(hr, view);
+                hl.geometry.px_size = {hr.w, hr.h};
+                hl.geometry.radii_px = glm::vec4(10.0F);
+                hl.geometry.border_px = 1.0F;
+                hl.geometry.border_soft_px = 0.8F;
+                hl.effect.effects =
+                    shader_data::FX_FILL | shader_data::FX_BORDER;
+                for (int i = 0; i < 4; ++i)
+                    hl.style.colors[i] = {0.12F, 0.15F, 0.20F, 1.0F};
+                hl.style.border_color = {1.0F, 1.0F, 1.0F, 0.08F};
+                ctx.cmdBuilder->addInsteance(shader_instance::assemble(hl));
+
+                emit_ascii(recipe.meta.title, card_x + 12.0F,
+                           layout.y + 30.0F, 12.0F,
+                           glm::vec4{0.80F, 0.84F, 0.92F, 1.0F}, view,
+                           ctx);
+                const std::string info = std::format(
+                    "field: {} / {} cells / {} rules", recipe.meta.field,
+                    data.rows.size(), rules.size());
+                const float info_w = measure_ascii(info, 10.0F);
+                emit_ascii(std::string_view{info},
+                           card_x + card_w - 12.0F - info_w,
+                           layout.y + 30.0F, 10.0F,
+                           glm::vec4{0.47F, 0.55F, 0.67F, 1.0F}, view,
+                           ctx);
+            }
+
+            for (std::size_t r = 0; r < data.rows.size(); ++r)
+            {
+                const process_render_row row =
+                    compose_cell(data.rows[r], recipe);
+                const rect_ui cell{
+                    card_x,
+                    rows_y + static_cast<float>(r) * (row_h + row_gap),
+                    card_w, row_h};
+                for (const CellRule &rule : rules)
+                    rule.paint(row, cell);
+            }
+        }
+
+        inline void paint_resource_column(const resource_data &data,
+                                          const resource_recipe &recipe,
+                                          const column_layout &layout,
+                                          render_context &ctx,
+                                          const ui_dao::view &view)
+        {
+            const float pad = 12.0F;
+            const float header_h = 30.0F;
+            const float header_gap = 12.0F;
+            const float row_h = recipe.style.row_height;
+            const float row_gap = recipe.style.row_gap;
+            const float card_x = layout.x + pad;
+            const float card_w = layout.w - pad * 2.0F;
+            const float rows_y = layout.y + 10.0F + header_h + header_gap;
+
+            {
+                shader_instance::ShapeLayers l{};
+                const rect_ui r{layout.x, layout.y, layout.w, layout.h};
+                l.mvp.model = ui_dao::model_for(r, view);
+                l.geometry.px_size = {r.w, r.h};
+                l.geometry.radii_px = glm::vec4(16.0F);
+                l.geometry.border_px = 1.0F;
+                l.geometry.border_soft_px = 0.8F;
+                l.effect.effects =
+                    shader_data::FX_FILL | shader_data::FX_BORDER;
+                for (int i = 0; i < 4; ++i)
+                    l.style.colors[i] = {0.078F, 0.092F, 0.125F, 1.0F};
+                l.style.border_color = {1.0F, 1.0F, 1.0F, 0.06F};
+                ctx.cmdBuilder->addInsteance(shader_instance::assemble(l));
+            }
+
+            {
+                shader_instance::ShapeLayers hl{};
+                const rect_ui hr{card_x, layout.y + 10.0F, card_w, header_h};
+                hl.mvp.model = ui_dao::model_for(hr, view);
+                hl.geometry.px_size = {hr.w, hr.h};
+                hl.geometry.radii_px = glm::vec4(10.0F);
+                hl.geometry.border_px = 1.0F;
+                hl.geometry.border_soft_px = 0.8F;
+                hl.effect.effects =
+                    shader_data::FX_FILL | shader_data::FX_BORDER;
+                for (int i = 0; i < 4; ++i)
+                    hl.style.colors[i] = {0.12F, 0.145F, 0.19F, 1.0F};
+                hl.style.border_color = {1.0F, 1.0F, 1.0F, 0.08F};
+                ctx.cmdBuilder->addInsteance(shader_instance::assemble(hl));
+
+                emit_ascii(recipe.meta.title, card_x + 12.0F,
+                           layout.y + 30.0F, 12.0F,
+                           glm::vec4{0.80F, 0.84F, 0.92F, 1.0F}, view,
+                           ctx);
+                const std::string info = std::format(
+                    "field: {} / {} cells / line paint", recipe.meta.field,
+                    data.rows.size());
+                const float info_w = measure_ascii(info, 10.0F);
+                emit_ascii(std::string_view{info},
+                           card_x + card_w - 12.0F - info_w,
+                           layout.y + 30.0F, 10.0F,
+                           glm::vec4{0.47F, 0.55F, 0.67F, 1.0F}, view,
+                           ctx);
+            }
+
+            for (std::size_t r = 0; r < data.rows.size(); ++r)
+            {
+                const resource_render_row row =
+                    compose_cell(data.rows[r], recipe);
+                const rect_ui cell{
+                    card_x,
+                    rows_y + static_cast<float>(r) * (row_h + row_gap),
+                    card_w, row_h};
+
+                {
+                    shader_instance::ShapeLayers l{};
+                    l.mvp.model = ui_dao::model_for(cell, view);
+                    l.geometry.px_size = {cell.w, cell.h};
+                    l.geometry.radii_px = glm::vec4(row.style.card_radius);
+                    l.geometry.border_px = 1.0F;
+                    l.geometry.border_soft_px = 0.8F;
+                    l.effect.effects = shader_data::FX_FILL |
+                                       shader_data::FX_BORDER |
+                                       shader_data::FX_SHADOW;
+                    l.effect.shadow_offset_px = {0.0F, 5.0F};
+                    l.effect.blur_px = 12.0F;
+                    l.effect.spread = 0.97F;
+                    const glm::vec4 base = row.raw.selected
+                                               ? row.style.card_selected
+                                               : row.style.card_base;
+                    l.style.gradient = {0.0F, 0.0F, 0.0F, 0.0F};
+                    l.style.colors[0] =
+                        base + glm::vec4{0.035F, 0.045F, 0.060F, 0.0F};
+                    l.style.colors[1] =
+                        base + glm::vec4{0.010F, 0.012F, 0.018F, 0.0F};
+                    l.style.colors[2] =
+                        base - glm::vec4{0.015F, 0.018F, 0.020F, 0.0F};
+                    l.style.colors[3] = base;
+                    l.style.border_color =
+                        row.raw.selected
+                            ? glm::vec4{row.raw.accent.r, row.raw.accent.g,
+                                        row.raw.accent.b, 0.82F}
+                            : glm::vec4{1.0F, 1.0F, 1.0F, 0.07F};
+                    l.style.shadow_color = {0.0F, 0.0F, 0.0F, 0.38F};
+                    ctx.cmdBuilder->addInsteance(
+                        shader_instance::assemble(l));
+                }
+
+                {
+                    const rect_ui r{cell.x + 16.0F, cell.y + 16.0F, 28.0F,
+                                    28.0F};
+                    shader_instance::ShapeLayers l{};
+                    l.mvp.model = ui_dao::model_for(r, view);
+                    l.geometry.px_size = {r.w, r.h};
+                    l.geometry.radii_px = glm::vec4(14.0F);
+                    l.geometry.border_px = 1.0F;
+                    l.geometry.border_soft_px = 0.75F;
+                    l.effect.effects =
+                        shader_data::FX_FILL | shader_data::FX_BORDER;
+                    for (int i = 0; i < 4; ++i)
+                        l.style.colors[i] = {row.raw.accent.r,
+                                             row.raw.accent.g,
+                                             row.raw.accent.b, 0.16F};
+                    l.style.border_color = {row.raw.accent.r,
+                                            row.raw.accent.g,
+                                            row.raw.accent.b, 0.58F};
+                    ctx.cmdBuilder->addInsteance(
+                        shader_instance::assemble(l));
+                }
+
+                {
+                    const rect_ui r{cell.x + 26.0F, cell.y + 26.0F, 8.0F,
+                                    8.0F};
+                    shader_instance::ShapeLayers l{};
+                    l.mvp.model = ui_dao::model_for(r, view);
+                    l.geometry.px_size = {r.w, r.h};
+                    l.geometry.radii_px = glm::vec4(4.0F);
+                    l.effect.effects = shader_data::FX_FILL;
+                    for (int i = 0; i < 4; ++i)
+                        l.style.colors[i] = row.raw.accent;
+                    ctx.cmdBuilder->addInsteance(
+                        shader_instance::assemble(l));
+                }
+
+                emit_ascii(row.raw.label, cell.x + 56.0F, cell.y + 31.0F,
+                           row.style.label.px, row.style.label.color, view,
+                           ctx);
+                const float value_w =
+                    measure_ascii(row.value_text, row.style.value.px);
+                emit_ascii(std::string_view{row.value_text},
+                           cell.x + cell.w - 16.0F - value_w,
+                           cell.y + 36.0F, row.style.value.px,
+                           row.style.value.color, view, ctx);
+                emit_fitted(row.raw.delta, cell.x + 56.0F, cell.y + 51.0F,
+                            row.style.delta.px, cell.w - 72.0F,
+                            row.style.delta.color, view, ctx);
+
+                const auto [lo_it, hi_it] =
+                    std::minmax_element(row.raw.trend.begin(),
+                                        row.raw.trend.end());
+                const float lo = *lo_it;
+                const float span = std::max(0.001F, *hi_it - lo);
+                const auto map_y = [&](float v) {
+                    return 1.0F -
+                           (0.15F + ((v - lo) / span) * 0.70F);
+                };
+                const rect_ui spark{cell.x + 56.0F, cell.y + 58.0F,
+                                    cell.w - 72.0F, 26.0F};
+
+                {
+                    const rect_ui r{spark.x, spark.y + spark.h, spark.w,
+                                    1.0F};
+                    shader_instance::ShapeLayers l{};
+                    l.mvp.model = ui_dao::model_for(r, view);
+                    l.geometry.px_size = {r.w, r.h};
+                    l.effect.effects = shader_data::FX_FILL;
+                    for (int i = 0; i < 4; ++i)
+                        l.style.colors[i] = {1.0F, 1.0F, 1.0F, 0.06F};
+                    ctx.cmdBuilder->addInsteance(
+                        shader_instance::assemble(l));
+                }
+
+                {
+                    shader_instance::PathStrokeLayers l{};
+                    l.mvp.model = ui_dao::model_for(spark, view);
+                    l.geometry.px_size = {spark.w, spark.h};
+                    l.geometry.width = row.style.sparkline_width;
+                    l.geometry.point_count =
+                        static_cast<std::uint32_t>(row.raw.trend.size());
+                    l.geometry.cap = 1;
+                    l.geometry.dash = {0.0F, 0.0F};
+                    l.geometry.curve_count = 0;
+                    for (std::size_t i = 0; i < row.raw.trend.size(); ++i)
+                        l.geometry.points[i] = {
+                            static_cast<float>(i) /
+                                static_cast<float>(row.raw.trend.size() - 1),
+                            map_y(row.raw.trend[i])};
+                    l.style.color = {row.raw.accent.r, row.raw.accent.g,
+                                     row.raw.accent.b, 0.95F};
+                    l.style.color_b = l.style.color;
+                    l.effect.aa_width = 1.0F;
+                    ctx.cmdBuilder->addInsteance(
+                        shader_instance::assemble(l));
+                }
+
+                {
+                    constexpr float dot = 7.0F;
+                    const float end_y = map_y(row.raw.trend.back());
+                    const rect_ui r{
+                        spark.x + spark.w - dot * 0.5F,
+                        spark.y + spark.h * end_y - dot * 0.5F, dot, dot};
+                    shader_instance::ShapeLayers l{};
+                    l.mvp.model = ui_dao::model_for(r, view);
+                    l.geometry.px_size = {dot, dot};
+                    l.geometry.radii_px = glm::vec4(dot * 0.5F);
+                    l.effect.effects = shader_data::FX_FILL;
+                    for (int i = 0; i < 4; ++i)
+                        l.style.colors[i] = row.raw.accent;
+                    ctx.cmdBuilder->addInsteance(
+                        shader_instance::assemble(l));
+                }
+            }
+        }
+
+        inline process_recipe make_process_recipe(texture_ref avatar)
+        {
+            return process_recipe{
+                column_meta{"PROCESS", "name"},
+                percent_format{0},
+                process_style{
+                    text_style{17.0F, glm::vec4{0.95F, 0.97F, 1.0F, 1.0F}},
+                    text_style{12.0F, glm::vec4{0.62F, 0.70F, 0.82F, 1.0F}},
+                    avatar,
+                    96.0F,
+                    10.0F,
+                    16.0F,
+                    glm::vec4{0.105F, 0.130F, 0.175F, 1.0F},
+                    glm::vec4{0.14F, 0.17F, 0.23F, 1.0F},
+                    glm::vec4{0.17F, 0.21F, 0.29F, 1.0F},
+                },
+            };
+        }
+
+        inline resource_recipe make_resource_recipe()
+        {
+            return resource_recipe{
+                column_meta{"RESOURCES", "label"},
+                percent_format{0},
+                resource_style{
+                    text_style{12.0F, glm::vec4{0.64F, 0.72F, 0.84F, 1.0F}},
+                    text_style{22.0F, glm::vec4{0.95F, 0.97F, 1.0F, 1.0F}},
+                    text_style{11.0F, glm::vec4{0.74F, 0.80F, 0.90F, 1.0F}},
+                    96.0F,
+                    10.0F,
+                    16.0F,
+                    1.8F,
+                    glm::vec4{0.105F, 0.130F, 0.175F, 1.0F},
+                    glm::vec4{0.17F, 0.21F, 0.29F, 1.0F},
+                },
+            };
+        }
+    } // namespace column_probe
+
     auto make_table2()
     {
         using input::Trait_click;
@@ -15393,7 +16234,8 @@ namespace table_ui
                     return;
 
                 const auto [sw, sh] = screen->size();
-                const ui_dao::view view{static_cast<float>(sw), static_cast<float>(sh)};
+                const ui_dao::view view{static_cast<float>(sw),
+                                        static_cast<float>(sh)};
                 const rect_ui panel{static_cast<float>(owner->offset.x),
                                     static_cast<float>(owner->offset.y),
                                     static_cast<float>(owner->size.width),
@@ -15401,401 +16243,96 @@ namespace table_ui
                 ctx.cmdBuilder->addInsteance(ui_dao::sdf_shape(
                     panel, view, 12.0F, glm::vec4{0.10F, 0.12F, 0.16F, 1.0F}));
 
-                // one column, one row_type, one layer_column.
-                // The rules below are the column template; every visible cell
-                // instantiates the same ordered rule collection with its own row.
-                struct RowData
-                {
-                    std::string_view name;
-                    std::string_view detail;
-                    std::string_view badge;
-                    float usage;
-                    glm::vec4 accent;
-                    bool selected;
-                    bool hovered;
-                    std::uint32_t avatar;
-                };
-                using row_type = RowData;
+                // Raw fixture data: local to this render call.
+                const column_probe::process_data process_raw{
+                    std::array<column_probe::process_row, 5>{{
+                        {"aurora-engine", "render / core", "GPU", 0.78F,
+                         glm::vec4{0.32F, 0.82F, 0.52F, 1.0F}, true, false},
+                        {"borealis-x", "ui / compositor", "CPU", 0.42F,
+                         glm::vec4{0.98F, 0.68F, 0.28F, 1.0F}, false, true},
+                        {"cinder-io", "io / scheduler", "IO", 0.91F,
+                         glm::vec4{0.95F, 0.38F, 0.34F, 1.0F}, false, false},
+                        {"dusk-text", "text / shaper", "TXT", 0.26F,
+                         glm::vec4{0.34F, 0.62F, 0.96F, 1.0F}, false, false},
+                        {"ember-core", "shader / lab", "FX", 0.63F,
+                         glm::vec4{0.68F, 0.45F, 0.94F, 1.0F}, false, false},
+                    }}};
+                const column_probe::resource_data resource_raw{
+                    std::array<column_probe::resource_row, 5>{{
+                        {"CPU", 0.78F, "+4.2",
+                         {0.42F, 0.55F, 0.49F, 0.63F, 0.60F, 0.71F, 0.68F,
+                          0.78F},
+                         glm::vec4{0.32F, 0.82F, 0.52F, 1.0F}, false},
+                        {"GPU", 0.52F, "+1.8",
+                         {0.38F, 0.45F, 0.50F, 0.44F, 0.56F, 0.50F, 0.57F,
+                          0.52F},
+                         glm::vec4{0.98F, 0.68F, 0.28F, 1.0F}, true},
+                        {"IO", 0.31F, "-0.6",
+                         {0.44F, 0.36F, 0.39F, 0.32F, 0.35F, 0.28F, 0.33F,
+                          0.31F},
+                         glm::vec4{0.34F, 0.62F, 0.96F, 1.0F}, false},
+                        {"NET", 0.64F, "+2.4",
+                         {0.51F, 0.54F, 0.58F, 0.55F, 0.62F, 0.60F, 0.66F,
+                          0.64F},
+                         glm::vec4{0.68F, 0.45F, 0.94F, 1.0F}, false},
+                        {"MEM", 0.88F, "+0.9",
+                         {0.78F, 0.80F, 0.82F, 0.79F, 0.84F, 0.86F, 0.85F,
+                          0.88F},
+                         glm::vec4{0.95F, 0.38F, 0.34F, 1.0F}, false},
+                    }}};
 
-                const std::uint32_t photo = uiTextures().photo;
-                const std::array<row_type, 5> rows{{
-                    {"aurora-engine", "render / core", "GPU", 0.78F,
-                     glm::vec4{0.32F, 0.82F, 0.52F, 1.0F}, true, false, photo},
-                    {"borealis-x", "ui / compositor", "CPU", 0.42F,
-                     glm::vec4{0.98F, 0.68F, 0.28F, 1.0F}, false, true, photo},
-                    {"cinder-io", "io / scheduler", "IO", 0.91F,
-                     glm::vec4{0.95F, 0.38F, 0.34F, 1.0F}, false, false, photo},
-                    {"dusk-text", "text / shaper", "TXT", 0.26F,
-                     glm::vec4{0.34F, 0.62F, 0.96F, 1.0F}, false, false, photo},
-                    {"ember-core", "shader / lab", "FX", 0.63F,
-                     glm::vec4{0.68F, 0.45F, 0.94F, 1.0F}, false, false, photo},
-                }};
+                // Recipe = meta + format + cell style, including runtime textures.
+                const auto process_recipe = column_probe::make_process_recipe(
+                    column_probe::texture_ref{uiTextures().photo,
+                                              uiTextures().sampler});
+                const auto resource_recipe =
+                    column_probe::make_resource_recipe();
 
-                const auto measure_ascii = [&](std::string_view text, float px) {
-                    const auto &glyphs = uiAsciiGlyphs();
-                    float total = 0.0F;
-                    for (char ch : text)
-                    {
-                        const auto it = glyphs.find(
-                            static_cast<char32_t>(static_cast<unsigned char>(ch)));
-                        if (it != glyphs.end())
-                            total += it->second.advance;
-                        else if (ch == ' ')
-                            total += 0.5F;
-                    }
-                    return total * px;
-                };
+                using process_column_t =
+                    column_probe::layer_column<column_probe::process_data,
+                                               column_probe::process_recipe>;
+                using resource_column_t =
+                    column_probe::layer_column<column_probe::resource_data,
+                                               column_probe::resource_recipe>;
+                const process_column_t process_column{
+                    process_raw, process_recipe,
+                    &column_probe::paint_process_column};
+                const resource_column_t resource_column{
+                    resource_raw, resource_recipe,
+                    &column_probe::paint_resource_column};
 
-                const auto emit_ascii = [&](std::string_view text, float x,
-                                            float baseline, float px, glm::vec4 color) {
-                    const auto &glyphs = uiAsciiGlyphs();
-                    float pen = x;
-                    for (char ch : text)
-                    {
-                        const auto it = glyphs.find(
-                            static_cast<char32_t>(static_cast<unsigned char>(ch)));
-                        if (it == glyphs.end())
-                        {
-                            if (ch == ' ')
-                                pen += 0.5F * px;
-                            continue;
-                        }
-                        const text_glyph &g = it->second;
-                        const float ydir = g.yDown ? 1.0F : -1.0F;
-                        const float left = pen + g.plane.x * px;
-                        const float right = pen + g.plane.z * px;
-                        const float top = baseline + ydir * g.plane.y * px;
-                        const float bottom = baseline + ydir * g.plane.w * px;
-                        if (right > left)
-                        {
-                            shader_instance::TexQuadLayers l{};
-                            l.mvp.model = ui_dao::model_for(
-                                {left, top, right - left, bottom - top}, view);
-                            l.geometry.px_size = {1.0F, 1.0F};
-                            l.geometry.shape = {0.0F, 0.0F};
-                            l.style.color = color;
-                            l.style.opacity = 1.0F;
-                            l.texture.uvTransform.scale = {g.uv.z - g.uv.x,
-                                                           g.uv.w - g.uv.y};
-                            l.texture.uvTransform.offset = {g.uv.x, g.uv.y};
-                            l.texture.textureIndex = g.tex;
-                            l.texture.samplerIndex = g.samp;
-                            l.glyph.glyph_mode = g.shaderFont;
-                            l.glyph.px_range = g.pxRange;
-                            l.glyph.glyph_flags = 3U;
-                            ctx.cmdBuilder->addInsteance(shader_instance::assemble(l));
-                        }
-                        pen += g.advance * px;
-                    }
-                };
+                constexpr float margin = 24.0F;
+                constexpr float gap = 20.0F;
+                const float total_w =
+                    std::min(panel.w - margin * 2.0F, 920.0F);
+                const float column_w = (total_w - gap) * 0.5F;
+                const float columns_top = panel.y + 92.0F;
+                const float columns_h =
+                    std::min(620.0F, panel.h -
+                                         (columns_top - panel.y) - 24.0F);
 
-                const auto emit_fitted = [&](std::string_view text, float x,
-                                             float baseline, float px, float max_w,
-                                             glm::vec4 color) {
-                    if (text.empty() || max_w <= 0.0F)
-                        return;
-                    const float width = measure_ascii(text, px);
-                    if (width > max_w)
-                        px *= max_w / width;
-                    emit_ascii(text, x, baseline, px, color);
-                };
+                column_probe::emit_ascii(
+                    "layer_column x2 / raw data + recipe composition",
+                    panel.x + margin, panel.y + 30.0F, 20.0F,
+                    glm::vec4{0.94F, 0.96F, 1.0F, 1.0F}, view, ctx);
+                column_probe::emit_fitted(
+                    "raw values are local to render; column_probe wraps raw + meta + format + style + texture",
+                    panel.x + margin, panel.y + 51.0F, 11.5F,
+                    panel.w - margin * 2.0F,
+                    glm::vec4{0.62F, 0.70F, 0.80F, 1.0F}, view, ctx);
+                column_probe::emit_fitted(
+                    "left: process cards; right: resource sparkline cards; paint(layout) receives x,y,w,h",
+                    panel.x + margin, panel.y + 68.0F, 10.5F,
+                    panel.w - margin * 2.0F,
+                    glm::vec4{0.47F, 0.55F, 0.67F, 1.0F}, view, ctx);
 
-                struct LayerRule
-                {
-                    std::string_view name;
-                    std::function<void(const row_type &, const rect_ui &)> paint;
-                };
-                struct LayerColumn
-                {
-                    std::string_view field;
-                    std::vector<LayerRule> rules;
-
-                    void render(const row_type &row, const rect_ui &cell) const
-                    {
-                        for (const LayerRule &rule : rules)
-                            rule.paint(row, cell);
-                    }
-                    [[nodiscard]] std::size_t size() const noexcept
-                    {
-                        return rules.size();
-                    }
-                };
-
-                LayerColumn layer_column;
-                layer_column.field = "name";
-                layer_column.rules.reserve(14);
-                const auto add_rule =
-                    [&](std::string_view name,
-                        std::function<void(const row_type &, const rect_ui &)> paint) {
-                        layer_column.rules.push_back({name, std::move(paint)});
-                    };
-
-                // ── layer_column rule collection (ordered = paint order) ────
-                add_rule("card", [&](const row_type &row, const rect_ui &cell) {
-                    shader_instance::ShapeLayers l{};
-                    l.mvp.model = ui_dao::model_for(cell, view);
-                    l.geometry.px_size = {cell.w, cell.h};
-                    l.geometry.radii_px = glm::vec4(16.0F);
-                    l.geometry.border_px = 1.0F;
-                    l.geometry.border_soft_px = 0.8F;
-                    l.effect.effects = shader_data::FX_FILL | shader_data::FX_BORDER |
-                                       shader_data::FX_SHADOW;
-                    l.effect.shadow_offset_px = {0.0F, 5.0F};
-                    l.effect.blur_px = 12.0F;
-                    l.effect.spread = 0.97F;
-
-                    const glm::vec4 base =
-                        row.selected  ? glm::vec4{0.16F, 0.20F, 0.28F, 1.0F}
-                        : row.hovered ? glm::vec4{0.13F, 0.16F, 0.21F, 1.0F}
-                                      : glm::vec4{0.095F, 0.115F, 0.155F, 1.0F};
-                    l.style.gradient = {0.0F, 0.0F, 0.0F, 0.0F};
-                    l.style.colors[0] = base + glm::vec4{0.035F, 0.045F, 0.060F, 0.0F};
-                    l.style.colors[1] = base + glm::vec4{0.010F, 0.012F, 0.018F, 0.0F};
-                    l.style.colors[2] = base - glm::vec4{0.015F, 0.018F, 0.020F, 0.0F};
-                    l.style.colors[3] = base;
-                    l.style.border_color =
-                        row.selected
-                            ? glm::vec4{row.accent.r, row.accent.g, row.accent.b, 0.82F}
-                        : row.hovered ? glm::vec4{1.0F, 1.0F, 1.0F, 0.20F}
-                                      : glm::vec4{1.0F, 1.0F, 1.0F, 0.08F};
-                    l.style.shadow_color = {0.0F, 0.0F, 0.0F, 0.38F};
-                    ctx.cmdBuilder->addInsteance(shader_instance::assemble(l));
-                });
-
-                add_rule(
-                    "selected_accent", [&](const row_type &row, const rect_ui &cell) {
-                        if (!row.selected)
-                            return;
-                        shader_instance::ShapeLayers l{};
-                        const rect_ui r{cell.x, cell.y + 14.0F, 4.0F, cell.h - 28.0F};
-                        l.mvp.model = ui_dao::model_for(r, view);
-                        l.geometry.px_size = {r.w, r.h};
-                        l.geometry.radii_px = glm::vec4(2.0F);
-                        l.effect.effects = shader_data::FX_FILL;
-                        for (int i = 0; i < 4; ++i)
-                            l.style.colors[i] = row.accent;
-                        ctx.cmdBuilder->addInsteance(shader_instance::assemble(l));
-                    });
-
-                add_rule("avatar_halo", [&](const row_type &row, const rect_ui &cell) {
-                    constexpr float halo = 60.0F;
-                    const rect_ui r{cell.x + 14.0F, cell.y + (cell.h - halo) * 0.5F, halo,
-                                    halo};
-                    shader_instance::ShapeLayers l{};
-                    l.mvp.model = ui_dao::model_for(r, view);
-                    l.geometry.px_size = {halo, halo};
-                    l.geometry.radii_px = glm::vec4(halo * 0.5F);
-                    l.effect.effects = shader_data::FX_FILL;
-                    l.style.gradient = {1.0F, halo * 0.5F, halo * 0.5F, halo * 0.47F};
-                    const float a = row.selected ? 0.36F : row.hovered ? 0.28F : 0.20F;
-                    l.style.colors[0] = {row.accent.r, row.accent.g, row.accent.b, a};
-                    l.style.colors[1] = {row.accent.r, row.accent.g, row.accent.b, 0.02F};
-                    ctx.cmdBuilder->addInsteance(shader_instance::assemble(l));
-                });
-
-                add_rule("avatar", [&](const row_type &row, const rect_ui &cell) {
-                    constexpr float size = 52.0F;
-                    const rect_ui r{cell.x + 18.0F, cell.y + (cell.h - size) * 0.5F, size,
-                                    size};
-                    shader_instance::TexQuadLayers l{};
-                    l.mvp.model = ui_dao::model_for(r, view);
-                    l.geometry.px_size = {size, size};
-                    l.geometry.shape = {size * 0.5F, 1.0F};
-                    l.style.color = {1.0F, 1.0F, 1.0F, 1.0F};
-                    l.style.opacity = 1.0F;
-                    l.texture.textureIndex = row.avatar;
-                    l.texture.samplerIndex = uiTextures().sampler;
-                    ctx.cmdBuilder->addInsteance(shader_instance::assemble(l));
-                });
-
-                add_rule("status_ring", [&](const row_type &, const rect_ui &cell) {
-                    constexpr float ring = 16.0F;
-                    const rect_ui r{cell.x + 54.0F, cell.y + 58.0F, ring, ring};
-                    shader_instance::ShapeLayers l{};
-                    l.mvp.model = ui_dao::model_for(r, view);
-                    l.geometry.px_size = {ring, ring};
-                    l.geometry.radii_px = glm::vec4(ring * 0.5F);
-                    l.effect.effects = shader_data::FX_FILL;
-                    for (int i = 0; i < 4; ++i)
-                        l.style.colors[i] = {0.06F, 0.08F, 0.11F, 1.0F};
-                    ctx.cmdBuilder->addInsteance(shader_instance::assemble(l));
-                });
-
-                add_rule("status_dot", [&](const row_type &row, const rect_ui &cell) {
-                    const rect_ui r{cell.x + 57.0F, cell.y + 61.0F, 10.0F, 10.0F};
-                    shader_instance::ShapeLayers l{};
-                    l.mvp.model = ui_dao::model_for(r, view);
-                    l.geometry.px_size = {r.w, r.h};
-                    l.geometry.radii_px = glm::vec4(5.0F);
-                    l.effect.effects = shader_data::FX_FILL;
-                    for (int i = 0; i < 4; ++i)
-                        l.style.colors[i] = row.accent;
-                    ctx.cmdBuilder->addInsteance(shader_instance::assemble(l));
-                });
-
-                add_rule("title", [&](const row_type &row, const rect_ui &cell) {
-                    constexpr float badge_w = 56.0F;
-                    const float badge_x = cell.x + cell.w - 44.0F - badge_w;
-                    const float max_w = badge_x - 14.0F - (cell.x + 84.0F);
-                    emit_fitted(row.name, cell.x + 84.0F, cell.y + 34.0F, 17.0F, max_w,
-                                glm::vec4{0.95F, 0.97F, 1.0F, 1.0F});
-                });
-
-                add_rule("subtitle", [&](const row_type &row, const rect_ui &cell) {
-                    constexpr float badge_w = 56.0F;
-                    const float badge_x = cell.x + cell.w - 44.0F - badge_w;
-                    const float max_w = badge_x - 14.0F - (cell.x + 84.0F);
-                    emit_fitted(row.detail, cell.x + 84.0F, cell.y + 53.0F, 12.0F, max_w,
-                                glm::vec4{0.62F, 0.70F, 0.82F, 1.0F});
-                });
-
-                add_rule("badge_bg", [&](const row_type &row, const rect_ui &cell) {
-                    constexpr float badge_w = 56.0F;
-                    constexpr float badge_h = 22.0F;
-                    const rect_ui r{cell.x + cell.w - 44.0F - badge_w, cell.y + 15.0F,
-                                    badge_w, badge_h};
-                    shader_instance::ShapeLayers l{};
-                    l.mvp.model = ui_dao::model_for(r, view);
-                    l.geometry.px_size = {badge_w, badge_h};
-                    l.geometry.radii_px = glm::vec4(badge_h * 0.5F);
-                    l.geometry.border_px = 1.0F;
-                    l.geometry.border_soft_px = 0.75F;
-                    l.effect.effects = shader_data::FX_FILL | shader_data::FX_BORDER;
-                    const float a = row.selected ? 0.24F : 0.16F;
-                    for (int i = 0; i < 4; ++i)
-                        l.style.colors[i] = {row.accent.r, row.accent.g, row.accent.b, a};
-                    l.style.border_color = {row.accent.r, row.accent.g, row.accent.b,
-                                            0.58F};
-                    ctx.cmdBuilder->addInsteance(shader_instance::assemble(l));
-                });
-
-                add_rule("badge_text", [&](const row_type &row, const rect_ui &cell) {
-                    constexpr float badge_w = 56.0F;
-                    const float badge_x = cell.x + cell.w - 44.0F - badge_w;
-                    const float tw = measure_ascii(row.badge, 10.0F);
-                    emit_fitted(
-                        row.badge, badge_x + (badge_w - tw) * 0.5F, cell.y + 30.0F, 10.0F,
-                        badge_w - 16.0F,
-                        glm::vec4{row.accent.r, row.accent.g, row.accent.b, 0.96F});
-                });
-
-                add_rule("meter_track", [&](const row_type &, const rect_ui &cell) {
-                    const float track_w = std::max(40.0F, cell.w - 84.0F - 142.0F);
-                    constexpr float track_h = 5.0F;
-                    const rect_ui r{cell.x + 84.0F, cell.y + 71.0F, track_w, track_h};
-                    shader_instance::ShapeLayers l{};
-                    l.mvp.model = ui_dao::model_for(r, view);
-                    l.geometry.px_size = {r.w, r.h};
-                    l.geometry.radii_px = glm::vec4(track_h * 0.5F);
-                    l.effect.effects = shader_data::FX_FILL;
-                    for (int i = 0; i < 4; ++i)
-                        l.style.colors[i] = {1.0F, 1.0F, 1.0F, 0.08F};
-                    ctx.cmdBuilder->addInsteance(shader_instance::assemble(l));
-                });
-
-                add_rule("meter_fill", [&](const row_type &row, const rect_ui &cell) {
-                    const float track_w = std::max(40.0F, cell.w - 84.0F - 142.0F);
-                    const float fill_w =
-                        std::max(2.0F, track_w * std::clamp(row.usage, 0.0F, 1.0F));
-                    constexpr float track_h = 5.0F;
-                    const rect_ui r{cell.x + 84.0F, cell.y + 71.0F, fill_w, track_h};
-                    shader_instance::ShapeLayers l{};
-                    l.mvp.model = ui_dao::model_for(r, view);
-                    l.geometry.px_size = {r.w, r.h};
-                    l.geometry.radii_px = glm::vec4(track_h * 0.5F);
-                    l.effect.effects = shader_data::FX_FILL;
-                    l.style.gradient = {0.0F, 0.0F, 0.0F, 0.0F};
-                    for (int i = 0; i < 4; ++i)
-                        l.style.colors[i] = {row.accent.r, row.accent.g, row.accent.b,
-                                             1.0F};
-                    l.style.colors[0].r = std::min(1.0F, row.accent.r + 0.10F);
-                    l.style.colors[1].r = std::min(1.0F, row.accent.r + 0.10F);
-                    ctx.cmdBuilder->addInsteance(shader_instance::assemble(l));
-                });
-
-                add_rule("meter_percent", [&](const row_type &row, const rect_ui &cell) {
-                    const float track_w = std::max(40.0F, cell.w - 84.0F - 142.0F);
-                    const std::string pct = std::format(
-                        "{:.0f}%", std::clamp(row.usage, 0.0F, 1.0F) * 100.0F);
-                    emit_fitted(
-                        std::string_view{pct}, cell.x + 84.0F + track_w + 10.0F,
-                        cell.y + 78.0F, 10.5F, 44.0F,
-                        glm::vec4{row.accent.r, row.accent.g, row.accent.b, 0.95F});
-                });
-
-                add_rule("chevron", [&](const row_type &row, const rect_ui &cell) {
-                    const rect_ui r{cell.x + cell.w - 32.0F, cell.y + 38.0F, 10.0F,
-                                    20.0F};
-                    shader_instance::PathStrokeLayers l{};
-                    l.mvp.model = ui_dao::model_for(r, view);
-                    l.geometry.px_size = {r.w, r.h};
-                    l.geometry.width = 2.2F;
-                    l.geometry.point_count = 3;
-                    l.geometry.cap = 1;
-                    l.geometry.dash = {0.0F, 0.0F};
-                    l.geometry.curve_count = 0;
-                    l.geometry.points[0] = {0.25F, 0.15F};
-                    l.geometry.points[1] = {0.75F, 0.50F};
-                    l.geometry.points[2] = {0.25F, 0.85F};
-                    l.style.color = {0.72F, 0.78F, 0.88F,
-                                     row.hovered || row.selected ? 0.92F : 0.58F};
-                    l.style.color_b = l.style.color;
-                    l.effect.aa_width = 1.0F;
-                    ctx.cmdBuilder->addInsteance(shader_instance::assemble(l));
-                });
-
-                // ── table/column chrome, outside the cell rule collection ───
-                const float col_w = std::min(panel.w - 48.0F, 920.0F);
-                const float col_x = panel.x + 24.0F;
-                const float header_y = panel.y + 84.0F;
-                const float header_h = 30.0F;
-                const float row_h = 96.0F;
-                const float row_gap = 10.0F;
-                const float rows_y = header_y + header_h + 12.0F;
-                const std::string header_info =
-                    std::format("field: {} / {} cells / {} ordered rules",
-                                layer_column.field, rows.size(), layer_column.size());
-
-                emit_ascii("layer_column probe / one column", col_x, panel.y + 30.0F,
-                           20.0F, glm::vec4{0.94F, 0.96F, 1.0F, 1.0F});
-                emit_fitted("row_type is raw data; layer_column is the ordered cell "
-                            "rendering template",
-                            col_x, panel.y + 51.0F, 11.5F, panel.w - 48.0F,
-                            glm::vec4{0.62F, 0.70F, 0.80F, 1.0F});
-                emit_fitted("Shape: card/accent/halo/status/badge/meter  |  TexQuad: "
-                            "avatar/glyphs  |  PathStroke: chevron",
-                            col_x, panel.y + 68.0F, 10.5F, panel.w - 48.0F,
-                            glm::vec4{0.47F, 0.55F, 0.67F, 1.0F});
-
-                {
-                    shader_instance::ShapeLayers hl{};
-                    const rect_ui hr{col_x, header_y, col_w, header_h};
-                    hl.mvp.model = ui_dao::model_for(hr, view);
-                    hl.geometry.px_size = {hr.w, hr.h};
-                    hl.geometry.radii_px = glm::vec4(12.0F);
-                    hl.geometry.border_px = 1.0F;
-                    hl.geometry.border_soft_px = 0.8F;
-                    hl.effect.effects = shader_data::FX_FILL | shader_data::FX_BORDER;
-                    for (int i = 0; i < 4; ++i)
-                        hl.style.colors[i] = {0.12F, 0.15F, 0.20F, 1.0F};
-                    hl.style.border_color = {1.0F, 1.0F, 1.0F, 0.08F};
-                    ctx.cmdBuilder->addInsteance(shader_instance::assemble(hl));
-
-                    emit_ascii("PROCESS", col_x + 16.0F, header_y + 20.0F, 12.0F,
-                               glm::vec4{0.80F, 0.84F, 0.92F, 1.0F});
-                    const float info_w = measure_ascii(header_info, 10.0F);
-                    emit_ascii(header_info, col_x + col_w - 16.0F - info_w,
-                               header_y + 20.0F, 10.0F,
-                               glm::vec4{0.47F, 0.55F, 0.67F, 1.0F});
-                }
-
-                for (std::size_t r = 0; r < rows.size(); ++r)
-                {
-                    const rect_ui cell{col_x,
-                                       rows_y + static_cast<float>(r) * (row_h + row_gap),
-                                       col_w, row_h};
-                    layer_column.render(rows[r], cell);
-                }
+                const column_probe::column_layout left{
+                    panel.x + margin, columns_top, column_w, columns_h};
+                const column_probe::column_layout right{
+                    panel.x + margin + column_w + gap, columns_top, column_w,
+                    columns_h};
+                process_column.paint(left, ctx, view);
+                resource_column.paint(right, ctx, view);
             }),
             method<"tick">([](auto &&self, ui_new::ScreenWidget *screen,
                               ui_new::Widget *owner, render_context &ctx) {
