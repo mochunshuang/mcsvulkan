@@ -1,10 +1,13 @@
 ﻿#include <any>
 #include <array>
+#include <algorithm>
 #include <bit>
 #include <cassert>
+#include <cmath>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <cstdlib>
 #include <deque>
 #include <format>
@@ -603,6 +606,1130 @@ using shader_data::UniformBufferObject;
 // ═══════════════════════════════════════════════════════════════════════════
 using shader_data::hover_data;
 using shader_data::hover_none;
+
+// ═══════════════════════════════════════════════════════════════════════════
+// shader_data instance <-> specialized layers
+//
+// 每个 Instance 类型只定义自己的 Layers 类型，层类型嵌套在该类型内部；
+// 不存在跨机制共享的 geometry/style/mvp/... 结构。
+//   split(instance)     -> 该实例专属的 Layers
+//   assemble(layers)    -> 还原原实例
+//
+// 分组按 shader 的实际读取路径，而不是 ABI 字段声明顺序：
+//   mvp     = 每实例 model（view/proj 是帧级 camera 数据）
+//   geometry= 局部覆盖形状/尺寸/描边/裁剪；pixel-space，shader 内 clamp
+//   style   = 颜色、颜色渐变、透明度、ColorMatrix/渐变停止点
+//   texture = 采样输入：UV、纹理/采样器、mask、LOD、九宫格
+//   glyph   = TexQuad 的独立 glyph fragment 分支（mode/px_range/flags）
+//   effect  = 分支开关、阴影、模糊、噪声/滤镜/光照参数
+//   hit     = 只写 picking 附件，不产生颜色像素
+// 这里只做逐字段搬运；参数 clamp/合法性仍由 GPU shader 决定。
+// ===========================================================================
+namespace shader_instance
+{
+    namespace detail
+    {
+        template <class T, std::size_t N>
+        constexpr void copy_array(T (&dst)[N], const T (&src)[N]) noexcept
+        {
+            for (std::size_t i = 0; i < N; ++i)
+                dst[i] = src[i];
+        }
+    } // namespace detail
+
+    // ── 机制 0：Shape ──────────────────────────────────────────────────────
+    struct ShapeLayers
+    {
+        using instance_type = shader_data::Shape;
+        static constexpr shader_data::Program program = shader_data::Program::Shape;
+
+        struct Mvp
+        {
+            glm::mat4 model{1.0F};
+        };
+        struct Geometry
+        {
+            glm::vec2 px_size{1.0F};
+            glm::vec4 radii_px{0.0F};
+            float border_px{0.0F};
+            float border_soft_px{0.5F};
+            glm::vec2 arc{0.0F};
+        };
+        struct Style
+        {
+            glm::vec4 colors[4]{};
+            glm::vec4 border_color{1.0F};
+            glm::vec4 shadow_color{0.0F};
+            glm::vec4 gradient{0.0F};
+        };
+        struct Effect
+        {
+            std::uint32_t effects{0};
+            glm::vec2 shadow_offset_px{0.0F}; // 只被 FX_SHADOW 分支和顶点扩展读取
+            float blur_px{0.0F};
+            float spread{1.0F};
+            glm::vec2 maskParams{8.0F, 8.0F}; // shader 当前只读 .x
+            std::uint32_t maskFlags{0};
+        };
+        struct Hit
+        {
+            shader_data::hover_data hover{};
+        };
+
+        Mvp mvp{};
+        Geometry geometry{};
+        Style style{};
+        Effect effect{};
+        Hit hit{};
+    };
+
+    [[nodiscard]] inline ShapeLayers split(const shader_data::Shape &in) noexcept
+    {
+        ShapeLayers out{};
+        out.mvp.model = in.model;
+        out.geometry.px_size = in.px_size;
+        out.geometry.radii_px = in.radii_px;
+        out.geometry.border_px = in.border_px;
+        out.geometry.border_soft_px = in.border_soft_px;
+        out.geometry.arc = in.arc;
+        detail::copy_array(out.style.colors, in.colors);
+        out.style.border_color = in.border_color;
+        out.style.shadow_color = in.shadow_color;
+        out.style.gradient = in.gradient;
+        out.effect.effects = in.effects;
+        out.effect.shadow_offset_px = in.shadow_offset_px;
+        out.effect.blur_px = in.blur_px;
+        out.effect.spread = in.spread;
+        out.effect.maskParams = in.maskParams;
+        out.effect.maskFlags = in.maskFlags;
+        out.hit.hover = in.hover;
+        return out;
+    }
+
+    [[nodiscard]] inline shader_data::Shape assemble(const ShapeLayers &in) noexcept
+    {
+        shader_data::Shape out{};
+        out.model = in.mvp.model;
+        out.px_size = in.geometry.px_size;
+        out.radii_px = in.geometry.radii_px;
+        out.border_px = in.geometry.border_px;
+        out.border_soft_px = in.geometry.border_soft_px;
+        out.arc = in.geometry.arc;
+        detail::copy_array(out.colors, in.style.colors);
+        out.border_color = in.style.border_color;
+        out.shadow_color = in.style.shadow_color;
+        out.gradient = in.style.gradient;
+        out.effects = in.effect.effects;
+        out.shadow_offset_px = in.effect.shadow_offset_px;
+        out.blur_px = in.effect.blur_px;
+        out.spread = in.effect.spread;
+        out.maskParams = in.effect.maskParams;
+        out.maskFlags = in.effect.maskFlags;
+        out.hover = in.hit.hover;
+        return out;
+    }
+
+    // ── 机制 1：PathFill ───────────────────────────────────────────────────
+    struct PathFillLayers
+    {
+        using instance_type = shader_data::PathFill;
+        static constexpr shader_data::Program program = shader_data::Program::PathFill;
+
+        struct Mvp
+        {
+            glm::mat4 model{1.0F};
+        };
+        struct Geometry
+        {
+            glm::vec2 px_size{1.0F};
+            std::uint32_t point_count{0}; // shader clamp 到 16
+            std::uint32_t curve_count{0}; // shader clamp 到 4
+            glm::vec2 points[shader_data::PATH_MAX_POINTS]{};
+            glm::vec2 curve[16]{};
+        };
+        struct Style
+        {
+            glm::vec4 color{1.0F};
+            glm::vec4 color_b{1.0F};
+            std::uint32_t flags{0}; // bit0: color -> color_b（由 shader mix 生成像素）
+        };
+        struct Effect
+        {
+            float aa_width{1.0F};
+        };
+        struct Hit
+        {
+            shader_data::hover_data hover{};
+        };
+
+        Mvp mvp{};
+        Geometry geometry{};
+        Style style{};
+        Effect effect{};
+        Hit hit{};
+    };
+
+    [[nodiscard]] inline PathFillLayers split(const shader_data::PathFill &in) noexcept
+    {
+        PathFillLayers out{};
+        out.mvp.model = in.model;
+        out.geometry.px_size = in.px_size;
+        out.geometry.point_count = in.point_count;
+        out.geometry.curve_count = in.curve_count;
+        detail::copy_array(out.geometry.points, in.points);
+        detail::copy_array(out.geometry.curve, in.curve);
+        out.style.color = in.color;
+        out.style.color_b = in.color_b;
+        out.style.flags = in.flags;
+        out.effect.aa_width = in.aa_width;
+        out.hit.hover = in.hover;
+        return out;
+    }
+
+    [[nodiscard]] inline shader_data::PathFill assemble(const PathFillLayers &in) noexcept
+    {
+        shader_data::PathFill out{};
+        out.model = in.mvp.model;
+        out.px_size = in.geometry.px_size;
+        out.point_count = in.geometry.point_count;
+        out.curve_count = in.geometry.curve_count;
+        detail::copy_array(out.points, in.geometry.points);
+        detail::copy_array(out.curve, in.geometry.curve);
+        out.color = in.style.color;
+        out.color_b = in.style.color_b;
+        out.flags = in.style.flags;
+        out.aa_width = in.effect.aa_width;
+        out.hover = in.hit.hover;
+        return out;
+    }
+
+    // ── 机制 2：PathStroke ─────────────────────────────────────────────────
+    struct PathStrokeLayers
+    {
+        using instance_type = shader_data::PathStroke;
+        static constexpr shader_data::Program program = shader_data::Program::PathStroke;
+
+        struct Mvp
+        {
+            glm::mat4 model{1.0F};
+        };
+        struct Geometry
+        {
+            glm::vec2 px_size{1.0F};
+            float width{1.0F};
+            std::uint32_t point_count{0}; // shader clamp 到 16
+            std::uint32_t cap{1};
+            glm::vec2 points[shader_data::PATH_MAX_POINTS]{};
+            glm::vec2 dash{0.0F};
+            std::uint32_t curve_count{0}; // shader clamp 到 4
+            glm::vec2 curve[16]{};
+        };
+        struct Style
+        {
+            glm::vec4 color{1.0F};
+            glm::vec4 color_b{1.0F}; // shader 总是 color -> color_b
+        };
+        struct Effect
+        {
+            float aa_width{1.0F};
+        };
+        struct Hit
+        {
+            shader_data::hover_data hover{};
+        };
+
+        Mvp mvp{};
+        Geometry geometry{};
+        Style style{};
+        Effect effect{};
+        Hit hit{};
+    };
+
+    [[nodiscard]] inline PathStrokeLayers split(const shader_data::PathStroke &in) noexcept
+    {
+        PathStrokeLayers out{};
+        out.mvp.model = in.model;
+        out.geometry.px_size = in.px_size;
+        out.geometry.width = in.width;
+        out.geometry.point_count = in.point_count;
+        out.geometry.cap = in.cap;
+        detail::copy_array(out.geometry.points, in.points);
+        out.geometry.dash = in.dash;
+        out.geometry.curve_count = in.curve_count;
+        detail::copy_array(out.geometry.curve, in.curve);
+        out.style.color = in.color;
+        out.style.color_b = in.color_b;
+        out.effect.aa_width = in.aa_width;
+        out.hit.hover = in.hover;
+        return out;
+    }
+
+    [[nodiscard]] inline shader_data::PathStroke assemble(const PathStrokeLayers &in) noexcept
+    {
+        shader_data::PathStroke out{};
+        out.model = in.mvp.model;
+        out.px_size = in.geometry.px_size;
+        out.width = in.geometry.width;
+        out.point_count = in.geometry.point_count;
+        out.cap = in.geometry.cap;
+        detail::copy_array(out.points, in.geometry.points);
+        out.dash = in.geometry.dash;
+        out.curve_count = in.geometry.curve_count;
+        detail::copy_array(out.curve, in.geometry.curve);
+        out.color = in.style.color;
+        out.color_b = in.style.color_b;
+        out.aa_width = in.effect.aa_width;
+        out.hover = in.hit.hover;
+        return out;
+    }
+
+    // ── 机制 3：TexQuad ────────────────────────────────────────────────────
+    struct TexQuadLayers
+    {
+        using instance_type = shader_data::TexQuad;
+        static constexpr shader_data::Program program = shader_data::Program::Texture;
+
+        struct Mvp
+        {
+            glm::mat4 model{1.0F};
+        };
+        struct Geometry
+        {
+            glm::vec2 px_size{1.0F};
+            glm::vec2 shape{0.0F};
+        };
+        struct Style
+        {
+            glm::vec4 color{1.0F};
+            float opacity{1.0F};
+        };
+        struct Texture
+        {
+            UvTransform uvTransform{};
+            std::uint32_t textureIndex{0};
+            std::uint32_t samplerIndex{0};
+            UvTransform maskUv{};
+            std::uint32_t maskTextureIndex{0};
+            std::uint32_t maskSamplerIndex{0};
+            std::uint32_t maskFlags{0};
+            float lod{0.0F};
+            std::uint32_t lodMode{0};
+            glm::vec2 src_size{96.0F, 96.0F};
+            glm::vec4 border{0.0F};
+        };
+        // 独立分支：glyph_flags.bit1 为真时，fragment 不再走 maskCoverage/alpha-mask，
+        // 而是进入 shadeGlyphTex（FONT_NONE / FONT_BITMAP / distance-field 三条出像素路径）。
+        // 所以这三个字段不放 Texture，单独作为 Glyph layer。
+        struct Glyph
+        {
+            std::uint32_t glyph_mode{0};
+            float px_range{0.0F};
+            std::uint32_t glyph_flags{0}; // bit0: modulate; bit1: is-glyph
+        };
+        struct Hit
+        {
+            shader_data::hover_data hover{};
+        };
+
+        Mvp mvp{};
+        Geometry geometry{};
+        Style style{};
+        Texture texture{};
+        Glyph glyph{};
+        Hit hit{};
+    };
+
+    [[nodiscard]] inline TexQuadLayers split(const shader_data::TexQuad &in) noexcept
+    {
+        TexQuadLayers out{};
+        out.mvp.model = in.model;
+        out.geometry.px_size = in.px_size;
+        out.geometry.shape = in.shape;
+        out.style.color = in.color;
+        out.style.opacity = in.opacity;
+        out.texture.uvTransform = in.uvTransform;
+        out.texture.textureIndex = in.textureIndex;
+        out.texture.samplerIndex = in.samplerIndex;
+        out.texture.maskUv = in.maskUv;
+        out.texture.maskTextureIndex = in.maskTextureIndex;
+        out.texture.maskSamplerIndex = in.maskSamplerIndex;
+        out.texture.maskFlags = in.maskFlags;
+        out.texture.lod = in.lod;
+        out.texture.lodMode = in.lodMode;
+        out.texture.src_size = in.src_size;
+        out.texture.border = in.border;
+        out.glyph.glyph_mode = in.glyph_mode;
+        out.glyph.px_range = in.px_range;
+        out.glyph.glyph_flags = in.glyph_flags;
+        out.hit.hover = in.hover;
+        return out;
+    }
+
+    [[nodiscard]] inline shader_data::TexQuad assemble(const TexQuadLayers &in) noexcept
+    {
+        shader_data::TexQuad out{};
+        out.model = in.mvp.model;
+        out.px_size = in.geometry.px_size;
+        out.shape = in.geometry.shape;
+        out.color = in.style.color;
+        out.opacity = in.style.opacity;
+        out.uvTransform = in.texture.uvTransform;
+        out.textureIndex = in.texture.textureIndex;
+        out.samplerIndex = in.texture.samplerIndex;
+        out.maskUv = in.texture.maskUv;
+        out.maskTextureIndex = in.texture.maskTextureIndex;
+        out.maskSamplerIndex = in.texture.maskSamplerIndex;
+        out.maskFlags = in.texture.maskFlags;
+        out.lod = in.texture.lod;
+        out.lodMode = in.texture.lodMode;
+        out.src_size = in.texture.src_size;
+        out.border = in.texture.border;
+        out.glyph_mode = in.glyph.glyph_mode;
+        out.px_range = in.glyph.px_range;
+        out.glyph_flags = in.glyph.glyph_flags;
+        out.hover = in.hit.hover;
+        return out;
+    }
+
+    // ── 机制 4：BlurQuad ───────────────────────────────────────────────────
+    struct BlurQuadLayers
+    {
+        using instance_type = shader_data::BlurQuad;
+        static constexpr shader_data::Program program = shader_data::Program::Blur;
+
+        struct Mvp
+        {
+            glm::mat4 model{1.0F};
+        };
+        struct Geometry
+        {
+            glm::vec2 px_size{1.0F};
+            glm::vec2 shape{0.0F};
+        };
+        struct Style
+        {
+            glm::vec4 color{1.0F};
+        };
+        struct Texture
+        {
+            UvTransform uvTransform{};
+            std::uint32_t textureIndex{0};
+            std::uint32_t samplerIndex{0};
+        };
+        struct Effect
+        {
+            float radius{8.0F};
+            std::uint32_t taps{3}; // shader clamp 到 1..6
+        };
+        struct Hit
+        {
+            shader_data::hover_data hover{};
+        };
+
+        Mvp mvp{};
+        Geometry geometry{};
+        Style style{};
+        Texture texture{};
+        Effect effect{};
+        Hit hit{};
+    };
+
+    [[nodiscard]] inline BlurQuadLayers split(const shader_data::BlurQuad &in) noexcept
+    {
+        BlurQuadLayers out{};
+        out.mvp.model = in.model;
+        out.geometry.px_size = in.px_size;
+        out.geometry.shape = in.shape;
+        out.style.color = in.color;
+        out.texture.uvTransform = in.uvTransform;
+        out.texture.textureIndex = in.textureIndex;
+        out.texture.samplerIndex = in.samplerIndex;
+        out.effect.radius = in.radius;
+        out.effect.taps = in.taps;
+        out.hit.hover = in.hover;
+        return out;
+    }
+
+    [[nodiscard]] inline shader_data::BlurQuad assemble(const BlurQuadLayers &in) noexcept
+    {
+        shader_data::BlurQuad out{};
+        out.model = in.mvp.model;
+        out.px_size = in.geometry.px_size;
+        out.shape = in.geometry.shape;
+        out.color = in.style.color;
+        out.uvTransform = in.texture.uvTransform;
+        out.textureIndex = in.texture.textureIndex;
+        out.samplerIndex = in.texture.samplerIndex;
+        out.radius = in.effect.radius;
+        out.taps = in.effect.taps;
+        out.hover = in.hit.hover;
+        return out;
+    }
+
+    // ── 机制 5：ColorMatrix ────────────────────────────────────────────────
+    struct ColorMatrixLayers
+    {
+        using instance_type = shader_data::ColorMatrix;
+        static constexpr shader_data::Program program = shader_data::Program::ColorMatrix;
+
+        struct Mvp
+        {
+            glm::mat4 model{1.0F};
+        };
+        struct Geometry
+        {
+            glm::vec2 px_size{1.0F};
+            glm::vec2 shape{0.0F};
+        };
+        struct Style
+        {
+            glm::vec4 color{1.0F};
+            glm::mat4 matrix{1.0F};
+            glm::vec4 offset{0.0F};
+            float opacity{1.0F};
+        };
+        struct Texture
+        {
+            UvTransform uvTransform{};
+            std::uint32_t textureIndex{0};
+            std::uint32_t samplerIndex{0};
+        };
+        struct Hit
+        {
+            shader_data::hover_data hover{};
+        };
+
+        Mvp mvp{};
+        Geometry geometry{};
+        Style style{};
+        Texture texture{};
+        Hit hit{};
+    };
+
+    [[nodiscard]] inline ColorMatrixLayers split(const shader_data::ColorMatrix &in) noexcept
+    {
+        ColorMatrixLayers out{};
+        out.mvp.model = in.model;
+        out.geometry.px_size = in.px_size;
+        out.geometry.shape = in.shape;
+        out.style.color = in.color;
+        out.style.matrix = in.matrix;
+        out.style.offset = in.offset;
+        out.style.opacity = in.opacity;
+        out.texture.uvTransform = in.uvTransform;
+        out.texture.textureIndex = in.textureIndex;
+        out.texture.samplerIndex = in.samplerIndex;
+        out.hit.hover = in.hover;
+        return out;
+    }
+
+    [[nodiscard]] inline shader_data::ColorMatrix assemble(const ColorMatrixLayers &in) noexcept
+    {
+        shader_data::ColorMatrix out{};
+        out.model = in.mvp.model;
+        out.px_size = in.geometry.px_size;
+        out.shape = in.geometry.shape;
+        out.color = in.style.color;
+        out.matrix = in.style.matrix;
+        out.offset = in.style.offset;
+        out.opacity = in.style.opacity;
+        out.uvTransform = in.texture.uvTransform;
+        out.textureIndex = in.texture.textureIndex;
+        out.samplerIndex = in.texture.samplerIndex;
+        out.hover = in.hit.hover;
+        return out;
+    }
+
+    // ── 机制 6：NoiseQuad ──────────────────────────────────────────────────
+    struct NoiseQuadLayers
+    {
+        using instance_type = shader_data::NoiseQuad;
+        static constexpr shader_data::Program program = shader_data::Program::Noise;
+
+        struct Mvp
+        {
+            glm::mat4 model{1.0F};
+        };
+        struct Geometry
+        {
+            glm::vec2 px_size{1.0F};
+            glm::vec2 shape{0.0F};
+        };
+        struct Style
+        {
+            glm::vec4 color_a{1.0F};
+            glm::vec4 color_b{0.0F, 0.0F, 0.0F, 1.0F};
+        };
+        struct Effect
+        {
+            float frequency{6.0F};
+            float seed{0.0F};
+            std::uint32_t octaves{4}; // shader clamp 到 1..6
+            std::uint32_t flags{1};
+        };
+        struct Hit
+        {
+            shader_data::hover_data hover{};
+        };
+
+        Mvp mvp{};
+        Geometry geometry{};
+        Style style{};
+        Effect effect{};
+        Hit hit{};
+    };
+
+    [[nodiscard]] inline NoiseQuadLayers split(const shader_data::NoiseQuad &in) noexcept
+    {
+        NoiseQuadLayers out{};
+        out.mvp.model = in.model;
+        out.geometry.px_size = in.px_size;
+        out.geometry.shape = in.shape;
+        out.style.color_a = in.color_a;
+        out.style.color_b = in.color_b;
+        out.effect.frequency = in.frequency;
+        out.effect.seed = in.seed;
+        out.effect.octaves = in.octaves;
+        out.effect.flags = in.flags;
+        out.hit.hover = in.hover;
+        return out;
+    }
+
+    [[nodiscard]] inline shader_data::NoiseQuad assemble(const NoiseQuadLayers &in) noexcept
+    {
+        shader_data::NoiseQuad out{};
+        out.model = in.mvp.model;
+        out.px_size = in.geometry.px_size;
+        out.shape = in.geometry.shape;
+        out.color_a = in.style.color_a;
+        out.color_b = in.style.color_b;
+        out.frequency = in.effect.frequency;
+        out.seed = in.effect.seed;
+        out.octaves = in.effect.octaves;
+        out.flags = in.effect.flags;
+        out.hover = in.hit.hover;
+        return out;
+    }
+
+    // ── 机制 7：GradientQuad ───────────────────────────────────────────────
+    struct GradientQuadLayers
+    {
+        using instance_type = shader_data::GradientQuad;
+        static constexpr shader_data::Program program = shader_data::Program::Gradient;
+
+        struct Mvp
+        {
+            glm::mat4 model{1.0F};
+        };
+        struct Geometry
+        {
+            glm::vec2 px_size{1.0F};
+            glm::vec2 shape{0.0F};
+        };
+        struct Style
+        {
+            glm::vec4 color{1.0F};
+            std::uint32_t stop_count{2}; // shader clamp 到 2..8
+            std::uint32_t mode{0};       // 0/1/2，另有 3=sRGB stop
+            glm::vec2 p0{0.0F};
+            glm::vec2 p1{1.0F};
+            glm::vec4 stop_color[8]{};
+            float stop_pos[8]{};
+            float opacity{1.0F};
+        };
+        struct Hit
+        {
+            shader_data::hover_data hover{};
+        };
+
+        Mvp mvp{};
+        Geometry geometry{};
+        Style style{};
+        Hit hit{};
+    };
+
+    [[nodiscard]] inline GradientQuadLayers split(const shader_data::GradientQuad &in) noexcept
+    {
+        GradientQuadLayers out{};
+        out.mvp.model = in.model;
+        out.geometry.px_size = in.px_size;
+        out.geometry.shape = in.shape;
+        out.style.color = in.color;
+        out.style.stop_count = in.stop_count;
+        out.style.mode = in.mode;
+        out.style.p0 = in.p0;
+        out.style.p1 = in.p1;
+        detail::copy_array(out.style.stop_color, in.stop_color);
+        detail::copy_array(out.style.stop_pos, in.stop_pos);
+        out.style.opacity = in.opacity;
+        out.hit.hover = in.hover;
+        return out;
+    }
+
+    [[nodiscard]] inline shader_data::GradientQuad assemble(const GradientQuadLayers &in) noexcept
+    {
+        shader_data::GradientQuad out{};
+        out.model = in.mvp.model;
+        out.px_size = in.geometry.px_size;
+        out.shape = in.geometry.shape;
+        out.color = in.style.color;
+        out.stop_count = in.style.stop_count;
+        out.mode = in.style.mode;
+        out.p0 = in.style.p0;
+        out.p1 = in.style.p1;
+        detail::copy_array(out.stop_color, in.style.stop_color);
+        detail::copy_array(out.stop_pos, in.style.stop_pos);
+        out.opacity = in.style.opacity;
+        out.hover = in.hit.hover;
+        return out;
+    }
+
+    // ── 机制 8：FilterQuad ─────────────────────────────────────────────────
+    struct FilterQuadLayers
+    {
+        using instance_type = shader_data::FilterQuad;
+        static constexpr shader_data::Program program = shader_data::Program::Filter;
+
+        struct Mvp
+        {
+            glm::mat4 model{1.0F};
+        };
+        struct Geometry
+        {
+            glm::vec2 px_size{1.0F}; // 当前 shader 不读取
+            glm::vec2 shape{0.0F};   // 当前 shader 不读取
+        };
+        struct Style
+        {
+            glm::vec4 color{1.0F};
+        };
+        struct Texture
+        {
+            UvTransform uvTransform{};
+            std::uint32_t textureIndex{0};
+            std::uint32_t samplerIndex{0};
+            std::uint32_t texture2{0};
+            std::uint32_t sampler2{0};
+        };
+        struct Effect
+        {
+            std::uint32_t mode{0};
+            float radius{1.0F};
+            glm::vec4 params{0.0F};
+            glm::vec4 params2{0.0F}; // 当前 shader 用 params2.xy 作 texel 步长
+        };
+        struct Hit
+        {
+            shader_data::hover_data hover{};
+        };
+
+        Mvp mvp{};
+        Geometry geometry{};
+        Style style{};
+        Texture texture{};
+        Effect effect{};
+        Hit hit{};
+    };
+
+    [[nodiscard]] inline FilterQuadLayers split(const shader_data::FilterQuad &in) noexcept
+    {
+        FilterQuadLayers out{};
+        out.mvp.model = in.model;
+        out.geometry.px_size = in.px_size;
+        out.geometry.shape = in.shape;
+        out.style.color = in.color;
+        out.texture.uvTransform = in.uvTransform;
+        out.texture.textureIndex = in.textureIndex;
+        out.texture.samplerIndex = in.samplerIndex;
+        out.texture.texture2 = in.texture2;
+        out.texture.sampler2 = in.sampler2;
+        out.effect.mode = in.mode;
+        out.effect.radius = in.radius;
+        out.effect.params = in.params;
+        out.effect.params2 = in.params2;
+        out.hit.hover = in.hover;
+        return out;
+    }
+
+    [[nodiscard]] inline shader_data::FilterQuad assemble(const FilterQuadLayers &in) noexcept
+    {
+        shader_data::FilterQuad out{};
+        out.model = in.mvp.model;
+        out.px_size = in.geometry.px_size;
+        out.shape = in.geometry.shape;
+        out.color = in.style.color;
+        out.uvTransform = in.texture.uvTransform;
+        out.textureIndex = in.texture.textureIndex;
+        out.samplerIndex = in.texture.samplerIndex;
+        out.texture2 = in.texture.texture2;
+        out.sampler2 = in.texture.sampler2;
+        out.mode = in.effect.mode;
+        out.radius = in.effect.radius;
+        out.params = in.effect.params;
+        out.params2 = in.effect.params2;
+        out.hover = in.hit.hover;
+        return out;
+    }
+
+    // ── 机制 9：MeshQuad ───────────────────────────────────────────────────
+    struct MeshQuadLayers
+    {
+        using instance_type = shader_data::MeshQuad;
+        static constexpr shader_data::Program program = shader_data::Program::Mesh;
+
+        struct Mvp
+        {
+            glm::mat4 model{1.0F};
+        };
+        struct Geometry
+        {
+            glm::vec2 px_size{1.0F}; // 当前 shader 不读取
+            glm::vec2 shape{0.0F};   // 当前 shader 不读取
+        };
+        struct Style
+        {
+            glm::vec4 color{1.0F};
+        };
+        struct Texture
+        {
+            UvTransform uvTransform{};
+            std::uint32_t textureIndex{0};
+            std::uint32_t samplerIndex{0};
+        };
+        struct Effect
+        {
+            std::uint32_t flags{0}; // bit0 lit；shader 另用 bit1 自发光
+            float specular{0.0F};
+            glm::vec4 params{0.0F}; // 当前 shader 不读取
+        };
+        struct Hit
+        {
+            shader_data::hover_data hover{};
+        };
+
+        Mvp mvp{};
+        Geometry geometry{};
+        Style style{};
+        Texture texture{};
+        Effect effect{};
+        Hit hit{};
+    };
+
+    [[nodiscard]] inline MeshQuadLayers split(const shader_data::MeshQuad &in) noexcept
+    {
+        MeshQuadLayers out{};
+        out.mvp.model = in.model;
+        out.geometry.px_size = in.px_size;
+        out.geometry.shape = in.shape;
+        out.style.color = in.color;
+        out.texture.uvTransform = in.uvTransform;
+        out.texture.textureIndex = in.textureIndex;
+        out.texture.samplerIndex = in.samplerIndex;
+        out.effect.flags = in.flags;
+        out.effect.specular = in.specular;
+        out.effect.params = in.params;
+        out.hit.hover = in.hover;
+        return out;
+    }
+
+    [[nodiscard]] inline shader_data::MeshQuad assemble(const MeshQuadLayers &in) noexcept
+    {
+        shader_data::MeshQuad out{};
+        out.model = in.mvp.model;
+        out.px_size = in.geometry.px_size;
+        out.shape = in.geometry.shape;
+        out.color = in.style.color;
+        out.uvTransform = in.texture.uvTransform;
+        out.textureIndex = in.texture.textureIndex;
+        out.samplerIndex = in.texture.samplerIndex;
+        out.flags = in.effect.flags;
+        out.specular = in.effect.specular;
+        out.params = in.effect.params;
+        out.hover = in.hit.hover;
+        return out;
+    }
+
+    // 每个 Instance 的层类型只属于自己；这里显式固定这个性质。
+    static_assert(!std::is_same_v<ShapeLayers::Geometry, PathFillLayers::Geometry>);
+    static_assert(!std::is_same_v<PathFillLayers::Geometry, PathStrokeLayers::Geometry>);
+    static_assert(!std::is_same_v<TexQuadLayers::Texture, BlurQuadLayers::Texture>);
+
+    namespace test
+    {
+        inline void fill_matrix(glm::mat4 &m, float base) noexcept
+        {
+            for (int c = 0; c < 4; ++c)
+                for (int r = 0; r < 4; ++r)
+                    m[c][r] = base + static_cast<float>(c * 4 + r);
+        }
+
+        inline void fill_uv(UvTransform &uv, float base) noexcept
+        {
+            uv.scale = {base, base + 1.0F};
+            uv.offset = {base + 2.0F, base + 3.0F};
+        }
+
+        template <class T>
+        [[nodiscard]] T make() noexcept
+        {
+            T in{};
+            in.hover.x = 1;
+            in.hover.y = 2;
+            in.hover.z = 3;
+            in.hover.w = 4;
+            fill_matrix(in.model, 10.0F);
+
+            if constexpr (std::is_same_v<T, shader_data::Shape>)
+            {
+                in.effects = shader_data::FX_FILL | shader_data::FX_BORDER |
+                             shader_data::FX_SHADOW;
+                for (std::size_t i = 0; i < 4; ++i)
+                    in.colors[i] = {11.0F + static_cast<float>(i),
+                                    12.0F + static_cast<float>(i),
+                                    13.0F + static_cast<float>(i),
+                                    14.0F + static_cast<float>(i)};
+                in.border_color = {15.0F, 16.0F, 17.0F, 18.0F};
+                in.px_size = {19.0F, 20.0F};
+                in.radii_px = {21.0F, 22.0F, 23.0F, 24.0F};
+                in.border_px = 25.0F;
+                in.border_soft_px = 26.0F;
+                in.gradient = {1.0F, 28.0F, 29.0F, 30.0F};
+                in.shadow_offset_px = {31.0F, 32.0F};
+                in.blur_px = 33.0F;
+                in.spread = 34.0F;
+                in.shadow_color = {35.0F, 36.0F, 37.0F, 38.0F};
+                in.maskParams = {39.0F, 40.0F};
+                in.maskFlags = 3;
+                in.arc = {42.0F, 43.0F};
+            }
+            else if constexpr (std::is_same_v<T, shader_data::PathFill>)
+            {
+                in.color = {1.0F, 2.0F, 3.0F, 4.0F};
+                in.color_b = {5.0F, 6.0F, 7.0F, 8.0F};
+                in.px_size = {9.0F, 10.0F};
+                in.point_count = 11;
+                in.flags = 1;
+                in.aa_width = 13.0F;
+                for (std::size_t i = 0; i < shader_data::PATH_MAX_POINTS; ++i)
+                    in.points[i] = {14.0F + static_cast<float>(i),
+                                    15.0F + static_cast<float>(i)};
+                in.curve_count = 2;
+                for (std::size_t i = 0; i < 16; ++i)
+                    in.curve[i] = {17.0F + static_cast<float>(i),
+                                   18.0F + static_cast<float>(i)};
+            }
+            else if constexpr (std::is_same_v<T, shader_data::PathStroke>)
+            {
+                in.color = {1.0F, 2.0F, 3.0F, 4.0F};
+                in.color_b = {5.0F, 6.0F, 7.0F, 8.0F};
+                in.px_size = {9.0F, 10.0F};
+                in.width = 11.0F;
+                in.point_count = 12;
+                in.cap = 0;
+                in.aa_width = 13.0F;
+                for (std::size_t i = 0; i < shader_data::PATH_MAX_POINTS; ++i)
+                    in.points[i] = {14.0F + static_cast<float>(i),
+                                    15.0F + static_cast<float>(i)};
+                in.dash = {16.0F, 17.0F};
+                in.curve_count = 3;
+                for (std::size_t i = 0; i < 16; ++i)
+                    in.curve[i] = {19.0F + static_cast<float>(i),
+                                   20.0F + static_cast<float>(i)};
+            }
+            else if constexpr (std::is_same_v<T, shader_data::TexQuad>)
+            {
+                fill_uv(in.uvTransform, 50.0F);
+                in.color = {1.0F, 2.0F, 3.0F, 4.0F};
+                in.px_size = {5.0F, 6.0F};
+                in.shape = {7.0F, 8.0F};
+                in.textureIndex = 9;
+                in.samplerIndex = 10;
+                in.opacity = 0.5F;
+                in.glyph_mode = 4;
+                in.px_range = 12.0F;
+                in.glyph_flags = 3;
+                fill_uv(in.maskUv, 60.0F);
+                in.maskTextureIndex = 14;
+                in.maskSamplerIndex = 15;
+                in.maskFlags = 1;
+                in.lod = 17.0F;
+                in.lodMode = 1;
+                in.src_size = {19.0F, 20.0F};
+                in.border = {21.0F, 22.0F, 23.0F, 24.0F};
+            }
+            else if constexpr (std::is_same_v<T, shader_data::BlurQuad>)
+            {
+                fill_uv(in.uvTransform, 70.0F);
+                in.color = {1.0F, 2.0F, 3.0F, 4.0F};
+                in.px_size = {5.0F, 6.0F};
+                in.shape = {7.0F, 8.0F};
+                in.textureIndex = 9;
+                in.samplerIndex = 10;
+                in.radius = 11.0F;
+                in.taps = 4;
+            }
+            else if constexpr (std::is_same_v<T, shader_data::ColorMatrix>)
+            {
+                fill_uv(in.uvTransform, 80.0F);
+                in.color = {1.0F, 2.0F, 3.0F, 4.0F};
+                fill_matrix(in.matrix, 90.0F);
+                in.offset = {5.0F, 6.0F, 7.0F, 8.0F};
+                in.px_size = {9.0F, 10.0F};
+                in.textureIndex = 11;
+                in.samplerIndex = 12;
+                in.shape = {13.0F, 14.0F};
+                in.opacity = 0.5F;
+            }
+            else if constexpr (std::is_same_v<T, shader_data::NoiseQuad>)
+            {
+                in.color_a = {1.0F, 2.0F, 3.0F, 4.0F};
+                in.color_b = {5.0F, 6.0F, 7.0F, 8.0F};
+                in.px_size = {9.0F, 10.0F};
+                in.shape = {11.0F, 12.0F};
+                in.frequency = 13.0F;
+                in.seed = 14.0F;
+                in.octaves = 3;
+                in.flags = 1;
+            }
+            else if constexpr (std::is_same_v<T, shader_data::GradientQuad>)
+            {
+                in.px_size = {1.0F, 2.0F};
+                in.shape = {3.0F, 4.0F};
+                in.color = {5.0F, 6.0F, 7.0F, 8.0F};
+                in.stop_count = 5;
+                in.mode = 2;
+                in.p0 = {9.0F, 10.0F};
+                in.p1 = {11.0F, 12.0F};
+                for (std::size_t i = 0; i < shader_data::GRADIENT_MAX_STOPS; ++i)
+                {
+                    in.stop_color[i] = {13.0F + static_cast<float>(i),
+                                        14.0F + static_cast<float>(i),
+                                        15.0F + static_cast<float>(i),
+                                        16.0F + static_cast<float>(i)};
+                    in.stop_pos[i] = 17.0F + static_cast<float>(i);
+                }
+                in.opacity = 0.5F;
+            }
+            else if constexpr (std::is_same_v<T, shader_data::FilterQuad>)
+            {
+                fill_uv(in.uvTransform, 100.0F);
+                in.color = {1.0F, 2.0F, 3.0F, 4.0F};
+                in.px_size = {5.0F, 6.0F};
+                in.shape = {7.0F, 8.0F};
+                in.textureIndex = 9;
+                in.samplerIndex = 10;
+                in.texture2 = 11;
+                in.sampler2 = 12;
+                in.mode = 5;
+                in.radius = 2.0F;
+                in.params = {15.0F, 16.0F, 17.0F, 18.0F};
+                in.params2 = {19.0F, 20.0F, 21.0F, 22.0F};
+            }
+            else if constexpr (std::is_same_v<T, shader_data::MeshQuad>)
+            {
+                fill_uv(in.uvTransform, 110.0F);
+                in.color = {1.0F, 2.0F, 3.0F, 4.0F};
+                in.px_size = {5.0F, 6.0F};
+                in.shape = {7.0F, 8.0F};
+                in.textureIndex = 9;
+                in.samplerIndex = 10;
+                in.flags = 3;
+                in.specular = 12.0F;
+                in.params = {13.0F, 14.0F, 15.0F, 16.0F};
+            }
+            return in;
+        }
+
+        template <class T>
+        [[nodiscard]] bool roundtrip() noexcept
+        {
+            const T in = make<T>();
+            const auto mapped = split(in);
+            using Mapped = std::decay_t<decltype(mapped)>;
+            static_assert(std::is_same_v<typename Mapped::instance_type, T>);
+            static_assert(Mapped::program == shader_data::program_of<T>());
+            const T out = assemble(mapped);
+            return std::memcmp(&in, &out, sizeof(T)) == 0;
+        }
+    } // namespace test
+
+    inline int selftest()
+    {
+        int fails = 0;
+        const auto check = [&](std::string_view what, bool ok) {
+            std::println("  {} {}", ok ? "PASS" : "FAIL", what);
+            if (!ok)
+                ++fails;
+        };
+
+        check("shader split: Shape roundtrip", test::roundtrip<shader_data::Shape>());
+        check("shader split: PathFill roundtrip",
+              test::roundtrip<shader_data::PathFill>());
+        check("shader split: PathStroke roundtrip",
+              test::roundtrip<shader_data::PathStroke>());
+        check("shader split: TexQuad roundtrip",
+              test::roundtrip<shader_data::TexQuad>());
+        check("shader split: BlurQuad roundtrip",
+              test::roundtrip<shader_data::BlurQuad>());
+        check("shader split: ColorMatrix roundtrip",
+              test::roundtrip<shader_data::ColorMatrix>());
+        check("shader split: NoiseQuad roundtrip",
+              test::roundtrip<shader_data::NoiseQuad>());
+        check("shader split: GradientQuad roundtrip",
+              test::roundtrip<shader_data::GradientQuad>());
+        check("shader split: FilterQuad roundtrip",
+              test::roundtrip<shader_data::FilterQuad>());
+        check("shader split: MeshQuad roundtrip",
+              test::roundtrip<shader_data::MeshQuad>());
+
+        {
+            const auto in = test::make<shader_data::Shape>();
+            auto mapped = split(in);
+            mapped.style.border_color = {9.0F, 8.0F, 7.0F, 6.0F};
+            mapped.geometry.radii_px = {5.0F, 4.0F, 3.0F, 2.0F};
+            mapped.effect.shadow_offset_px = {1.25F, 2.5F};
+            mapped.effect.blur_px = 1.5F;
+            const auto out = assemble(mapped);
+            check("shader split: Shape style/geometry/effect injection",
+                  out.border_color == glm::vec4{9.0F, 8.0F, 7.0F, 6.0F} &&
+                      out.radii_px == glm::vec4{5.0F, 4.0F, 3.0F, 2.0F} &&
+                      out.shadow_offset_px == glm::vec2{1.25F, 2.5F} &&
+                      out.blur_px == 1.5F && out.model == in.model &&
+                      out.hover == in.hover);
+        }
+        {
+            const auto in = test::make<shader_data::PathFill>();
+            auto mapped = split(in);
+            mapped.style.flags = 1;
+            mapped.style.color = {9.0F, 8.0F, 7.0F, 6.0F};
+            mapped.effect.aa_width = 0.0F;
+            const auto out = assemble(mapped);
+            check("shader split: PathFill style/effect injection",
+                  out.flags == 1 &&
+                      out.color == glm::vec4{9.0F, 8.0F, 7.0F, 6.0F} &&
+                      out.aa_width == 0.0F && out.model == in.model);
+        }
+        {
+            const auto in = test::make<shader_data::TexQuad>();
+            auto mapped = split(in);
+            mapped.texture.lod = 4.5F;
+            mapped.style.opacity = 0.25F;
+            mapped.geometry.px_size = {77.0F, 88.0F};
+            mapped.glyph.glyph_mode = 7;
+            mapped.glyph.px_range = 1.75F;
+            mapped.glyph.glyph_flags = 2;
+            const auto out = assemble(mapped);
+            check("shader split: TexQuad texture/glyph/style/geometry injection",
+                  out.lod == 4.5F && out.opacity == 0.25F &&
+                      out.px_size == glm::vec2{77.0F, 88.0F} &&
+                      out.glyph_mode == 7 && out.px_range == 1.75F &&
+                      out.glyph_flags == 2 &&
+                      out.model == in.model && out.hover == in.hover);
+        }
+        std::println("[shader split] {} failed", fails);
+        return fails;
+    }
+} // namespace shader_instance
 
 struct record_info
 {
@@ -15573,6 +16700,1351 @@ namespace table_ui
             method<"render">([](auto &&self, ui_new::ScreenWidget *screen,
                                 ui_new::Widget *owner, render_context &ctx) {
                 self.owner = owner;
+                if (screen == nullptr || owner == nullptr || ctx.cmdBuilder == nullptr)
+                    return;
+
+                const auto [sw, sh] = screen->size();
+                const ui_dao::view view{static_cast<float>(sw),
+                                        static_cast<float>(sh)};
+                const rect_ui panel{static_cast<float>(owner->offset.x),
+                                    static_cast<float>(owner->offset.y),
+                                    static_cast<float>(owner->size.width),
+                                    static_cast<float>(owner->size.height)};
+                ctx.cmdBuilder->addInsteance(ui_dao::sdf_shape(
+                    panel, view, 12.0F, glm::vec4{0.10F, 0.12F, 0.16F, 1.0F}));
+
+                const float t = ctx.clock ? ctx.clock->getElapsed() : 0.0F;
+                const int page = static_cast<int>(t / 8.0F) % 10;
+                constexpr int cols = 10;
+                const float pad = 16.0F;
+                const float content_y = panel.y + 86.0F;
+
+                static const char *const titles[10] = {
+                    "ShapeLayers",     "PathFillLayers", "PathStrokeLayers",
+                    "TexQuadLayers",   "BlurQuadLayers", "ColorMatrixLayers",
+                    "NoiseQuadLayers", "GradientQuadLayers", "FilterQuadLayers",
+                    "MeshQuadLayers"};
+                static const char *const notes[10] = {
+                    "Geometry: aspect/corners/arc; Style: gradients; Effect: 8 FX + mask",
+                    "Geometry: 3..16 pts + stars/even-odd + 1..4 curves",
+                    "Geometry: 2..16 pts, curves, dash/cap, width clamp",
+                    "Texture: 9-slice/mask/LOD/UV; Glyph: modes/flags/px_range",
+                    "Texture: photo/checker/UV; Effect: taps 1..6, radius 0/clamp",
+                    "Style: gray/sepia/invert/.../alpha; Texture: photo/checker/UV",
+                    "Style: alpha; Effect: value/fbm, octaves 1..6",
+                    "Style: linear/radial/conic/sRGB, stops 2..8, alpha",
+                    "Effect: modes 0..7 + radius/params extremes; GEOMETRY* not read",
+                    "Sphere/cube; lit/self-lit/specular; GEOMETRY*/params not read"};
+                static const char *const row_labels[10][5] = {
+                    {"MVP", "GEOMETRY", "STYLE", "EFFECT", nullptr},
+                    {"MVP", "GEOMETRY", "STYLE", "EFFECT", nullptr},
+                    {"MVP", "GEOMETRY", "STYLE", "EFFECT", nullptr},
+                    {"MVP", "TEXTURE", "GLYPH", "GEOMETRY", "STYLE"},
+                    {"MVP", "GEOMETRY", "STYLE", "TEXTURE", "EFFECT"},
+                    {"MVP", "GEOMETRY", "STYLE", "TEXTURE", nullptr},
+                    {"MVP", "GEOMETRY", "STYLE", "EFFECT", nullptr},
+                    {"MVP", "GEOMETRY", "STYLE", nullptr, nullptr},
+                    {"MVP", "EFFECT", "STYLE", "TEXTURE", "GEOMETRY*"},
+                    {"MVP", "EFFECT", "STYLE", "TEXTURE", "GEOMETRY*"}};
+                static const int row_counts[10] = {4, 4, 4, 5, 5, 4, 4, 3, 5, 5};
+
+                static const glm::vec4 palette[10] = {
+                    {0.95F, 0.32F, 0.32F, 1.0F},
+                    {0.98F, 0.62F, 0.24F, 1.0F},
+                    {0.92F, 0.88F, 0.28F, 1.0F},
+                    {0.34F, 0.82F, 0.48F, 1.0F},
+                    {0.28F, 0.66F, 0.96F, 1.0F},
+                    {0.66F, 0.44F, 0.94F, 1.0F},
+                    {0.96F, 0.40F, 0.66F, 1.0F},
+                    {0.30F, 0.82F, 0.82F, 1.0F},
+                    {0.78F, 0.78F, 0.78F, 1.0F},
+                    {0.98F, 0.90F, 0.70F, 1.0F}};
+                static const float mvp_scale[10] = {
+                    0.72F, 0.78F, 0.84F, 0.90F, 0.96F,
+                    1.02F, 1.08F, 1.14F, 1.20F, 1.26F};
+                static const float radius_ratio[10] = {
+                    0.04F, 0.10F, 0.16F, 0.22F, 0.28F,
+                    0.34F, 0.40F, 0.44F, 0.47F, 0.50F};
+                static const float border_set[10] = {
+                    0.0F, 1.0F, 2.0F, 3.0F, 4.0F,
+                    5.0F, 6.0F, 7.0F, 8.0F, 9.0F};
+                static const float uv_scale[10] = {
+                    0.50F, 0.75F, 1.00F, 1.25F, 1.50F,
+                    1.75F, 2.00F, 2.50F, 3.00F, 4.00F};
+                static const float aa_width_set[10] = {
+                    0.0F, 0.25F, 0.5F, 1.0F, 1.5F,
+                    2.0F, 2.5F, 3.0F, 4.0F, 6.0F};
+                static const std::uint32_t effect_bits[10] = {
+                    0,
+                    shader_data::FX_FILL,
+                    shader_data::FX_BORDER,
+                    shader_data::FX_SHADOW,
+                    shader_data::FX_FILL | shader_data::FX_BORDER,
+                    shader_data::FX_FILL | shader_data::FX_SHADOW,
+                    shader_data::FX_BORDER | shader_data::FX_SHADOW,
+                    shader_data::FX_FILL | shader_data::FX_BORDER |
+                        shader_data::FX_SHADOW,
+                    shader_data::FX_FILL | shader_data::FX_SHADOW,
+                    shader_data::FX_FILL | shader_data::FX_SHADOW};
+                static const std::uint32_t filter_modes[10] = {
+                    0, 1, 2, 3, 4, 5, 6, 7, 5, 6};
+                static const std::uint32_t mesh_flags[10] = {
+                    0, 1, 2, 3, 0, 1, 2, 3, 0, 1};
+                static const float mesh_specular[10] = {
+                    0.0F, 0.2F, 0.4F, 0.8F, 0.6F,
+                    1.0F, 0.3F, 0.9F, 0.5F, 0.7F};
+
+                const auto wave = [&](float phase) {
+                    return 0.5F + 0.5F * std::sin(t * 1.1F + phase);
+                };
+                const auto blend = [](const glm::vec4 &a, const glm::vec4 &b,
+                                      float k) {
+                    return a + (b - a) * k;
+                };
+                const auto draw_text = [&](std::string_view text, float x, float y,
+                                           float size, glm::vec4 color) {
+                    const auto &glyphs = uiAsciiGlyphs();
+                    float pen = x;
+                    for (char ch : text)
+                    {
+                        const auto it = glyphs.find(static_cast<char32_t>(
+                            static_cast<unsigned char>(ch)));
+                        if (it == glyphs.end())
+                        {
+                            pen += size * 0.5F;
+                            continue;
+                        }
+                        const text_glyph &g = it->second;
+                        const float ydir = g.yDown ? 1.0F : -1.0F;
+                        const float left = pen + g.plane.x * size;
+                        const float right = pen + g.plane.z * size;
+                        const float top = y + ydir * g.plane.y * size;
+                        const float bottom = y + ydir * g.plane.w * size;
+                        UvTransform uv{};
+                        uv.scale = {g.uv.z - g.uv.x, g.uv.w - g.uv.y};
+                        uv.offset = {g.uv.x, g.uv.y};
+                        ctx.cmdBuilder->addInsteance(ui_dao::glyph_quad(
+                            {left, top, right - left, bottom - top}, view, g.tex,
+                            g.samp, g.shaderFont, g.pxRange, color, uv,
+                            shader_data::hover_none));
+                        pen += g.advance * size;
+                    }
+                };
+                const auto ascii_line = [](std::string_view text) {
+                    text_line line;
+                    const auto &glyphs = uiAsciiGlyphs();
+                    for (char ch : text)
+                    {
+                        const auto it = glyphs.find(static_cast<char32_t>(
+                            static_cast<unsigned char>(ch)));
+                        if (it != glyphs.end())
+                            line.glyphs.push_back(it->second);
+                    }
+                    return line;
+                };
+                const auto draw_glyph_line =
+                    [&](const text_line &line, const rect_ui &cell,
+                        glm::vec4 tint, float opacity, int mode_override = -1,
+                        int flags_override = -1,
+                        float px_range_override = -1.0F) {
+                        float total = 0.0F;
+                        for (const text_glyph &g : line.glyphs)
+                            total += g.advance;
+                        if (total <= 1e-4F)
+                            return;
+                        const float px =
+                            std::min(cell.w * 0.84F / total, cell.h * 0.34F);
+                        float pen = cell.x + (cell.w - total * px) * 0.5F;
+                        const float baseline = cell.y + cell.h * 0.60F;
+                        for (const text_glyph &g : line.glyphs)
+                        {
+                            const float ydir = g.yDown ? 1.0F : -1.0F;
+                            const float left = pen + g.plane.x * px;
+                            const float right = pen + g.plane.z * px;
+                            const float top = baseline + ydir * g.plane.y * px;
+                            const float bottom =
+                                baseline + ydir * g.plane.w * px;
+                            if (right > left)
+                            {
+                                shader_instance::TexQuadLayers l{};
+                                l.mvp.model = ui_dao::model_for(
+                                    {left, top, right - left, bottom - top},
+                                    view);
+                                l.geometry.px_size = {1.0F, 1.0F};
+                                l.geometry.shape = {0.0F, 0.0F};
+                                l.style.color = tint;
+                                l.style.opacity = opacity;
+                                l.texture.uvTransform.scale = {
+                                    g.uv.z - g.uv.x, g.uv.w - g.uv.y};
+                                l.texture.uvTransform.offset = {g.uv.x, g.uv.y};
+                                l.texture.textureIndex = g.tex;
+                                l.texture.samplerIndex = g.samp;
+                                l.glyph.glyph_mode =
+                                    mode_override >= 0
+                                        ? static_cast<std::uint32_t>(mode_override)
+                                        : g.shaderFont;
+                                l.glyph.px_range =
+                                    px_range_override >= 0.0F
+                                        ? px_range_override
+                                        : g.pxRange;
+                                l.glyph.glyph_flags =
+                                    flags_override >= 0
+                                        ? static_cast<std::uint32_t>(
+                                              flags_override)
+                                        : 3U;
+                                ctx.cmdBuilder->addInsteance(
+                                    shader_instance::assemble(l));
+                            }
+                            pen += g.advance * px;
+                        }
+                    };
+
+                const std::string title =
+                    std::format("{} / 10  {}", page + 1, titles[page]);
+                draw_text(title, panel.x + pad, panel.y + 34.0F, 22.0F,
+                          glm::vec4{0.92F, 0.95F, 1.0F, 1.0F});
+                draw_text(notes[page], panel.x + pad, panel.y + 56.0F, 12.0F,
+                          glm::vec4{0.62F, 0.70F, 0.80F, 1.0F});
+                draw_text("row = layer group; column = 10 variants; HIT = picking-only",
+                          panel.x + pad, panel.y + 73.0F, 11.0F,
+                          glm::vec4{0.45F, 0.52F, 0.62F, 1.0F});
+
+                const int row_count = row_counts[page];
+                const float label_w = 84.0F;
+                const float col_gap = 6.0F;
+                const float row_gap = 8.0F;
+                const float row_area_h =
+                    panel.y + panel.h - pad - content_y;
+                const float row_h =
+                    (row_area_h - static_cast<float>(row_count - 1) * row_gap) /
+                    static_cast<float>(row_count);
+                const float cells_x = panel.x + pad + label_w;
+                const float cells_w = panel.x + panel.w - pad - cells_x;
+                const float cell_w =
+                    (cells_w - static_cast<float>(cols - 1) * col_gap) /
+                    static_cast<float>(cols);
+                const auto row_rect = [&](int row, int col) -> rect_ui {
+                    return {cells_x + static_cast<float>(col) * (cell_w + col_gap),
+                            content_y +
+                                static_cast<float>(row) * (row_h + row_gap),
+                            cell_w, row_h};
+                };
+
+                for (int row = 0; row < row_count; ++row)
+                {
+                    const float row_y =
+                        content_y + static_cast<float>(row) * (row_h + row_gap);
+                    draw_text(row_labels[page][row], panel.x + pad,
+                              row_y + row_h * 0.5F + 5.0F, 14.0F,
+                              glm::vec4{0.55F, 0.75F, 1.0F, 1.0F});
+                    for (int col = 0; col < cols; ++col)
+                        ctx.cmdBuilder->addInsteance(ui_dao::sdf_shape(
+                            row_rect(row, col), view, 6.0F,
+                            glm::vec4{0.08F, 0.10F, 0.14F, 1.0F}));
+                }
+
+                const float s = std::min(cell_w, row_h) * 0.62F;
+                const auto centered = [&](const rect_ui &cell) -> rect_ui {
+                    return {cell.x + (cell.w - s) * 0.5F,
+                            cell.y + (cell.h - s) * 0.5F, s, s};
+                };
+                const auto aspect_rect = [&](const rect_ui &cell, float aspect) {
+                    float h = s;
+                    float w = h * aspect;
+                    if (w > cell.w - 6.0F)
+                    {
+                        w = cell.w - 6.0F;
+                        h = w / aspect;
+                    }
+                    if (h > cell.h - 6.0F)
+                    {
+                        h = cell.h - 6.0F;
+                        w = h * aspect;
+                    }
+                    return rect_ui{cell.x + (cell.w - w) * 0.5F,
+                                   cell.y + (cell.h - h) * 0.5F, w, h};
+                };
+                const auto fixed_model = [&](int row, int col) {
+                    return ui_dao::model_for(centered(row_rect(row, col)), view);
+                };
+                const auto mvp_model = [&](int col, const rect_ui &cell) {
+                    const float scale =
+                        mvp_scale[col] +
+                        0.06F * std::sin(t * 1.4F + col * 0.7F);
+                    const float size = s * scale;
+                    const float dx =
+                        std::sin(t * 1.1F + col * 0.7F) * (cell.w - s) * 0.15F;
+                    const float dy =
+                        std::cos(t * 0.9F + col * 0.5F) * (cell.h - s) * 0.10F;
+                    const rect_ui r{cell.x + (cell.w - size) * 0.5F + dx,
+                                    cell.y + (cell.h - size) * 0.5F + dy, size,
+                                    size};
+                    // Mvp row: full 2D affine stress, not just translation/scale.
+                    // The shader consumes the raw mat4, and downstream Shape/Path/Texture
+                    // code interpolates localPos in this transformed quad.
+                    const glm::vec2 c = ui_dao::ndc_center(r, view);
+                    const glm::vec2 ndc = ui_dao::ndc_size(r, view);
+                    const float angle =
+                        0.30F * std::sin(t * 0.62F + col * 0.83F);
+                    const float shear =
+                        0.20F * std::cos(t * 0.51F + col * 0.61F);
+                    const float sx =
+                        1.0F + 0.08F * std::sin(t * 0.9F + col * 0.7F);
+                    const float sy =
+                        1.0F - 0.10F * std::sin(t * 0.8F + col * 0.6F);
+                    glm::mat4 shear_m(1.0F);
+                    shear_m[1][0] = shear; // x' = x + shear * y (local)
+                    return glm::translate(glm::mat4(1.0F), glm::vec3(c, 0.0F)) *
+                           glm::rotate(glm::mat4(1.0F), angle,
+                                       glm::vec3(0.0F, 0.0F, 1.0F)) *
+                           glm::scale(glm::mat4(1.0F),
+                                      glm::vec3(ndc.x * sx, ndc.y * sy, 1.0F)) *
+                           shear_m;
+                };
+                const auto set_rows = [](glm::mat4 &m, const glm::vec4 &r0,
+                                         const glm::vec4 &r1,
+                                         const glm::vec4 &r2) {
+                    m = glm::mat4(0.0F);
+                    m[0][0] = r0.x;
+                    m[1][0] = r0.y;
+                    m[2][0] = r0.z;
+                    m[3][0] = r0.w;
+                    m[0][1] = r1.x;
+                    m[1][1] = r1.y;
+                    m[2][1] = r1.z;
+                    m[3][1] = r1.w;
+                    m[0][2] = r2.x;
+                    m[1][2] = r2.y;
+                    m[2][2] = r2.z;
+                    m[3][2] = r2.w;
+                    m[3][3] = 1.0F;
+                };
+                const std::uint32_t checker = uiTextures().checker;
+                const std::uint32_t sampler = uiTextures().sampler;
+
+                switch (page)
+                {
+                case 0: { // ShapeLayers
+                    shader_instance::ShapeLayers base{};
+                    base.geometry.px_size = {s, s};
+                    base.geometry.radii_px = glm::vec4(s * 0.22F);
+                    base.geometry.border_px = 3.0F;
+                    base.geometry.border_soft_px = 1.0F;
+                    base.effect.shadow_offset_px = {s * 0.06F, s * 0.10F};
+                    base.style.border_color = {0.95F, 0.98F, 1.0F, 1.0F};
+                    base.style.shadow_color = {0.0F, 0.0F, 0.0F, 0.5F};
+                    for (int i = 0; i < 4; ++i)
+                        base.style.colors[i] = palette[4];
+                    base.effect.effects = shader_data::FX_FILL |
+                                           shader_data::FX_BORDER |
+                                           shader_data::FX_SHADOW;
+                    base.effect.blur_px = s * 0.10F;
+                    base.effect.spread = 1.0F;
+
+                    for (int col = 0; col < cols; ++col) // MVP
+                    {
+                        auto l = base;
+                        l.mvp.model = mvp_model(col, row_rect(0, col));
+                        ctx.cmdBuilder->addInsteance(shader_instance::assemble(l));
+                    }
+                    for (int col = 0; col < cols; ++col) // Geometry
+                    {
+                        auto l = base;
+                        static const float shape_aspects[10] = {
+                            1.0F, 1.0F, 1.0F, 1.0F, 1.0F,
+                            1.6F, 0.65F, 1.3F, 0.75F, 1.5F};
+                        const rect_ui r = aspect_rect(row_rect(1, col),
+                                                      shape_aspects[col]);
+                        l.mvp.model = ui_dao::model_for(r, view);
+                        l.geometry.px_size = {r.w, r.h};
+                        const float min_dim = std::min(r.w, r.h);
+                        const float radius = min_dim * radius_ratio[col];
+                        if (col < 5)
+                            l.geometry.radii_px = glm::vec4(radius);
+                        else
+                            l.geometry.radii_px =
+                                glm::vec4(radius, min_dim * 0.50F,
+                                          min_dim * 0.20F, min_dim * 0.35F);
+                        l.geometry.border_px = border_set[col];
+                        l.geometry.border_soft_px =
+                            col == 1 ? 0.1F
+                            : col == 6 ? 4.0F
+                                       : 0.6F + 0.4F * wave(col * 0.7F);
+                        if (col >= 7)
+                            l.geometry.arc = {
+                                0.25F * static_cast<float>(col - 7),
+                                1.0F + 0.6F * static_cast<float>(col - 7)};
+                        ctx.cmdBuilder->addInsteance(shader_instance::assemble(l));
+                    }
+                    for (int col = 0; col < cols; ++col) // Style
+                    {
+                        auto l = base;
+                        l.mvp.model = fixed_model(2, col);
+                        if (col < 4)
+                        {
+                            l.style.gradient = {0.0F, 0.0F, 0.0F, 0.0F};
+                            for (int i = 0; i < 4; ++i)
+                                l.style.colors[i] = blend(
+                                    palette[(col + i) % cols],
+                                    palette[(col + i + 3) % cols],
+                                    wave(col * 0.5F + i * 0.3F));
+                            for (int i = 0; i < 4; ++i)
+                                l.style.colors[i].a =
+                                    0.55F + 0.45F * wave(col * 0.7F + i);
+                        }
+                        else if (col < 7)
+                        {
+                            const float k = static_cast<float>(col - 4);
+                            l.style.gradient = {
+                                1.0F, s * (0.35F + 0.10F * k),
+                                s * (0.55F - 0.05F * k),
+                                s * (0.35F + 0.12F * k)};
+                            l.style.colors[0] = palette[col];
+                            l.style.colors[1] = palette[(col + 4) % cols];
+                            l.style.colors[0].a = 0.65F;
+                            l.style.colors[1].a = 0.65F;
+                        }
+                        else
+                        {
+                            l.style.gradient = {
+                                2.0F, s * 0.5F, s * 0.5F,
+                                1.0F + 0.75F * static_cast<float>(col - 7)};
+                            l.style.colors[0] = palette[col];
+                            l.style.colors[1] = palette[(col + 4) % cols];
+                        }
+                        l.style.border_color =
+                            blend(palette[(col + 2) % cols],
+                                  glm::vec4{1.0F, 1.0F, 1.0F, 1.0F}, 0.5F);
+                        l.style.shadow_color =
+                            blend(palette[(col + 4) % cols],
+                                  glm::vec4{0.0F, 0.0F, 0.0F, 1.0F}, 0.7F);
+                        ctx.cmdBuilder->addInsteance(shader_instance::assemble(l));
+                    }
+                    for (int col = 0; col < cols; ++col) // Effect
+                    {
+                        auto l = base;
+                        l.mvp.model = fixed_model(3, col);
+                        l.effect.effects = effect_bits[col];
+                        l.effect.blur_px =
+                            col == 2 ? 0.2F : s * (0.04F + 0.04F * col);
+                        l.effect.spread =
+                            col == 3 ? 0.0F : 0.6F + 0.08F * col;
+                        l.effect.shadow_offset_px = {
+                            s * (0.05F + 0.04F * col) *
+                                std::sin(t * 0.5F + col),
+                            s * (0.10F + 0.05F * col) *
+                                std::cos(t * 0.4F + col * 0.7F)};
+                        // Black-on-dark made the FX=SHADOW-only cell nearly
+                        // invisible; use a tinted shadow so the branch has
+                        // an unambiguous pixel result.
+                        l.style.shadow_color =
+                            blend(palette[(col + 4) % cols],
+                                  glm::vec4{0.0F, 0.0F, 0.0F, 1.0F}, 0.25F);
+                        l.style.shadow_color.a = 0.75F;
+                        if (col == 8)
+                        {
+                            l.effect.maskFlags = 1;
+                            l.effect.maskParams = {2.0F, 2.0F};
+                        }
+                        else if (col == 9)
+                        {
+                            l.effect.maskFlags = 3;
+                            l.effect.maskParams = {14.0F, 14.0F};
+                        }
+                        ctx.cmdBuilder->addInsteance(shader_instance::assemble(l));
+                    }
+                    break;
+                }
+                case 1: { // PathFillLayers
+                    shader_instance::PathFillLayers base{};
+                    base.geometry.px_size = {s, s};
+                    base.geometry.point_count = 5;
+                    for (int i = 0; i < 5; ++i)
+                    {
+                        const float a =
+                            static_cast<float>(i) * 1.256637F + 0.2F;
+                        base.geometry.points[i] = {
+                            0.5F + 0.34F * std::cos(a),
+                            0.5F + 0.34F * std::sin(a)};
+                    }
+                    base.style.color = palette[0];
+                    base.style.color_b = palette[3];
+                    base.style.flags = 1;
+                    base.effect.aa_width = 1.0F;
+
+                    for (int col = 0; col < cols; ++col) // MVP
+                    {
+                        auto l = base;
+                        l.mvp.model = mvp_model(col, row_rect(0, col));
+                        ctx.cmdBuilder->addInsteance(shader_instance::assemble(l));
+                    }
+                    for (int col = 0; col < cols; ++col) // Geometry
+                    {
+                        auto l = base;
+                        l.mvp.model = fixed_model(1, col);
+                        if (col < 6)
+                        {
+                            // 3/4/5-gon + self-intersecting pentagram + 8-gon +
+                            // 16-point concave star (PATH_MAX_POINTS).
+                            const int n = col <= 2 ? 3 + col
+                                          : col == 3 ? 5
+                                          : col == 4 ? 8
+                                                     : 16;
+                            l.geometry.point_count =
+                                static_cast<std::uint32_t>(n);
+                            for (int i = 0; i < n; ++i)
+                            {
+                                float a;
+                                float r;
+                                if (col == 3)
+                                {
+                                    // Pentagram order: 0,2,4,1,3 → even-odd hole.
+                                    const int idx = (i * 2) % 5;
+                                    a = t * 0.30F +
+                                        static_cast<float>(idx) * 6.2831853F /
+                                            5.0F;
+                                    r = 0.36F;
+                                }
+                                else if (col == 5)
+                                {
+                                    // Max point count, alternating radii.
+                                    a = t * 0.20F +
+                                        static_cast<float>(i) * 6.2831853F /
+                                            static_cast<float>(n);
+                                    r = (i % 2 == 0) ? 0.38F : 0.18F;
+                                }
+                                else
+                                {
+                                    a = t * 0.30F +
+                                        static_cast<float>(i) * 6.2831853F /
+                                            static_cast<float>(n);
+                                    r = 0.36F + 0.05F * std::sin(t + i);
+                                }
+                                l.geometry.points[i] = {
+                                    0.5F + r * std::cos(a),
+                                    0.5F + r * std::sin(a)};
+                            }
+                        }
+                        else
+                        {
+                            const int segs = 1 + (col - 6);
+                            l.geometry.curve_count =
+                                static_cast<std::uint32_t>(segs);
+                            for (int seg = 0; seg < segs; ++seg)
+                            {
+                                const float u0 =
+                                    static_cast<float>(seg) / segs;
+                                const float u1 =
+                                    static_cast<float>(seg + 1) / segs;
+                                const float x0 = 0.08F + 0.84F * u0;
+                                const float x3 = 0.08F + 0.84F * u1;
+                                const float ph = t * 0.6F;
+                                const float y0 =
+                                    0.5F + 0.26F *
+                                               std::sin(6.2831853F * u0 + ph);
+                                const float y3 =
+                                    0.5F + 0.26F *
+                                               std::sin(6.2831853F * u1 + ph);
+                                const float c1 = 0.5F + 0.40F * std::sin(
+                                    6.2831853F * (u0 + (u1 - u0) / 3.0F) + ph);
+                                const float c2 = 0.5F + 0.40F * std::sin(
+                                    6.2831853F * (u0 + 2.0F * (u1 - u0) / 3.0F) +
+                                    ph);
+                                l.geometry.curve[4 * seg + 0] = {x0, y0};
+                                l.geometry.curve[4 * seg + 1] = {
+                                    x0 + (x3 - x0) / 3.0F, c1};
+                                l.geometry.curve[4 * seg + 2] = {
+                                    x0 + 2.0F * (x3 - x0) / 3.0F, c2};
+                                l.geometry.curve[4 * seg + 3] = {x3, y3};
+                            }
+                        }
+                        ctx.cmdBuilder->addInsteance(shader_instance::assemble(l));
+                    }
+                    for (int col = 0; col < cols; ++col) // Style
+                    {
+                        auto l = base;
+                        l.mvp.model = fixed_model(2, col);
+                        const float k = wave(col * 0.8F);
+                        l.style.color =
+                            blend(palette[col], palette[(col + 2) % cols], k);
+                        l.style.color_b =
+                            blend(palette[(col + 4) % cols],
+                                  palette[(col + 1) % cols], 1.0F - k);
+                        ctx.cmdBuilder->addInsteance(shader_instance::assemble(l));
+                    }
+                    for (int col = 0; col < cols; ++col) // Effect
+                    {
+                        auto l = base;
+                        l.mvp.model = fixed_model(3, col);
+                        l.style.flags = static_cast<std::uint32_t>(col % 2);
+                        l.effect.aa_width = aa_width_set[col];
+                        ctx.cmdBuilder->addInsteance(shader_instance::assemble(l));
+                    }
+                    break;
+                }
+                case 2: { // PathStrokeLayers
+                    shader_instance::PathStrokeLayers base{};
+                    base.geometry.px_size = {s, s};
+                    base.geometry.width = s * 0.04F;
+                    base.geometry.point_count = 8;
+                    base.geometry.cap = 1;
+                    for (int i = 0; i < 8; ++i)
+                    {
+                        const float x =
+                            0.1F + 0.8F * static_cast<float>(i) / 7.0F;
+                        const float y =
+                            0.5F + 0.26F * std::sin(i * 0.8F + 0.4F);
+                        base.geometry.points[i] = {x, y};
+                    }
+                    base.style.color = palette[2];
+                    base.style.color_b = palette[4];
+                    base.effect.aa_width = 1.0F;
+
+                    for (int col = 0; col < cols; ++col) // MVP
+                    {
+                        auto l = base;
+                        l.mvp.model = mvp_model(col, row_rect(0, col));
+                        ctx.cmdBuilder->addInsteance(shader_instance::assemble(l));
+                    }
+                    for (int col = 0; col < cols; ++col) // Geometry
+                    {
+                        auto l = base;
+                        l.mvp.model = fixed_model(1, col);
+                        if (col < 6)
+                        {
+                            // 2-point minimum, 16-point maximum, dashed caps,
+                            // and a sub-0.5px width that hits the shader clamp.
+                            const int n = col == 0   ? 2
+                                          : col == 4 ? 16
+                                                     : 8;
+                            l.geometry.point_count =
+                                static_cast<std::uint32_t>(n);
+                            l.geometry.width =
+                                col == 0 ? 0.2F
+                                         : col == 5
+                                               ? s * 0.12F
+                                               : s * (0.018F + 0.010F * col);
+                            l.geometry.dash =
+                                (col == 2 || col == 3)
+                                    ? glm::vec2{0.06F * s, 0.035F * s}
+                                    : glm::vec2{0.0F};
+                            l.geometry.cap =
+                                static_cast<std::uint32_t>(col % 2);
+                            for (int i = 0; i < n; ++i)
+                            {
+                                const float x =
+                                    0.1F + 0.8F * static_cast<float>(i) /
+                                               static_cast<float>(n - 1);
+                                const float y =
+                                    col == 0
+                                        ? 0.5F + 0.18F *
+                                                     std::sin(t + i * 0.8F)
+                                        : 0.5F + 0.26F *
+                                                     std::sin(t * 1.0F +
+                                                              static_cast<float>(i) *
+                                                                  0.8F);
+                                l.geometry.points[i] = {x, y};
+                            }
+                        }
+                        else
+                        {
+                            const int segs = 1 + (col - 6);
+                            l.geometry.curve_count =
+                                static_cast<std::uint32_t>(segs);
+                            l.geometry.width = s * (0.025F + 0.006F * col);
+                            l.geometry.dash =
+                                (col >= 8) ? glm::vec2{0.05F * s, 0.03F * s}
+                                           : glm::vec2{0.0F};
+                            l.geometry.cap =
+                                static_cast<std::uint32_t>(col % 2);
+                            for (int seg = 0; seg < segs; ++seg)
+                            {
+                                const float u0 =
+                                    static_cast<float>(seg) / segs;
+                                const float u1 =
+                                    static_cast<float>(seg + 1) / segs;
+                                const float x0 = 0.08F + 0.84F * u0;
+                                const float x3 = 0.08F + 0.84F * u1;
+                                const float ph = t * 0.7F;
+                                const float y0 =
+                                    0.5F + 0.26F *
+                                               std::sin(6.2831853F * u0 + ph);
+                                const float y3 =
+                                    0.5F + 0.26F *
+                                               std::sin(6.2831853F * u1 + ph);
+                                const float c1 = 0.5F + 0.40F * std::sin(
+                                    6.2831853F * (u0 + (u1 - u0) / 3.0F) + ph);
+                                const float c2 = 0.5F + 0.40F * std::sin(
+                                    6.2831853F * (u0 + 2.0F * (u1 - u0) / 3.0F) +
+                                    ph);
+                                l.geometry.curve[4 * seg + 0] = {x0, y0};
+                                l.geometry.curve[4 * seg + 1] = {
+                                    x0 + (x3 - x0) / 3.0F, c1};
+                                l.geometry.curve[4 * seg + 2] = {
+                                    x0 + 2.0F * (x3 - x0) / 3.0F, c2};
+                                l.geometry.curve[4 * seg + 3] = {x3, y3};
+                            }
+                        }
+                        ctx.cmdBuilder->addInsteance(shader_instance::assemble(l));
+                    }
+                    for (int col = 0; col < cols; ++col) // Style
+                    {
+                        auto l = base;
+                        l.mvp.model = fixed_model(2, col);
+                        l.style.color =
+                            blend(palette[col], palette[(col + 2) % cols],
+                                  wave(col * 0.9F));
+                        l.style.color_b =
+                            blend(palette[(col + 4) % cols],
+                                  palette[(col + 1) % cols], wave(col * 0.6F));
+                        ctx.cmdBuilder->addInsteance(shader_instance::assemble(l));
+                    }
+                    for (int col = 0; col < cols; ++col) // Effect
+                    {
+                        auto l = base;
+                        l.mvp.model = fixed_model(3, col);
+                        l.effect.aa_width = aa_width_set[col];
+                        ctx.cmdBuilder->addInsteance(shader_instance::assemble(l));
+                    }
+                    break;
+                }
+                case 3: { // TexQuadLayers
+                    shader_instance::TexQuadLayers base{};
+                    base.geometry.px_size = {s, s};
+                    base.geometry.shape = {s * 0.18F, 1.0F};
+                    base.style.color = {1.0F, 1.0F, 1.0F, 1.0F};
+                    base.style.opacity = 1.0F;
+                    base.texture.textureIndex = checker;
+                    base.texture.samplerIndex = sampler;
+
+                    for (int col = 0; col < cols; ++col) // MVP (row 0)
+                    {
+                        auto l = base;
+                        l.mvp.model = mvp_model(col, row_rect(0, col));
+                        ctx.cmdBuilder->addInsteance(shader_instance::assemble(l));
+                    }
+
+                    // TEXTURE row (row 1): every field that the texture branch actually reads.
+                    //   0 checker + uvTransform, 1 photo, 2 uniform 9-slice, 3 asymmetric 9-slice,
+                    //   4 alpha mask, 5 alpha mask + non-identity maskUv,
+                    //   6/7/8 explicit LOD 0/3/8, 9 extreme uvTransform.
+                    for (int col = 0; col < cols; ++col)
+                    {
+                        auto l = base;
+                        l.mvp.model = fixed_model(1, col);
+                        l.style.color = {1.0F, 1.0F, 1.0F, 1.0F};
+                        l.style.opacity = 1.0F;
+                        l.texture.textureIndex = checker;
+                        l.texture.samplerIndex = sampler;
+                        if (col == 1)
+                        {
+                            l.texture.textureIndex = uiTextures().photo;
+                            l.texture.uvTransform.scale = {1.25F, 1.25F};
+                            l.texture.uvTransform.offset = {0.08F, 0.06F};
+                        }
+                        else if (col == 2 || col == 3)
+                        {
+                            l.texture.textureIndex = uiTextures().nineSlice;
+                            l.texture.samplerIndex = sampler;
+                            l.texture.src_size = {
+                                static_cast<float>(uiTextures().nineSliceExtent.width),
+                                static_cast<float>(uiTextures().nineSliceExtent.height)};
+                            l.texture.border =
+                                col == 2 ? glm::vec4{12.0F, 12.0F, 12.0F, 12.0F}
+                                         : glm::vec4{8.0F, 16.0F, 24.0F, 12.0F};
+                        }
+                        else if (col == 4 || col == 5)
+                        {
+                            l.texture.maskFlags = 1;
+                            l.texture.maskTextureIndex = uiTextures().alphaMask;
+                            l.texture.maskSamplerIndex = sampler;
+                            l.texture.maskUv.scale = col == 4
+                                                         ? glm::vec2{1.0F, 1.0F}
+                                                         : glm::vec2{2.0F, 1.5F};
+                            l.texture.maskUv.offset = col == 4
+                                                          ? glm::vec2{0.0F, 0.0F}
+                                                          : glm::vec2{0.25F, 0.10F};
+                        }
+                        else if (col >= 6 && col <= 8)
+                        {
+                            static const float lod_values[3] = {0.0F, 3.0F, 8.0F};
+                            l.texture.lodMode = 1;
+                            l.texture.lod = lod_values[col - 6];
+                        }
+                        else if (col == 9)
+                        {
+                            l.texture.uvTransform.scale = {8.0F, 6.0F};
+                            l.texture.uvTransform.offset = {0.12F, 0.34F};
+                        }
+                        ctx.cmdBuilder->addInsteance(shader_instance::assemble(l));
+                    }
+
+                    // GLYPH row (row 2): field branches and extreme glyph inputs.
+                    //   mode: real atlas modes for EN/CJK/MSDF/emoji, plus FONT_NONE (7);
+                    //   flags: bit1=is-glyph always; bit0=modulate on/off;
+                    //   px_range: real atlas value plus 0 (max(...,1.0) fallback);
+                    //   opacity: 1 plus 0.35; tint: white/colored.
+                    {
+                        const auto &lines = uiUnicodeLines();
+                        const text_line ascii = ascii_line("TexQuad");
+                        text_line emoji_line;
+                        for (const auto &g : lines[3].glyphs)
+                            if (g.shaderFont == 6)
+                                emoji_line.glyphs.push_back(g);
+                        const glm::vec4 white{1.0F, 1.0F, 1.0F, 1.0F};
+                        draw_glyph_line(lines[0], row_rect(2, 0), white, 1.0F);
+                        draw_glyph_line(lines[1], row_rect(2, 1), palette[3],
+                                        1.0F);
+                        draw_glyph_line(lines[2], row_rect(2, 2), palette[1],
+                                        1.0F, -1, 2);
+                        draw_glyph_line(lines[2], row_rect(2, 3), palette[1],
+                                        1.0F);
+                        draw_glyph_line(lines[3], row_rect(2, 4), palette[1],
+                                        1.0F);
+                        draw_glyph_line(lines[3], row_rect(2, 5), palette[1],
+                                        1.0F, -1, 2);
+                        draw_glyph_line(emoji_line, row_rect(2, 6), white,
+                                        1.0F, 7, 3);
+                        draw_glyph_line(lines[0], row_rect(2, 7), white, 1.0F,
+                                        -1, -1, 0.0F);
+                        draw_glyph_line(lines[1], row_rect(2, 8), white, 0.35F);
+                        draw_glyph_line(ascii, row_rect(2, 9), palette[4],
+                                        1.0F);
+                    }
+
+                    // GEOMETRY row (row 3): px_size aspect + rounded-rect mask;
+                    // edge softness includes clamp-to-0.75 cases, radius includes
+                    // > half-size clamp cases.
+                    {
+                        static const float aspects[10] = {
+                            1.0F, 1.0F, 1.4F, 0.65F, 1.8F,
+                            0.6F, 1.0F, 1.5F, 0.75F, 1.0F};
+                        static const float edges[10] = {
+                            0.0F, 0.1F, 0.5F, 0.75F, 1.0F,
+                            2.0F, 4.0F, 0.2F, 1.5F, 0.75F};
+                        static const float radii[10] = {
+                            0.0F, 0.1F, 0.2F, 0.3F, 0.4F,
+                            0.5F, 0.75F, 0.15F, 0.5F, 0.25F};
+                        for (int col = 0; col < cols; ++col)
+                        {
+                            auto l = base;
+                            const rect_ui r = aspect_rect(row_rect(3, col),
+                                                          aspects[col]);
+                            l.mvp.model = ui_dao::model_for(r, view);
+                            l.geometry.px_size = {r.w, r.h};
+                            l.geometry.shape = {
+                                std::min(r.w, r.h) * radii[col], edges[col]};
+                            l.style.color = {1.0F, 1.0F, 1.0F, 1.0F};
+                            l.style.opacity = 1.0F;
+                            ctx.cmdBuilder->addInsteance(
+                                shader_instance::assemble(l));
+                        }
+                    }
+
+                    for (int col = 0; col < cols; ++col) // STYLE (row 4)
+                    {
+                        auto l = base;
+                        l.mvp.model = fixed_model(4, col);
+                        l.style.color =
+                            blend(palette[col], glm::vec4{1.0F, 1.0F, 1.0F, 1.0F},
+                                  0.35F * wave(col * 0.8F));
+                        l.style.color.a = 0.35F + 0.65F * wave(col * 0.5F);
+                        l.style.opacity = 0.55F + 0.45F * wave(col * 0.7F);
+                        ctx.cmdBuilder->addInsteance(shader_instance::assemble(l));
+                    }
+                    break;
+                }
+                case 4: { // BlurQuadLayers
+                    shader_instance::BlurQuadLayers base{};
+                    base.geometry.px_size = {s, s};
+                    base.geometry.shape = {s * 0.18F, 1.0F};
+                    base.style.color = {1.0F, 1.0F, 1.0F, 1.0F};
+                    base.texture.textureIndex = checker;
+                    base.texture.samplerIndex = sampler;
+                    base.effect.radius = 4.0F;
+                    base.effect.taps = 4;
+
+                    for (int col = 0; col < cols; ++col) // MVP
+                    {
+                        auto l = base;
+                        l.mvp.model = mvp_model(col, row_rect(0, col));
+                        ctx.cmdBuilder->addInsteance(shader_instance::assemble(l));
+                    }
+                    for (int col = 0; col < cols; ++col) // Geometry
+                    {
+                        auto l = base;
+                        l.mvp.model = fixed_model(1, col);
+                        l.geometry.shape = {s * radius_ratio[col], 1.0F};
+                        ctx.cmdBuilder->addInsteance(shader_instance::assemble(l));
+                    }
+                    for (int col = 0; col < cols; ++col) // Style
+                    {
+                        auto l = base;
+                        l.mvp.model = fixed_model(2, col);
+                        l.style.color =
+                            blend(palette[col], glm::vec4{1.0F, 1.0F, 1.0F, 1.0F},
+                                  wave(col * 0.8F));
+                        l.style.color.a = 0.35F + 0.65F * wave(col * 0.5F);
+                        ctx.cmdBuilder->addInsteance(shader_instance::assemble(l));
+                    }
+                    for (int col = 0; col < cols; ++col) // Texture
+                    {
+                        auto l = base;
+                        l.mvp.model = fixed_model(3, col);
+                        l.texture.textureIndex =
+                            (col % 2) ? uiTextures().photo : checker;
+                        l.texture.uvTransform.scale = {uv_scale[col],
+                                                       uv_scale[col]};
+                        l.texture.uvTransform.offset = {
+                            0.14F * col + 0.10F * std::sin(t * 1.3F + col),
+                            0.10F * std::sin(t * 1.6F + col * 0.5F)};
+                        ctx.cmdBuilder->addInsteance(shader_instance::assemble(l));
+                    }
+                    for (int col = 0; col < cols; ++col) // Effect
+                    {
+                        auto l = base;
+                        l.mvp.model = fixed_model(4, col);
+                        // taps max 6; radius 0/negative hit max(radius, 0),
+                        // while larger values make the 13x13 tap footprint
+                        // meaningful.
+                        static const std::uint32_t blur_taps[10] = {
+                            1, 2, 3, 4, 5, 6, 6, 1, 6, 3};
+                        l.effect.taps = blur_taps[col];
+                        l.effect.radius =
+                            col == 0 ? 0.0F
+                            : col == 1 ? -4.0F
+                            : col == 7 ? 0.25F
+                                       : 2.0F + 3.0F * col;
+                        ctx.cmdBuilder->addInsteance(shader_instance::assemble(l));
+                    }
+                    break;
+                }
+                case 5: { // ColorMatrixLayers
+                    shader_instance::ColorMatrixLayers base{};
+                    base.geometry.px_size = {s, s};
+                    base.geometry.shape = {s * 0.18F, 1.0F};
+                    base.style.color = {1.0F, 1.0F, 1.0F, 1.0F};
+                    base.style.opacity = 1.0F;
+                    base.texture.textureIndex = checker;
+                    base.texture.samplerIndex = sampler;
+
+                    for (int col = 0; col < cols; ++col) // MVP
+                    {
+                        auto l = base;
+                        l.mvp.model = mvp_model(col, row_rect(0, col));
+                        ctx.cmdBuilder->addInsteance(shader_instance::assemble(l));
+                    }
+                    for (int col = 0; col < cols; ++col) // Geometry
+                    {
+                        auto l = base;
+                        l.mvp.model = fixed_model(1, col);
+                        l.geometry.shape = {s * radius_ratio[col], 1.0F};
+                        ctx.cmdBuilder->addInsteance(shader_instance::assemble(l));
+                    }
+                    for (int col = 0; col < cols; ++col) // Style
+                    {
+                        auto l = base;
+                        l.mvp.model = fixed_model(2, col);
+                        glm::vec4 offset{0.0F};
+                        const glm::vec4 gray{0.2126F, 0.7152F, 0.0722F, 0.0F};
+                        switch (col)
+                        {
+                        case 0:
+                            set_rows(l.style.matrix, {1, 0, 0, 0},
+                                     {0, 1, 0, 0}, {0, 0, 1, 0});
+                            break;
+                        case 1:
+                            set_rows(l.style.matrix, gray, gray, gray);
+                            break;
+                        case 2:
+                            set_rows(l.style.matrix,
+                                     {0.393F, 0.769F, 0.189F, 0.0F},
+                                     {0.349F, 0.686F, 0.168F, 0.0F},
+                                     {0.272F, 0.534F, 0.131F, 0.0F});
+                            break;
+                        case 3:
+                            set_rows(l.style.matrix, {-1, 0, 0, 0},
+                                     {0, -1, 0, 0}, {0, 0, -1, 0});
+                            offset = {1.0F, 1.0F, 1.0F, 0.0F};
+                            break;
+                        case 4:
+                            set_rows(l.style.matrix, {1.4F, 0, 0, 0},
+                                     {0, 1.4F, 0, 0}, {0, 0, 1.4F, 0});
+                            offset = {-0.2F, -0.2F, -0.2F, 0.0F};
+                            break;
+                        case 5:
+                            set_rows(l.style.matrix, {1.6F, 0, 0, 0},
+                                     {0, 1.6F, 0, 0}, {0, 0, 1.6F, 0});
+                            offset = {-0.3F, -0.3F, -0.3F, 0.0F};
+                            break;
+                        case 6:
+                            set_rows(l.style.matrix, {1.2F, 0, 0, 0},
+                                     {0, 0.3F, 0, 0}, {0, 0, 0.3F, 0});
+                            break;
+                        case 7:
+                            set_rows(l.style.matrix, {0.3F, 0, 0, 0},
+                                     {0, 1.2F, 0, 0}, {0, 0, 0.3F, 0});
+                            break;
+                        case 8:
+                            set_rows(l.style.matrix, {0.3F, 0, 0, 0},
+                                     {0, 0.3F, 0, 0}, {0, 0, 1.2F, 0});
+                            break;
+                        case 9:
+                            // Matrix fourth input is tex.a; use the alpha mask
+                            // texture so this path is actually exercised.
+                            set_rows(l.style.matrix, {0.0F, 0.0F, 0.0F, 1.0F},
+                                     {0.0F, 0.0F, 0.0F, 1.0F},
+                                     {0.0F, 0.0F, 0.0F, 1.0F});
+                            break;
+                        }
+                        l.style.offset = offset;
+                        if (col == 9)
+                            l.texture.textureIndex = uiTextures().alphaMask;
+                        l.style.opacity = 0.35F + 0.65F * wave(col * 0.6F);
+                        ctx.cmdBuilder->addInsteance(shader_instance::assemble(l));
+                    }
+                    for (int col = 0; col < cols; ++col) // Texture
+                    {
+                        auto l = base;
+                        l.mvp.model = fixed_model(3, col);
+                        l.texture.textureIndex =
+                            (col % 2) ? uiTextures().photo : checker;
+                        l.texture.uvTransform.scale = {uv_scale[col],
+                                                       uv_scale[col]};
+                        l.texture.uvTransform.offset = {
+                            0.14F * col + 0.10F * std::sin(t * 1.2F + col),
+                            0.10F * std::sin(t * 1.5F + col * 0.5F)};
+                        ctx.cmdBuilder->addInsteance(shader_instance::assemble(l));
+                    }
+                    break;
+                }
+                case 6: { // NoiseQuadLayers
+                    shader_instance::NoiseQuadLayers base{};
+                    base.geometry.px_size = {s, s};
+                    base.geometry.shape = {s * 0.18F, 1.0F};
+                    base.style.color_a = palette[1];
+                    base.style.color_b = palette[4];
+                    base.effect.frequency = 6.0F;
+                    base.effect.seed = 0.0F;
+                    base.effect.octaves = 4;
+                    base.effect.flags = 1;
+
+                    for (int col = 0; col < cols; ++col) // MVP
+                    {
+                        auto l = base;
+                        l.mvp.model = mvp_model(col, row_rect(0, col));
+                        ctx.cmdBuilder->addInsteance(shader_instance::assemble(l));
+                    }
+                    for (int col = 0; col < cols; ++col) // Geometry
+                    {
+                        auto l = base;
+                        l.mvp.model = fixed_model(1, col);
+                        l.geometry.shape = {s * radius_ratio[col], 1.0F};
+                        ctx.cmdBuilder->addInsteance(shader_instance::assemble(l));
+                    }
+                    for (int col = 0; col < cols; ++col) // Style
+                    {
+                        auto l = base;
+                        l.mvp.model = fixed_model(2, col);
+                        l.style.color_a =
+                            blend(palette[col], palette[(col + 2) % cols],
+                                  wave(col * 0.8F));
+                        l.style.color_b =
+                            blend(palette[(col + 4) % cols],
+                                  palette[(col + 1) % cols], wave(col * 0.5F));
+                        l.style.color_a.a = 0.35F + 0.65F * wave(col * 0.6F);
+                        l.style.color_b.a = 0.35F + 0.65F * wave(col * 0.6F + 1.0F);
+                        ctx.cmdBuilder->addInsteance(shader_instance::assemble(l));
+                    }
+                    for (int col = 0; col < cols; ++col) // Effect
+                    {
+                        auto l = base;
+                        l.mvp.model = fixed_model(3, col);
+                        l.effect.frequency =
+                            2.0F + 1.5F * col + 2.0F * wave(col * 0.7F);
+                        l.effect.seed = t * 0.2F + col * 1.7F;
+                        l.effect.octaves =
+                            static_cast<std::uint32_t>(1 + col % 6);
+                        l.effect.flags = static_cast<std::uint32_t>(col % 2);
+                        ctx.cmdBuilder->addInsteance(shader_instance::assemble(l));
+                    }
+                    break;
+                }
+                case 7: { // GradientQuadLayers
+                    shader_instance::GradientQuadLayers base{};
+                    base.geometry.px_size = {s, s};
+                    base.geometry.shape = {s * 0.18F, 1.0F};
+                    base.style.color = {1.0F, 1.0F, 1.0F, 1.0F};
+                    base.style.stop_count = 3;
+                    base.style.mode = 1;
+                    base.style.p0 = {s * 0.5F, s * 0.5F};
+                    base.style.p1 = {s * 0.35F, 0.0F};
+                    base.style.stop_color[0] = palette[4];
+                    base.style.stop_color[1] = palette[5];
+                    base.style.stop_color[2] = palette[0];
+                    base.style.stop_pos[0] = 0.0F;
+                    base.style.stop_pos[1] = 0.5F;
+                    base.style.stop_pos[2] = 1.0F;
+                    base.style.opacity = 1.0F;
+
+                    for (int col = 0; col < cols; ++col) // MVP
+                    {
+                        auto l = base;
+                        l.mvp.model = mvp_model(col, row_rect(0, col));
+                        ctx.cmdBuilder->addInsteance(shader_instance::assemble(l));
+                    }
+                    for (int col = 0; col < cols; ++col) // Geometry
+                    {
+                        auto l = base;
+                        l.mvp.model = fixed_model(1, col);
+                        l.geometry.shape = {s * radius_ratio[col], 1.0F};
+                        ctx.cmdBuilder->addInsteance(shader_instance::assemble(l));
+                    }
+                    for (int col = 0; col < cols; ++col) // Style
+                    {
+                        auto l = base;
+                        l.mvp.model = fixed_model(2, col);
+                        static const std::uint32_t gradient_modes[10] = {
+                            0, 1, 2, 3, 0, 1, 2, 3, 1, 2};
+                        static const std::uint32_t gradient_stop_counts[10] = {
+                            2, 3, 4, 5, 6, 7, 8, 3, 5, 8};
+                        const std::uint32_t mode = gradient_modes[col];
+                        const std::uint32_t stops = gradient_stop_counts[col];
+                        l.style.mode = mode;
+                        l.style.stop_count = stops;
+                        if (mode == 1)
+                        {
+                            l.style.p0 = {s * 0.5F, s * 0.5F};
+                            l.style.p1 = {s * 0.45F, 0.0F};
+                        }
+                        else if (mode == 2)
+                        {
+                            l.style.p0 = {s * 0.5F, s * 0.5F};
+                            l.style.p1 = {1.0F + static_cast<float>(col % 3),
+                                          0.0F};
+                        }
+                        else
+                        {
+                            l.style.p0 = {s * 0.12F, s * 0.12F};
+                            l.style.p1 = {s * 0.88F, s * 0.88F};
+                        }
+                        for (std::uint32_t i = 0; i < stops; ++i)
+                        {
+                            l.style.stop_color[i] =
+                                palette[(col + static_cast<int>(i) * 2) % cols];
+                            l.style.stop_pos[i] =
+                                static_cast<float>(i) /
+                                    static_cast<float>(stops - 1) +
+                                ((i > 0 && i + 1 < stops)
+                                     ? 0.02F * std::sin(t * 0.8F + i)
+                                     : 0.0F);
+                        }
+                        l.style.opacity = 0.35F + 0.65F * wave(col * 0.7F);
+                        ctx.cmdBuilder->addInsteance(shader_instance::assemble(l));
+                    }
+                    break;
+                }
+                case 8: { // FilterQuadLayers
+                    shader_instance::FilterQuadLayers base{};
+                    base.geometry.px_size = {s, s};
+                    base.geometry.shape = {s * 0.18F, 1.0F};
+                    base.style.color = {1.0F, 1.0F, 1.0F, 1.0F};
+                    base.texture.textureIndex = checker;
+                    base.texture.samplerIndex = sampler;
+                    base.effect.mode = 6;
+                    base.effect.radius = 1.0F;
+                    base.effect.params = {0.0F, 1.0F, 1.0F, 0.5F};
+                    base.effect.params2 = {1.0F / 256.0F, 1.0F / 256.0F,
+                                           0.0F, 0.0F};
+
+                    for (int col = 0; col < cols; ++col) // MVP
+                    {
+                        auto l = base;
+                        l.mvp.model = mvp_model(col, row_rect(0, col));
+                        ctx.cmdBuilder->addInsteance(shader_instance::assemble(l));
+                    }
+                    for (int col = 0; col < cols; ++col) // Geometry*
+                    {
+                        auto l = base;
+                        l.mvp.model = fixed_model(4, col);
+                        l.geometry.px_size = {s * (1.0F + 0.04F * col), s};
+                        l.geometry.shape = {s * radius_ratio[col], 1.0F};
+                        ctx.cmdBuilder->addInsteance(shader_instance::assemble(l));
+                    }
+                    for (int col = 0; col < cols; ++col) // Style
+                    {
+                        auto l = base;
+                        l.mvp.model = fixed_model(2, col);
+                        l.style.color =
+                            blend(palette[col], glm::vec4{1.0F, 1.0F, 1.0F, 1.0F},
+                                  wave(col * 0.8F));
+                        l.style.color.a = 0.35F + 0.65F * wave(col * 0.5F);
+
+                        ctx.cmdBuilder->addInsteance(shader_instance::assemble(l));
+                    }
+                    for (int col = 0; col < cols; ++col) // Texture
+                    {
+                        auto l = base;
+                        l.mvp.model = fixed_model(3, col);
+                        l.texture.textureIndex =
+                            (col % 2) ? uiTextures().photo : checker;
+                        l.texture.uvTransform.scale = {uv_scale[col],
+                                                       uv_scale[col]};
+                        l.texture.uvTransform.offset = {
+                            0.14F * col + 0.10F * std::sin(t * 1.3F + col),
+                            0.10F * std::sin(t * 1.6F + col * 0.5F)};
+                        ctx.cmdBuilder->addInsteance(shader_instance::assemble(l));
+                    }
+                    for (int col = 0; col < cols; ++col) // Effect
+                    {
+                        auto l = base;
+                        l.mvp.model = fixed_model(1, col);
+                        const std::uint32_t mode = filter_modes[col];
+                        l.effect.mode = mode;
+                        // dilate/erode radius is clamped to [1,2] by the shader;
+                        // radius 0.1 and 5.0 hit both ends. params/params2 hit
+                        // levels, threshold and texel-step extremes.
+                        l.effect.radius =
+                            col == 0 ? 0.1F
+                            : col == 1 ? 5.0F
+                            : mode == 7 ? 0.08F
+                                         : 1.0F;
+                        if (mode == 5)
+                            l.effect.params =
+                                col == 5
+                                    ? glm::vec4{0.10F, 0.90F, 2.2F, 0.5F}
+                                    : glm::vec4{0.40F, 0.60F, 0.3F, 0.5F};
+                        else if (mode == 6)
+                            l.effect.params = col == 6
+                                                  ? glm::vec4{0.0F, 1.0F, 1.0F, 0.8F}
+                                                  : glm::vec4{0.0F, 1.0F, 1.0F, 0.2F};
+                        else
+                            l.effect.params = {0.20F, 0.80F, 1.0F, 0.5F};
+                        l.effect.params2 =
+                            col == 4 ? glm::vec4{1.0F / 64.0F, 1.0F / 128.0F,
+                                                0.0F, 0.0F}
+                                     : glm::vec4{1.0F / 256.0F, 1.0F / 256.0F,
+                                                0.0F, 0.0F};
+                        if (mode == 7)
+                        {
+                            l.texture.texture2 = uiTextures().photo;
+                            l.texture.sampler2 = sampler;
+                        }
+                        ctx.cmdBuilder->addInsteance(shader_instance::assemble(l));
+                    }
+                    break;
+                }
+                case 9: { // MeshQuadLayers
+                    shader_instance::MeshQuadLayers base{};
+                    base.geometry.px_size = {s, s};
+                    base.geometry.shape = {s * 0.18F, 1.0F};
+                    base.style.color = {1.0F, 1.0F, 1.0F, 1.0F};
+                    base.texture.textureIndex = checker;
+                    base.texture.samplerIndex = sampler;
+                    base.effect.flags = 0;
+                    base.effect.specular = 0.0F;
+                    base.effect.params = {0.0F, 0.0F, 0.0F, 0.0F};
+                    const auto mesh_model = [&](int col, const rect_ui &cell,
+                                                bool use_mvp) {
+                        const float scale =
+                            use_mvp
+                                ? mvp_scale[col] +
+                                      0.06F * std::sin(t * 1.4F + col * 0.7F)
+                                : 1.0F;
+                        const float size = s * scale;
+                        const float dx =
+                            use_mvp ? std::sin(t * 1.1F + col * 0.7F) *
+                                          (cell.w - s) * 0.15F
+                                    : 0.0F;
+                        const float dy =
+                            use_mvp ? std::cos(t * 0.9F + col * 0.5F) *
+                                          (cell.h - s) * 0.10F
+                                    : 0.0F;
+                        const rect_ui r{cell.x + (cell.w - size) * 0.5F + dx,
+                                        cell.y + (cell.h - size) * 0.5F + dy,
+                                        size, size};
+                        const glm::vec2 c = ui_dao::ndc_center(r, view);
+                        const glm::vec2 ndc = ui_dao::ndc_size(r, view);
+                        const float zscale = std::min(ndc.x, ndc.y);
+                        const float angle_y =
+                            (use_mvp ? 0.85F : 0.55F) *
+                            std::sin(t * 0.6F + col * 0.8F);
+                        const float angle_x =
+                            (use_mvp ? 0.55F : 0.35F) *
+                            std::cos(t * 0.5F + col * 0.6F);
+                        return glm::translate(glm::mat4(1.0F),
+                                              glm::vec3(c, 0.0F)) *
+                               glm::rotate(glm::mat4(1.0F), angle_y,
+                                           glm::vec3(0.0F, 1.0F, 0.0F)) *
+                               glm::rotate(glm::mat4(1.0F), angle_x,
+                                           glm::vec3(1.0F, 0.0F, 0.0F)) *
+                               glm::scale(glm::mat4(1.0F),
+                                          glm::vec3(ndc.x, ndc.y, zscale));
+                    };
+                    const auto add_mesh = [&](const shader_instance::MeshQuadLayers &l,
+                                              int col) {
+                        ctx.cmdBuilder->setMesh(
+                            (col % 2) ? uiMeshes().cube : uiMeshes().sphere);
+                        ctx.cmdBuilder->addInsteance(
+                            shader_instance::assemble(l));
+                    };
+
+                    for (int col = 0; col < cols; ++col) // MVP
+                    {
+                        auto l = base;
+                        l.mvp.model = mesh_model(col, row_rect(0, col), true);
+                        add_mesh(l, col);
+                    }
+                    for (int col = 0; col < cols; ++col) // Geometry*
+                    {
+                        auto l = base;
+                        // Negative test: keep orientation and mesh identical
+                        // for all ten cells; only the fields the Mesh shader
+                        // does NOT read vary. The row must stay visually
+                        // identical if Geometry is truly dead.
+                        l.mvp.model = mesh_model(0, row_rect(4, col), false);
+                        l.geometry.px_size = {s * (1.0F + 0.04F * col), s};
+                        l.geometry.shape = {s * radius_ratio[col], 1.0F};
+                        ctx.cmdBuilder->setMesh(uiMeshes().sphere);
+                        ctx.cmdBuilder->addInsteance(
+                            shader_instance::assemble(l));
+                    }
+                    for (int col = 0; col < cols; ++col) // Style
+                    {
+                        auto l = base;
+                        l.mvp.model = mesh_model(col, row_rect(2, col), false);
+                        l.style.color =
+                            blend(palette[col], glm::vec4{1.0F, 1.0F, 1.0F, 1.0F},
+                                  wave(col * 0.8F));
+                        l.style.color.a = 0.35F + 0.65F * wave(col * 0.5F);
+                        add_mesh(l, col);
+                    }
+                    for (int col = 0; col < cols; ++col) // Texture
+                    {
+                        auto l = base;
+                        l.mvp.model = mesh_model(col, row_rect(3, col), false);
+                        l.texture.textureIndex =
+                            (col % 2) ? uiTextures().photo : checker;
+                        l.texture.uvTransform.scale = {uv_scale[col],
+                                                       uv_scale[col]};
+                        l.texture.uvTransform.offset = {
+                            0.14F * col + 0.10F * std::sin(t * 1.3F + col),
+                            0.10F * std::sin(t * 1.6F + col * 0.5F)};
+                        add_mesh(l, col);
+                    }
+                    for (int col = 0; col < cols; ++col) // Effect
+                    {
+                        auto l = base;
+                        l.mvp.model = mesh_model(col, row_rect(1, col), false);
+                        l.effect.flags = mesh_flags[col];
+                        l.effect.specular = mesh_specular[col];
+                        l.effect.params = {0.1F * col, 0.0F, 0.0F, 0.0F};
+                        add_mesh(l, col);
+                    }
+                    ctx.cmdBuilder->setMesh(kQuadMesh);
+                    break;
+                }
+                }
             }),
             method<"tick">([](auto &&self, ui_new::ScreenWidget *screen,
                               ui_new::Widget *owner, render_context &ctx) {
@@ -15635,9 +18107,9 @@ namespace table_ui
         auto row = ui_new::Row("tables");
         row.mainAxisSize(ui_new::MainAxisSize::max);
         row.crossAxisAlignment(ui_new::CrossAxisAlignment::stretch);
-        row.addChild(ui_new::Expanded("left").flex(14).child(
+        row.addChild(ui_new::Expanded("left").flex(2).child(
             ui_new::Container("panel0").renderObject(makeTableRenderObject())));
-        row.addChild(ui_new::Expanded("right").flex(11).child(
+        row.addChild(ui_new::Expanded("right").flex(23).child(
             ui_new::Container("panel1").renderObject(makeTableRenderObject2())));
         return ui_new::ScreenWidget{ui_new::Size{WIDTH, HEIGHT},
                                     static_cast<std::unique_ptr<ui_new::Widget>>(row)};
@@ -15649,7 +18121,7 @@ int main(int argc, char **argv)
 try
 {
     if (argc > 1 && std::string_view{argv[1]} == "--selftest")
-        return table_ui::selftest();
+        return table_ui::selftest() + shader_instance::selftest();
 
 #ifdef VERT_SHADER_PATH
     std::cout << "VERT_SHADER_PATH: " << VERT_SHADER_PATH << '\n';
