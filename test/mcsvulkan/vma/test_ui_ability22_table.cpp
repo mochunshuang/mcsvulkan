@@ -1,4 +1,4 @@
-﻿#include <any>
+#include <any>
 #include <array>
 #include <algorithm>
 #include <bit>
@@ -16405,11 +16405,7421 @@ namespace table_ui
 
 } // namespace table_ui
 
+// Self-test for the layer/span data model using the real shader_instance layers.
+// Known inputs:
+//   * table layout + cell[row, column]
+//   * layer array [cell][height] of real ShapeLayers/TexQuadLayers/PathStrokeLayers
+//   * spans over flattened cell indices with multiple partial geometry/texture/
+//     style/effect setters (CSS-like: a setter only claims its own fields)
+// Output under test: explicit boundary metadata, equal-stack merge, active height.
+// Then simulates makeTableRenderObject2's two-column card table: layout + raw
+// matrix + style/draw injection -> layer set -> fixed batch order through
+// command::record_builder. Stops before vkCmd replay / GPU device creation.
+static int layer_span_selftest()
+{
+    int fails = 0;
+    const auto check = [&](std::string_view what, bool ok) {
+        std::println("  {} {}", ok ? "PASS" : "FAIL", what);
+        if (!ok)
+            ++fails;
+    };
+
+    struct cell_rect
+    {
+        float x{};
+        float y{};
+        float w{};
+        float h{};
+        bool operator==(const cell_rect &) const noexcept = default;
+    };
+
+    struct grid_layout
+    {
+        int rows{};
+        int cols{};
+        float cell_w{};
+        float cell_h{};
+        float gap{};
+
+        [[nodiscard]] cell_rect cell(int row, int col) const noexcept
+        {
+            return {static_cast<float>(col) * (cell_w + gap),
+                    static_cast<float>(row) * (cell_h + gap), cell_w, cell_h};
+        }
+    };
+
+    constexpr std::size_t kRows = 3;
+    constexpr std::size_t kCols = 2;
+    constexpr std::size_t kCells = kRows * kCols;
+    constexpr std::size_t kHeights = 3;
+    const grid_layout layout{static_cast<int>(kRows), static_cast<int>(kCols),
+                             100.0F, 40.0F, 4.0F};
+
+    using shape_layer = shader_instance::ShapeLayers;
+    using tex_layer = shader_instance::TexQuadLayers;
+    using path_layer = shader_instance::PathStrokeLayers;
+    using layer_variant = std::variant<shape_layer, tex_layer, path_layer>;
+    using layer_stack = std::array<std::optional<layer_variant>, kHeights>;
+    using layer_array = std::array<layer_stack, kCells>;
+    layer_array cells{};
+
+    check("layout: cell[row,column] is the built-in rect",
+          layout.cell(0, 0) == cell_rect{0.0F, 0.0F, 100.0F, 40.0F} &&
+              layout.cell(2, 1) == cell_rect{104.0F, 88.0F, 100.0F, 40.0F});
+
+    const glm::vec4 fill_base{0.18F, 0.22F, 0.30F, 1.0F};
+    const glm::vec4 fill_override{0.55F, 0.80F, 0.95F, 1.0F};
+    const glm::vec4 border_base{1.0F, 1.0F, 1.0F, 0.08F};
+    const glm::vec4 border_override{1.0F, 1.0F, 1.0F, 0.25F};
+
+    shape_layer shape_base{};
+    shape_base.geometry.radii_px = {4.0F, 4.0F, 4.0F, 4.0F};
+    shape_base.geometry.border_px = 1.0F;
+    for (auto &color : shape_base.style.colors)
+        color = fill_base;
+    shape_base.style.border_color = border_base;
+    shape_base.effect.effects = shader_data::FX_FILL;
+
+    for (std::size_t cell = 0; cell < kCells; ++cell)
+    {
+        const cell_rect slot =
+            layout.cell(static_cast<int>(cell / kCols),
+                        static_cast<int>(cell % kCols));
+        shape_layer layer = shape_base;
+        layer.geometry.px_size = {slot.w, slot.h}; // built-in cell size
+        cells[cell][0] = layer_variant{layer};
+    }
+
+    tex_layer tex_base{};
+    tex_base.geometry.px_size = {32.0F, 32.0F};
+    tex_base.geometry.shape = {6.0F, 1.0F};
+    tex_base.style.color = {1.0F, 1.0F, 1.0F, 1.0F};
+    tex_base.texture.textureIndex = 7;
+    tex_base.texture.samplerIndex = 3;
+    tex_base.glyph.glyph_mode = 1;
+    tex_base.glyph.px_range = 4.0F;
+    tex_base.glyph.glyph_flags = 2U;
+
+    path_layer path_base{};
+    path_base.geometry.px_size = {80.0F, 20.0F};
+    path_base.geometry.width = 1.5F;
+    path_base.geometry.point_count = 2;
+    path_base.geometry.points[0] = {0.0F, 0.5F};
+    path_base.geometry.points[1] = {1.0F, 0.5F};
+    path_base.style.color = {0.75F, 0.85F, 1.0F, 1.0F};
+    path_base.style.color_b = path_base.style.color;
+    path_base.effect.aa_width = 1.0F;
+
+    std::vector<std::size_t> raw_boundaries{0, kCells};
+    const auto mark_span = [&](std::size_t begin, std::size_t end) {
+        raw_boundaries.push_back(begin);
+        raw_boundaries.push_back(end);
+    };
+    const auto activate = [&](std::size_t height, std::size_t begin,
+                              std::size_t end, const layer_variant &value) {
+        mark_span(begin, end);
+        for (std::size_t cell = begin; cell < end; ++cell)
+            cells[cell][height] = value;
+    };
+
+    mark_span(0, kCells);
+    activate(1, 1, kCells, layer_variant{tex_base});
+    activate(2, 2, 4, layer_variant{path_base});
+
+    // Each setter only claims its own fields; unset fields stay as the base layer.
+    const auto set_shape_style = [&](layer_variant &value) {
+        auto *layer = std::get_if<shape_layer>(&value);
+        if (layer == nullptr)
+            return;
+        for (auto &color : layer->style.colors)
+            color = fill_override;
+        layer->style.border_color = border_override;
+    };
+    const auto set_shape_geometry = [](layer_variant &value) {
+        auto *layer = std::get_if<shape_layer>(&value);
+        if (layer == nullptr)
+            return;
+        layer->geometry.radii_px = {10.0F, 10.0F, 10.0F, 10.0F};
+        layer->geometry.border_px = 2.0F;
+    };
+    const auto set_shape_effect = [](layer_variant &value) {
+        auto *layer = std::get_if<shape_layer>(&value);
+        if (layer == nullptr)
+            return;
+        layer->effect.effects |= shader_data::FX_BORDER | shader_data::FX_SHADOW;
+        layer->effect.blur_px = 8.0F;
+        layer->effect.spread = 0.95F;
+        layer->style.shadow_color = {0.0F, 0.0F, 0.0F, 0.4F};
+    };
+    const auto set_tex_geometry = [](layer_variant &value) {
+        auto *layer = std::get_if<tex_layer>(&value);
+        if (layer == nullptr)
+            return;
+        layer->geometry.shape = {12.0F, 2.0F};
+    };
+    const auto set_tex_texture = [](layer_variant &value) {
+        auto *layer = std::get_if<tex_layer>(&value);
+        if (layer == nullptr)
+            return;
+        layer->texture.textureIndex = 9;
+        layer->texture.samplerIndex = 4;
+        layer->texture.uvTransform.scale = {0.5F, 0.5F};
+        layer->texture.uvTransform.offset = {0.25F, 0.25F};
+    };
+    const auto set_tex_style = [](layer_variant &value) {
+        auto *layer = std::get_if<tex_layer>(&value);
+        if (layer == nullptr)
+            return;
+        layer->style.color = {0.8F, 0.9F, 1.0F, 1.0F};
+        layer->style.opacity = 0.5F;
+    };
+    const auto set_path_geometry = [](layer_variant &value) {
+        auto *layer = std::get_if<path_layer>(&value);
+        if (layer == nullptr)
+            return;
+        layer->geometry.width = 3.0F;
+        layer->geometry.point_count = 3;
+        layer->geometry.points[0] = {0.1F, 0.5F};
+        layer->geometry.points[1] = {0.5F, 0.2F};
+        layer->geometry.points[2] = {0.9F, 0.5F};
+    };
+    const auto set_path_style = [](layer_variant &value) {
+        auto *layer = std::get_if<path_layer>(&value);
+        if (layer == nullptr)
+            return;
+        layer->style.color = {0.9F, 0.5F, 0.2F, 1.0F};
+        layer->style.color_b = layer->style.color;
+    };
+    const auto set_path_effect = [](layer_variant &value) {
+        auto *layer = std::get_if<path_layer>(&value);
+        if (layer == nullptr)
+            return;
+        layer->effect.aa_width = 0.5F;
+    };
+
+    const auto for_span = [&](std::size_t height, std::size_t begin,
+                              std::size_t end, auto &&setter) {
+        mark_span(begin, end);
+        for (std::size_t cell = begin; cell < end; ++cell)
+            if (cells[cell][height].has_value())
+                setter(*cells[cell][height]);
+    };
+
+    for_span(0, 1, kCells, set_shape_style);
+    for_span(0, 2, 4, set_shape_geometry);
+    for_span(0, 3, kCells, set_shape_effect);
+    for_span(1, 1, 4, set_tex_geometry);
+    for_span(1, 2, 5, set_tex_texture);
+    for_span(1, 5, kCells, set_tex_texture);
+    for_span(1, 3, kCells, set_tex_style);
+    for_span(2, 2, 4, set_path_geometry);
+    for_span(2, 2, 4, set_path_style);
+    for_span(2, 2, 4, set_path_effect);
+
+    std::sort(raw_boundaries.begin(), raw_boundaries.end());
+    raw_boundaries.erase(
+        std::unique(raw_boundaries.begin(), raw_boundaries.end()),
+        raw_boundaries.end());
+    check("input: explicit span boundaries",
+          raw_boundaries == std::vector<std::size_t>{0, 1, 2, 3, 4, 5, 6});
+
+    const auto shape_of = [&](std::size_t cell) -> const shape_layer & {
+        return std::get<shape_layer>(*cells[cell][0]);
+    };
+    const auto tex_of = [&](std::size_t cell) -> const tex_layer & {
+        return std::get<tex_layer>(*cells[cell][1]);
+    };
+    const auto path_of = [&](std::size_t cell) -> const path_layer & {
+        return std::get<path_layer>(*cells[cell][2]);
+    };
+
+    const auto shape2 = shader_instance::assemble(shape_of(2));
+    const auto shape3 = shader_instance::assemble(shape_of(3));
+    const auto shape4 = shader_instance::assemble(shape_of(4));
+    check("set: shape style and geometry coexist",
+          shape2.colors[0] == fill_override &&
+              shape2.border_color == border_override &&
+              shape2.radii_px == glm::vec4{10.0F, 10.0F, 10.0F, 10.0F} &&
+              shape2.border_px == 2.0F &&
+              shape2.effects == shader_data::FX_FILL);
+    check("set: effect setter preserves style and geometry",
+          shape3.effects == (shader_data::FX_FILL | shader_data::FX_BORDER |
+                             shader_data::FX_SHADOW) &&
+              shape3.blur_px == 8.0F &&
+              shape3.colors[0] == fill_override &&
+              shape3.radii_px == glm::vec4{10.0F, 10.0F, 10.0F, 10.0F});
+    check("set: style/effect do not clear base geometry",
+          shape4.radii_px == glm::vec4{4.0F, 4.0F, 4.0F, 4.0F} &&
+              shape4.border_px == 1.0F &&
+              shape4.colors[0] == fill_override &&
+              shape4.effects == (shader_data::FX_FILL | shader_data::FX_BORDER |
+                                 shader_data::FX_SHADOW));
+
+    const auto tex1 = shader_instance::assemble(tex_of(1));
+    const auto tex3 = shader_instance::assemble(tex_of(3));
+    const auto tex4 = shader_instance::assemble(tex_of(4));
+    check("set: tex geometry setter preserves base texture",
+          tex1.shape == glm::vec2{12.0F, 2.0F} &&
+              tex1.textureIndex == 7 && tex1.opacity == 1.0F);
+    check("set: tex geometry/texture/style/glyph coexist",
+          tex3.shape == glm::vec2{12.0F, 2.0F} &&
+              tex3.textureIndex == 9 && tex3.samplerIndex == 4 &&
+              tex3.uvTransform.scale == glm::vec2{0.5F, 0.5F} &&
+              tex3.opacity == 0.5F && tex3.glyph_mode == 1 &&
+              tex3.px_range == 4.0F && tex3.glyph_flags == 2U);
+    check("set: tex texture/style preserve base geometry",
+          tex4.shape == glm::vec2{6.0F, 1.0F} &&
+              tex4.textureIndex == 9 && tex4.opacity == 0.5F);
+
+    const auto path2 = shader_instance::assemble(path_of(2));
+    check("set: path geometry/style/effect coexist",
+          path2.width == 3.0F && path2.point_count == 3 &&
+              path2.aa_width == 0.5F &&
+              path2.color == glm::vec4{0.9F, 0.5F, 0.2F, 1.0F} &&
+              path2.points[2] == glm::vec2{0.9F, 0.5F});
+
+    check("geometry: built-in cell size feeds the shape layer",
+          shape4.px_size == glm::vec2{100.0F, 40.0F});
+    check("geometry: cell slots stay distinct after merge candidate",
+          !(layout.cell(2, 0) == layout.cell(2, 1)) &&
+              layout.cell(2, 0).x == 0.0F && layout.cell(2, 1).x == 104.0F);
+
+    std::array<int, kCells> active_counts{};
+    std::array<int, kCells> top_heights{};
+    top_heights.fill(-1);
+    std::size_t layer_count = 0;
+    for (std::size_t cell = 0; cell < kCells; ++cell)
+        for (std::size_t height = 0; height < kHeights; ++height)
+            if (cells[cell][height].has_value())
+            {
+                ++active_counts[cell];
+                top_heights[cell] = static_cast<int>(height);
+                ++layer_count;
+            }
+    check("usage: active heights per cell",
+          active_counts == std::array<int, kCells>{1, 2, 3, 3, 2, 2});
+    check("usage: top height per cell",
+          top_heights == std::array<int, kCells>{0, 1, 2, 2, 1, 1});
+    check("layer array: 6 shape + 5 tex + 2 path", layer_count == 13);
+
+    const auto same_uv = [](const UvTransform &a, const UvTransform &b) {
+        return a.scale == b.scale && a.offset == b.offset;
+    };
+    const auto same_shape = [](const shape_layer &a, const shape_layer &b) {
+        if (a.geometry.px_size != b.geometry.px_size ||
+            a.geometry.radii_px != b.geometry.radii_px ||
+            a.geometry.border_px != b.geometry.border_px ||
+            a.geometry.border_soft_px != b.geometry.border_soft_px ||
+            a.geometry.arc != b.geometry.arc)
+            return false;
+        for (std::size_t i = 0; i < 4; ++i)
+            if (a.style.colors[i] != b.style.colors[i])
+                return false;
+        return a.style.border_color == b.style.border_color &&
+               a.style.shadow_color == b.style.shadow_color &&
+               a.style.gradient == b.style.gradient &&
+               a.effect.effects == b.effect.effects &&
+               a.effect.shadow_offset_px == b.effect.shadow_offset_px &&
+               a.effect.blur_px == b.effect.blur_px &&
+               a.effect.spread == b.effect.spread &&
+               a.effect.maskParams == b.effect.maskParams &&
+               a.effect.maskFlags == b.effect.maskFlags;
+    };
+    const auto same_tex = [&](const tex_layer &a, const tex_layer &b) {
+        return a.geometry.px_size == b.geometry.px_size &&
+               a.geometry.shape == b.geometry.shape &&
+               a.style.color == b.style.color &&
+               a.style.opacity == b.style.opacity &&
+               same_uv(a.texture.uvTransform, b.texture.uvTransform) &&
+               a.texture.textureIndex == b.texture.textureIndex &&
+               a.texture.samplerIndex == b.texture.samplerIndex &&
+               same_uv(a.texture.maskUv, b.texture.maskUv) &&
+               a.texture.maskTextureIndex == b.texture.maskTextureIndex &&
+               a.texture.maskSamplerIndex == b.texture.maskSamplerIndex &&
+               a.texture.maskFlags == b.texture.maskFlags &&
+               a.texture.lod == b.texture.lod &&
+               a.texture.lodMode == b.texture.lodMode &&
+               a.texture.src_size == b.texture.src_size &&
+               a.texture.border == b.texture.border &&
+               a.glyph.glyph_mode == b.glyph.glyph_mode &&
+               a.glyph.px_range == b.glyph.px_range &&
+               a.glyph.glyph_flags == b.glyph.glyph_flags;
+    };
+    const auto same_path = [](const path_layer &a, const path_layer &b) {
+        if (a.geometry.px_size != b.geometry.px_size ||
+            a.geometry.width != b.geometry.width ||
+            a.geometry.point_count != b.geometry.point_count ||
+            a.geometry.cap != b.geometry.cap ||
+            a.geometry.dash != b.geometry.dash ||
+            a.geometry.curve_count != b.geometry.curve_count ||
+            a.style.color != b.style.color ||
+            a.style.color_b != b.style.color_b ||
+            a.effect.aa_width != b.effect.aa_width)
+            return false;
+        for (std::size_t i = 0; i < shader_data::PATH_MAX_POINTS; ++i)
+            if (a.geometry.points[i] != b.geometry.points[i])
+                return false;
+        for (std::size_t i = 0; i < 16; ++i)
+            if (a.geometry.curve[i] != b.geometry.curve[i])
+                return false;
+        return true;
+    };
+    const auto same_layer = [&](const layer_variant &a,
+                                const layer_variant &b) {
+        if (a.index() != b.index())
+            return false;
+        if (const auto *sa = std::get_if<shape_layer>(&a))
+            return same_shape(*sa, std::get<shape_layer>(b));
+        if (const auto *ta = std::get_if<tex_layer>(&a))
+            return same_tex(*ta, std::get<tex_layer>(b));
+        return same_path(std::get<path_layer>(a), std::get<path_layer>(b));
+    };
+    const auto same_stack = [&](const layer_stack &a, const layer_stack &b) {
+        for (std::size_t height = 0; height < kHeights; ++height)
+        {
+            if (a[height].has_value() != b[height].has_value())
+                return false;
+            if (a[height].has_value() && !same_layer(*a[height], *b[height]))
+                return false;
+        }
+        return true;
+    };
+
+    bool interval_constant = true;
+    for (std::size_t i = 0; i + 1 < raw_boundaries.size(); ++i)
+    {
+        const std::size_t begin = raw_boundaries[i];
+        const std::size_t end = raw_boundaries[i + 1];
+        for (std::size_t cell = begin + 1; cell < end; ++cell)
+            interval_constant =
+                interval_constant && same_stack(cells[begin], cells[cell]);
+    }
+    check("span: every boundary interval has one constant layer stack",
+          interval_constant);
+    check("merge: cells 4 and 5 share the real layer stack",
+          same_stack(cells[4], cells[5]));
+
+    struct span_run
+    {
+        std::size_t begin{};
+        std::size_t end{};
+        int min_active{};
+        int max_active{};
+        int top_height{};
+    };
+    std::vector<span_run> runs;
+    std::size_t raw_segments = 0;
+    for (std::size_t i = 0; i + 1 < raw_boundaries.size(); ++i)
+    {
+        const std::size_t begin = raw_boundaries[i];
+        const std::size_t end = raw_boundaries[i + 1];
+        if (begin == end)
+            continue;
+        ++raw_segments;
+        span_run segment{};
+        segment.begin = begin;
+        segment.end = end;
+        segment.min_active = active_counts[begin];
+        segment.max_active = active_counts[begin];
+        segment.top_height = top_heights[begin];
+        for (std::size_t cell = begin + 1; cell < end; ++cell)
+        {
+            segment.min_active =
+                std::min(segment.min_active, active_counts[cell]);
+            segment.max_active =
+                std::max(segment.max_active, active_counts[cell]);
+            segment.top_height =
+                std::max(segment.top_height, top_heights[cell]);
+        }
+
+        if (!runs.empty() &&
+            same_stack(cells[runs.back().begin], cells[begin]))
+        {
+            runs.back().end = end;
+            runs.back().min_active =
+                std::min(runs.back().min_active, segment.min_active);
+            runs.back().max_active =
+                std::max(runs.back().max_active, segment.max_active);
+            runs.back().top_height =
+                std::max(runs.back().top_height, segment.top_height);
+        }
+        else
+        {
+            runs.push_back(segment);
+        }
+    }
+
+    std::vector<std::size_t> merged_boundaries;
+    merged_boundaries.reserve(runs.size() + 1);
+    for (const span_run &run : runs)
+        merged_boundaries.push_back(run.begin);
+    merged_boundaries.push_back(kCells);
+
+    check("span: explicit boundaries split the cells", raw_segments == 6);
+    check("merge: adjacent equal stacks coalesce", runs.size() == 5);
+    check("merge: boundary 5 disappears",
+          std::find(raw_boundaries.begin(), raw_boundaries.end(), 5) !=
+                  raw_boundaries.end() &&
+              merged_boundaries ==
+                  std::vector<std::size_t>{0, 1, 2, 3, 4, 6});
+    check("merge: merged run keeps active-height metadata",
+          runs.size() == 5 && runs.back().begin == 4 &&
+              runs.back().end == 6 && runs.back().min_active == 2 &&
+              runs.back().max_active == 2 && runs.back().top_height == 1);
+
+    // ── Table render simulation: layout + raw matrix + style injection →
+    //    submitted layer set → fixed batch order → command::record_builder. ──
+    {
+        struct cell_data
+        {
+            std::string_view label;
+            int value{};
+            bool selected{};
+        };
+        struct column_style
+        {
+            glm::vec4 background{};
+            glm::vec4 border{};
+            glm::vec4 text{};
+            glm::vec4 accent{};
+        };
+        enum class phase : std::uint8_t
+        {
+            background,
+            text,
+            path
+        };
+        struct phase_span
+        {
+            phase role{};
+            std::size_t column{};
+            std::size_t begin_row{};
+            std::size_t end_row{};
+        };
+        struct submitted_layer
+        {
+            phase role{};
+            std::size_t row{};
+            std::size_t column{};
+            layer_variant layer{};
+        };
+
+        const grid_layout sim_layout{5, 2, 280.0F, 96.0F, 10.0F};
+        const std::array<std::array<cell_data, 2>, 5> matrix{{
+            {cell_data{"aurora-engine", 78, true},
+             cell_data{"CPU", 78, false}},
+            {cell_data{"borealis-x", 42, false},
+             cell_data{"GPU", 52, true}},
+            {cell_data{"cinder-io", 91, false},
+             cell_data{"IO", 31, false}},
+            {cell_data{"dusk-text", 26, false},
+             cell_data{"NET", 64, false}},
+            {cell_data{"ember-core", 63, false},
+             cell_data{"MEM", 88, false}},
+        }};
+        const std::array<column_style, 2> styles{{
+            {glm::vec4{0.105F, 0.130F, 0.175F, 1.0F},
+             glm::vec4{1.0F, 1.0F, 1.0F, 0.08F},
+             glm::vec4{0.95F, 0.97F, 1.0F, 1.0F},
+             glm::vec4{0.32F, 0.82F, 0.52F, 1.0F}},
+            {glm::vec4{0.078F, 0.092F, 0.125F, 1.0F},
+             glm::vec4{1.0F, 1.0F, 1.0F, 0.07F},
+             glm::vec4{0.95F, 0.97F, 1.0F, 1.0F},
+             glm::vec4{0.98F, 0.68F, 0.28F, 1.0F}},
+        }};
+        check("table: cell[row,column] layout",
+              sim_layout.cell(0, 0) ==
+                      cell_rect{0.0F, 0.0F, 280.0F, 96.0F} &&
+                  sim_layout.cell(4, 1) ==
+                      cell_rect{290.0F, 424.0F, 280.0F, 96.0F});
+
+        // Fixed table-specific draw plan. Spans are row ranges inside a column;
+        // phase-major ordering batches backgrounds, then text, then paths.
+        const std::array<phase_span, 6> plan{{
+            {phase::background, 0, 0, 5},
+            {phase::background, 1, 0, 5},
+            {phase::text, 0, 0, 5},
+            {phase::text, 1, 0, 5},
+            {phase::path, 0, 0, 5},
+            {phase::path, 1, 0, 5},
+        }};
+
+        const auto make_background =
+            [](const cell_data &data, const column_style &style,
+               const cell_rect &slot) {
+                shape_layer layer{};
+                layer.geometry.px_size = {slot.w, slot.h};
+                layer.geometry.radii_px = {16.0F, 16.0F, 16.0F, 16.0F};
+                layer.geometry.border_px = 1.0F;
+                layer.geometry.border_soft_px = 0.8F;
+                for (auto &color : layer.style.colors)
+                    color = style.background;
+                layer.style.border_color =
+                    data.selected ? style.accent : style.border;
+                layer.effect.effects =
+                    shader_data::FX_FILL | shader_data::FX_BORDER;
+                if (data.selected)
+                {
+                    layer.effect.effects |= shader_data::FX_SHADOW;
+                    layer.effect.shadow_offset_px = {0.0F, 5.0F};
+                    layer.effect.blur_px = 12.0F;
+                    layer.effect.spread = 0.97F;
+                    layer.style.shadow_color = {0.0F, 0.0F, 0.0F, 0.38F};
+                }
+                return layer;
+            };
+        const auto make_text =
+            [](const cell_data &data, const column_style &style,
+               const cell_rect &slot, bool value) {
+                tex_layer layer{};
+                if (value)
+                {
+                    layer.geometry.px_size = {72.0F, 28.0F};
+                    layer.style.color = style.accent;
+                }
+                else
+                {
+                    layer.geometry.px_size = {
+                        std::min(slot.w - 64.0F,
+                                 static_cast<float>(data.label.size()) * 8.0F +
+                                     16.0F),
+                        18.0F};
+                    layer.style.color = style.text;
+                }
+                layer.style.opacity = 1.0F;
+                layer.texture.textureIndex = 0;
+                layer.texture.samplerIndex = 0;
+                layer.glyph.glyph_mode = 0;
+                layer.glyph.px_range = 4.0F;
+                layer.glyph.glyph_flags = 3U;
+                return layer;
+            };
+        const auto make_path = [](const cell_data &data,
+                                  const column_style &style,
+                                  const cell_rect &slot) {
+            path_layer layer{};
+            layer.geometry.px_size = {slot.w - 32.0F, 24.0F};
+            layer.geometry.width = 1.5F;
+            layer.geometry.point_count = 3;
+            layer.geometry.points[0] = {0.0F, 0.5F};
+            layer.geometry.points[1] = {
+                0.5F, 1.0F - static_cast<float>(data.value) / 100.0F};
+            layer.geometry.points[2] = {1.0F, 0.5F};
+            layer.style.color = style.accent;
+            layer.style.color_b = style.accent;
+            layer.effect.aa_width = 1.0F;
+            return layer;
+        };
+
+        bool spans_valid = true;
+        for (const phase_span &span : plan)
+            spans_valid = spans_valid && span.begin_row < span.end_row &&
+                          span.end_row <= 5 && span.column < 2;
+        check("table: fixed spans cover all rows in both columns",
+              spans_valid);
+
+        std::vector<submitted_layer> layer_set;
+        layer_set.reserve(40);
+        for (const phase_span &span : plan)
+        {
+            const column_style &style = styles[span.column];
+            for (std::size_t row = span.begin_row; row < span.end_row; ++row)
+            {
+                const cell_data &data = matrix[row][span.column];
+                const cell_rect slot = sim_layout.cell(
+                    static_cast<int>(row), static_cast<int>(span.column));
+                switch (span.role)
+                {
+                case phase::background:
+                    layer_set.push_back(
+                        {phase::background, row, span.column,
+                         layer_variant{
+                             make_background(data, style, slot)}});
+                    break;
+                case phase::text:
+                    layer_set.push_back(
+                        {phase::text, row, span.column,
+                         layer_variant{make_text(data, style, slot, false)}});
+                    layer_set.push_back(
+                        {phase::text, row, span.column,
+                         layer_variant{make_text(data, style, slot, true)}});
+                    break;
+                case phase::path:
+                    layer_set.push_back(
+                        {phase::path, row, span.column,
+                         layer_variant{make_path(data, style, slot)}});
+                    break;
+                }
+            }
+        }
+
+        check("table: layer set has 10 background + 20 text + 10 path layers",
+              layer_set.size() == 40);
+        bool phase_order = true;
+        for (std::size_t i = 1; i < layer_set.size(); ++i)
+            phase_order = phase_order &&
+                          static_cast<int>(layer_set[i - 1].role) <=
+                              static_cast<int>(layer_set[i].role);
+        check("table: fixed global phase order (background → text → path)",
+              phase_order);
+
+        bool cell_order = true;
+        for (std::size_t row = 0; row < 5; ++row)
+            for (std::size_t column = 0; column < 2; ++column)
+            {
+                std::size_t background_index = layer_set.size();
+                std::size_t first_text_index = layer_set.size();
+                std::size_t path_index = layer_set.size();
+                for (std::size_t i = 0; i < layer_set.size(); ++i)
+                {
+                    if (layer_set[i].row != row ||
+                        layer_set[i].column != column)
+                        continue;
+                    if (layer_set[i].role == phase::background &&
+                        background_index == layer_set.size())
+                        background_index = i;
+                    if (layer_set[i].role == phase::text &&
+                        first_text_index == layer_set.size())
+                        first_text_index = i;
+                    if (layer_set[i].role == phase::path &&
+                        path_index == layer_set.size())
+                        path_index = i;
+                }
+                cell_order =
+                    cell_order && background_index < first_text_index &&
+                    first_text_index < path_index &&
+                    path_index < layer_set.size();
+            }
+        check("table: every cell paints button/card background before text",
+              cell_order);
+
+        std::array<int, 6> phase_counts{};
+        for (const submitted_layer &item : layer_set)
+            ++phase_counts[static_cast<std::size_t>(item.role) * 2 +
+                           item.column];
+        check("table: both columns feed all phases",
+              phase_counts == std::array<int, 6>{5, 5, 10, 10, 5, 5});
+
+        bool disjoint = true;
+        for (std::size_t a = 0; a < 10; ++a)
+            for (std::size_t b = a + 1; b < 10; ++b)
+            {
+                const cell_rect ra =
+                    sim_layout.cell(static_cast<int>(a / 2),
+                                    static_cast<int>(a % 2));
+                const cell_rect rb =
+                    sim_layout.cell(static_cast<int>(b / 2),
+                                    static_cast<int>(b % 2));
+                const bool overlap =
+                    ra.x < rb.x + rb.w && rb.x < ra.x + ra.w &&
+                    ra.y < rb.y + rb.h && rb.y < ra.y + ra.h;
+                disjoint = disjoint && !overlap;
+            }
+        check("table: cell slots are disjoint for cross-cell reorder",
+              disjoint);
+
+        const shape_layer &selected_background =
+            std::get<shape_layer>(layer_set[0].layer);
+        const shape_layer &normal_background =
+            std::get<shape_layer>(layer_set[5].layer);
+        check("style: selected background declares shadow effect",
+              (selected_background.effect.effects &
+               shader_data::FX_SHADOW) != 0 &&
+                  (normal_background.effect.effects &
+                   shader_data::FX_SHADOW) == 0);
+
+        command::record_builder builder{};
+        builder.begin_rendering(command::rendering_info{});
+        const auto pipeline = reinterpret_cast<VkPipeline>(
+            static_cast<std::uintptr_t>(0x1000));
+        const auto layout_handle = reinterpret_cast<VkPipelineLayout>(
+            static_cast<std::uintptr_t>(0x2000));
+        const auto descriptor_set = reinterpret_cast<VkDescriptorSet>(
+            static_cast<std::uintptr_t>(0x3000));
+        const VkViewport viewport{0.0F, 0.0F, 800.0F, 600.0F, 0.0F, 1.0F};
+        const VkRect2D scissor{{0, 0}, {800, 600}};
+        builder.setPipeline(pipeline);
+        builder.setPipelineLayout(layout_handle);
+        builder.setDescriptorSet(descriptor_set);
+        builder.setViewport(viewport);
+        builder.setScissor(scissor);
+        builder.setCameraIndex(1);
+        builder.setDynamicUI(true);
+        builder.setMesh(kQuadMesh);
+        for (const submitted_layer &item : layer_set)
+            std::visit(
+                [&](const auto &layer) {
+                    builder.addInsteance(shader_instance::assemble(layer));
+                },
+                item.layer);
+        builder.active_inter().trySubmit();
+        builder.end_rendering();
+
+        const auto scopes = builder.scopes_view();
+        check("command: one rendering scope", scopes.size() == 1);
+        if (!scopes.empty())
+        {
+            const auto &rec = builder.inters[scopes[0].inter];
+            check("command: fixed three-batch command stream",
+                  rec.commands.size() == 3 && rec.constants.size() == 3);
+            if (rec.commands.size() == 3 && rec.constants.size() == 3)
+            {
+                check("command: batch sizes are background=10, text=20, path=10",
+                      rec.commands[0].instanceCount == 10U &&
+                          rec.commands[1].instanceCount == 20U &&
+                          rec.commands[2].instanceCount == 10U);
+                check("command: program order is Shape, TexQuad, PathStroke",
+                      rec.constants[0].program ==
+                              shader_data::program_value<shader_data::Shape>() &&
+                          rec.constants[1].program ==
+                              shader_data::program_value<shader_data::TexQuad>() &&
+                          rec.constants[2].program ==
+                              shader_data::program_value<
+                                  shader_data::PathStroke>());
+                check("command: every indirect command uses the quad mesh",
+                      rec.commands[0].indexCount == kQuadMesh.indexCount &&
+                          rec.commands[1].indexCount == kQuadMesh.indexCount &&
+                          rec.commands[2].indexCount == kQuadMesh.indexCount);
+            }
+            check("command: one draw item contains three indirect commands",
+                  rec.draws.size() == 1 &&
+                      rec.draws[0].data_ranges.draw_count() == 3);
+            if (!rec.draws.empty())
+                check("command: fixed draw state is attached",
+                      rec.draws[0].draw_state.valid() &&
+                          rec.draws[0].draw_state.cameraIndex == 1 &&
+                          rec.draws[0].draw_state.dynamic_ui);
+            check("command: command data is committed",
+                  rec.pendingData.empty() && rec.begin_info.has_value());
+        }
+    }
+
+    if (fails != 0)
+        std::println("[selftest] layer/span + table render: {} failed", fails);
+    else
+        std::println("[selftest] layer/span + table render: all passed");
+    return fails;
+}
+// View-aware table plan. It is deliberately outside the self-tests:
+// the plan is the route from view/window + layer cache to the command sink.
+namespace table_view_plan
+{
+    enum class phase : std::uint8_t
+    {
+        background,
+        text,
+        path
+    };
+
+    using layer = std::variant<shader_instance::ShapeLayers,
+                               shader_instance::TexQuadLayers,
+                               shader_instance::PathStrokeLayers>;
+
+    // Spans are in visible-row coordinates. The table plan is fixed, but the
+    // view/window result clips it; raw storage indices never appear here.
+    struct span
+    {
+        phase role{};
+        std::size_t column{};
+        std::size_t begin_row{};
+        std::size_t end_row{};
+    };
+
+    struct entry
+    {
+        phase role{};
+        std::size_t part{}; // 0 background, 1 label, 2 value, 3 path
+        std::size_t column{};
+        std::size_t visible_row{};
+        std::uint32_t row_key{};
+        const layer *source{};
+    };
+
+    struct result
+    {
+        std::vector<entry> entries;
+        std::array<std::size_t, 3> type_counts{}; // Shape, TexQuad, PathStroke
+    };
+
+    template <class View, class Window, class ColumnVisible, class LayerLookup>
+    result make_plan(const View &view, const Window &window,
+                     std::span<const span> spans,
+                     ColumnVisible &&column_visible, LayerLookup &&lookup)
+    {
+        result out{};
+        const std::size_t window_rows =
+            window.first >= view.size()
+                ? 0
+                : std::min(window.size(), view.size() - window.first);
+
+        const auto emit_part = [&](const span &s, std::size_t row,
+                                   std::size_t part) {
+            const auto key = static_cast<std::uint32_t>(window.key(row));
+            if (const layer *source = lookup(key, s.column, part))
+            {
+                out.entries.push_back(
+                    {s.role, part, s.column, row, key, source});
+                ++out.type_counts[static_cast<std::size_t>(s.role)];
+            }
+        };
+
+        for (const span &s : spans)
+        {
+            if (!column_visible(s.column))
+                continue;
+            const std::size_t begin = std::min(s.begin_row, window_rows);
+            const std::size_t end = std::min(s.end_row, window_rows);
+            for (std::size_t row = begin; row < end; ++row)
+            {
+                switch (s.role)
+                {
+                case phase::background:
+                    emit_part(s, row, 0);
+                    break;
+                case phase::text:
+                    emit_part(s, row, 1);
+                    emit_part(s, row, 2);
+                    break;
+                case phase::path:
+                    emit_part(s, row, 3);
+                    break;
+                }
+            }
+        }
+        return out;
+    }
+} // namespace table_view_plan
+
+// ── View/plan experiment ─────────────────────────────────────────────────────
+// Same table content as the render simulation, but the visible rows come from
+// table_views + filter/sort/limit + range_window, and the plan is an independent
+// function. Three layer-collection routes are compared:
+//   precollect-all      : cache every physical row before the view is applied
+//   collect-after-view  : cache the view rows (filter/sort/limit), before window
+//   collect-after-window: cache only the window rows that the plan will submit
+// Layer cache entries are view-independent configs; geometry and view-dependent
+// row styling are applied when the plan result is emitted.
+static int view_plan_selftest()
+{
+    int fails = 0;
+    const auto check = [&](std::string_view what, bool ok) {
+        std::println("  {} {}", ok ? "PASS" : "FAIL", what);
+        if (!ok)
+            ++fails;
+    };
+
+    using namespace mcs::vulkan::table;
+    using namespace mcs::vulkan::table::ops_views;
+    using Row = table_ui::backend_impl::row;
+    using Status = table_ui::backend_impl::Status;
+    using Kind = table_ui::backend_impl::Kind;
+    namespace plan = table_view_plan;
+    using phase = plan::phase;
+    using layer = plan::layer;
+    using shape_layer = shader_instance::ShapeLayers;
+    using tex_layer = shader_instance::TexQuadLayers;
+    using path_layer = shader_instance::PathStrokeLayers;
+
+    struct cell_rect
+    {
+        float x{};
+        float y{};
+        float w{};
+        float h{};
+    };
+    struct grid_layout
+    {
+        int rows{};
+        int cols{};
+        float cell_w{};
+        float cell_h{};
+        float gap{};
+
+        [[nodiscard]] cell_rect cell(int row, int col) const noexcept
+        {
+            return {static_cast<float>(col) * (cell_w + gap),
+                    static_cast<float>(row) * (cell_h + gap), cell_w, cell_h};
+        }
+    };
+
+    const grid_layout layout{5, 2, 280.0F, 96.0F, 10.0F};
+    constexpr std::size_t kRows = 12;
+
+    soa_table<Row> storage;
+    storage.reserve(kRows);
+    for (std::size_t i = 0; i < kRows; ++i)
+    {
+        Row row{};
+        row.id = static_cast<std::int64_t>(i);
+        row.name = std::format("row-{:02}", i);
+        row.status = (i % 2 == 0) ? Status::ready : Status::busy;
+        row.size_bytes = static_cast<std::int64_t>(i) * 1000;
+        row.modified_at = "2026-12-19T00:00:00Z";
+        row.kind = (i % 2 == 1) ? Kind::png : Kind::gltf;
+        row.path = std::format("/row/{:02}", i);
+        storage.push_back(std::move(row));
+    }
+    check("views: raw table has 12 rows", storage.size() == kRows);
+
+    const auto &names = storage.template column<1>();
+    const auto &sizes = storage.template column<3>();
+
+    const std::array<glm::vec4, 2> backgrounds{{
+        {0.105F, 0.130F, 0.175F, 1.0F},
+        {0.078F, 0.092F, 0.125F, 1.0F},
+    }};
+    const std::array<glm::vec4, 2> accents{{
+        {0.32F, 0.82F, 0.52F, 1.0F},
+        {0.98F, 0.68F, 0.28F, 1.0F},
+    }};
+    const glm::vec4 text_color{0.95F, 0.97F, 1.0F, 1.0F};
+    const glm::vec4 border_color{1.0F, 1.0F, 1.0F, 0.08F};
+    const glm::vec4 stripe_delta{0.06F, 0.06F, 0.06F, 0.0F};
+
+    struct cache_cell
+    {
+        std::array<std::optional<layer>, 4> layers{};
+    };
+    struct layer_cache
+    {
+        std::array<std::vector<cache_cell>, 2> columns;
+        std::size_t collected{};
+
+        [[nodiscard]] const layer *find(std::uint32_t key,
+                                        std::size_t column,
+                                        std::size_t part) const
+        {
+            if (column >= columns.size() || key >= columns[column].size())
+                return nullptr;
+            const auto &slot = columns[column][key].layers[part];
+            return slot ? &*slot : nullptr;
+        }
+    };
+
+    const auto make_cache_cell = [&](std::uint32_t key,
+                                     std::size_t column) {
+        cache_cell cell{};
+
+        shape_layer background{};
+        background.geometry.radii_px = {16.0F, 16.0F, 16.0F, 16.0F};
+        background.geometry.border_px = 1.0F;
+        background.geometry.border_soft_px = 0.8F;
+        for (auto &color : background.style.colors)
+            color = backgrounds[column];
+        background.style.border_color = border_color;
+        background.effect.effects =
+            shader_data::FX_FILL | shader_data::FX_BORDER;
+
+        tex_layer label{};
+        label.style.color = text_color;
+        label.texture.textureIndex = 0;
+        label.texture.samplerIndex = 0;
+        label.glyph.glyph_mode = 0;
+        label.glyph.px_range = 4.0F;
+        label.glyph.glyph_flags = 3U;
+
+        tex_layer value = label;
+        value.style.color = accents[column];
+
+        path_layer path{};
+        path.geometry.width = 1.5F;
+        path.geometry.point_count = 3;
+        path.geometry.points[0] = {0.0F, 0.5F};
+        const float v =
+            static_cast<float>((sizes[key] / 1000) % 12) / 11.0F;
+        path.geometry.points[1] = {0.5F, 1.0F - v};
+        path.geometry.points[2] = {1.0F, 0.5F};
+        path.style.color = accents[column];
+        path.style.color_b = accents[column];
+        path.effect.aa_width = 1.0F;
+
+        cell.layers[0] = layer{background};
+        cell.layers[1] = layer{label};
+        cell.layers[2] = layer{value};
+        cell.layers[3] = layer{path};
+        return cell;
+    };
+
+    const auto make_cache = [&]() {
+        layer_cache cache{};
+        for (auto &column : cache.columns)
+            column.resize(kRows);
+        return cache;
+    };
+    const auto collect_all = [&]() {
+        layer_cache cache = make_cache();
+        for (std::size_t column = 0; column < 2; ++column)
+            for (std::uint32_t key = 0; key < kRows; ++key)
+            {
+                cache.columns[column][key] = make_cache_cell(key, column);
+                cache.collected += 4;
+            }
+        return cache;
+    };
+    const auto collect_view = [&](const auto &view,
+                                  const std::array<bool, 2> &columns) {
+        layer_cache cache = make_cache();
+        for (std::size_t column = 0; column < 2; ++column)
+            if (columns[column])
+                for (std::size_t i = 0; i < view.size(); ++i)
+                {
+                    const auto key = view.key(i);
+                    cache.columns[column][key] = make_cache_cell(key, column);
+                    cache.collected += 4;
+                }
+        return cache;
+    };
+    const auto collect_window = [&](const auto &window,
+                                    const std::array<bool, 2> &columns) {
+        layer_cache cache = make_cache();
+        for (std::size_t column = 0; column < 2; ++column)
+            if (columns[column])
+                for (std::size_t i = 0; i < window.size(); ++i)
+                {
+                    const auto key = window.key(i);
+                    cache.columns[column][key] = make_cache_cell(key, column);
+                    cache.collected += 4;
+                }
+        return cache;
+    };
+
+    const std::array<plan::span, 6> plan_spans{{
+        {phase::background, 0, 0, 5},
+        {phase::background, 1, 0, 5},
+        {phase::text, 0, 0, 5},
+        {phase::text, 1, 0, 5},
+        {phase::path, 0, 0, 5},
+        {phase::path, 1, 0, 5},
+    }};
+
+    const auto build_plan = [&](const auto &view, const auto &window,
+                                const std::array<bool, 2> &columns,
+                                const layer_cache &cache) {
+        return plan::make_plan(
+            view, window, plan_spans,
+            [&](std::size_t column) { return columns[column]; },
+            [&](std::uint32_t key, std::size_t column, std::size_t part) {
+                return cache.find(key, column, part);
+            });
+    };
+
+    struct entry_meta
+    {
+        std::uint32_t row_key{};
+        std::size_t column{};
+        std::size_t part{};
+        std::size_t visible_row{};
+        bool operator==(const entry_meta &) const noexcept = default;
+    };
+    const auto meta_of = [](const plan::result &result) {
+        std::vector<entry_meta> out;
+        out.reserve(result.entries.size());
+        for (const plan::entry &entry : result.entries)
+            out.push_back({entry.row_key, entry.column, entry.part,
+                           entry.visible_row});
+        return out;
+    };
+
+    const auto emit_layers = [&](const plan::result &result) {
+        std::vector<layer> out;
+        out.reserve(result.entries.size());
+        for (const plan::entry &entry : result.entries)
+        {
+            layer current = *entry.source;
+            const cell_rect slot = layout.cell(
+                static_cast<int>(entry.visible_row),
+                static_cast<int>(entry.column));
+            std::visit(
+                [&](auto &typed) {
+                    using T = std::decay_t<decltype(typed)>;
+                    if constexpr (std::is_same_v<T, shape_layer>)
+                    {
+                        typed.geometry.px_size = {slot.w, slot.h};
+                        if (entry.part == 0 &&
+                            (entry.visible_row % 2U) == 1U)
+                            for (auto &color : typed.style.colors)
+                                color = backgrounds[entry.column] +
+                                        stripe_delta;
+                    }
+                    else if constexpr (std::is_same_v<T, tex_layer>)
+                    {
+                        typed.geometry.px_size =
+                            entry.part == 1
+                                ? glm::vec2{
+                                      std::min(slot.w - 64.0F,
+                                               static_cast<float>(
+                                                   names[entry.row_key].size()) *
+                                                       8.0F +
+                                                   16.0F),
+                                      18.0F}
+                                : glm::vec2{72.0F, 28.0F};
+                    }
+                    else
+                    {
+                        typed.geometry.px_size = {slot.w - 32.0F, 24.0F};
+                    }
+                },
+                current);
+            out.push_back(std::move(current));
+        }
+        return out;
+    };
+
+    struct case_result
+    {
+        std::array<std::size_t, 3> counts{};
+        std::size_t used{};
+        std::vector<entry_meta> entries;
+        std::vector<layer> emitted;
+    };
+
+    const auto run_case = [&](std::string_view name, const auto &view,
+                              const auto &window,
+                              const std::array<bool, 2> &columns,
+                              std::array<std::size_t, 3> expected_counts,
+                              std::array<std::size_t, 3> expected_collected,
+                              std::size_t expected_used) -> case_result {
+        layer_cache cache_all = collect_all();
+        layer_cache cache_view = collect_view(view, columns);
+        layer_cache cache_window = collect_window(window, columns);
+
+        const plan::result plan_all =
+            build_plan(view, window, columns, cache_all);
+        const plan::result plan_view =
+            build_plan(view, window, columns, cache_view);
+        const plan::result plan_window =
+            build_plan(view, window, columns, cache_window);
+
+        const std::vector<entry_meta> sig_all = meta_of(plan_all);
+        const std::vector<entry_meta> sig_view = meta_of(plan_view);
+        const std::vector<entry_meta> sig_window = meta_of(plan_window);
+        check(std::format("view-plan {}: all collection routes agree", name),
+              sig_all == sig_view && sig_view == sig_window);
+        check(std::format("view-plan {}: used layer counts", name),
+              plan_window.type_counts == expected_counts &&
+                  plan_window.entries.size() == expected_used);
+        check(std::format("view-plan {}: collection costs", name),
+              cache_all.collected == expected_collected[0] &&
+                  cache_view.collected == expected_collected[1] &&
+                  cache_window.collected == expected_collected[2]);
+
+        const std::size_t visible_columns =
+            static_cast<std::size_t>(columns[0]) +
+            static_cast<std::size_t>(columns[1]);
+        std::println(
+            "[view-plan] {}: raw={} view={} window={} columns={} | "
+            "collected(all/view/window)={}/{}/{} used={} | "
+            "types(shape/tex/path)={}/{}/{}",
+            name, kRows, view.size(), window.size(), visible_columns,
+            cache_all.collected, cache_view.collected,
+            cache_window.collected, plan_window.entries.size(),
+            plan_window.type_counts[0], plan_window.type_counts[1],
+            plan_window.type_counts[2]);
+
+        std::vector<layer> emitted = emit_layers(plan_window);
+        check(std::format("view-plan {}: emitted layer count", name),
+              emitted.size() == plan_window.entries.size());
+
+        case_result out{};
+        out.counts = plan_window.type_counts;
+        out.used = plan_window.entries.size();
+        out.entries = meta_of(plan_window);
+        out.emitted = std::move(emitted);
+        return out;
+    };
+
+    // ── View scenarios from the real table_views type ────────────────────
+    table_views<Row> view_all{storage};
+    table_ui::range_window<table_views<Row>> window_all{&view_all, 0, 5};
+    const std::array<bool, 2> columns_all{true, true};
+    check("views: all rows plus window [0,5)",
+          view_all.size() == 12 && window_all.size() == 5 &&
+              window_all.key(0) == 0 && window_all.key(4) == 4);
+
+    table_views<Row> view_filtered{storage};
+    {
+        filter_eq<"status", Status> ready{Status::ready};
+        sort_by<"size_bytes"> desc{false};
+        limit page{0, 4};
+        run_views(view_filtered, ready, desc, page);
+    }
+    table_ui::range_window<table_views<Row>> window_filtered{
+        &view_filtered, 0, 4};
+    const std::array<bool, 2> columns_filtered{true, true};
+    check("views: filter ready + size desc + limit 4",
+          view_filtered.index() ==
+                  std::vector<std::uint32_t>{10, 8, 6, 4} &&
+              window_filtered.size() == 4);
+
+    table_views<Row> view_kind{storage};
+    {
+        filter_eq<"kind", Kind> png{Kind::png};
+        sort_by<"name"> asc{true};
+        limit page{0, 3};
+        run_views(view_kind, png, asc, page);
+    }
+    table_ui::range_window<table_views<Row>> window_kind{&view_kind, 0, 2};
+    const std::array<bool, 2> columns_kind{true, false};
+    check("views: filter png + name asc + limit 3 + one visible column",
+          view_kind.index() == std::vector<std::uint32_t>{1, 3, 5} &&
+              window_kind.size() == 2 && window_kind.key(1) == 3 &&
+              !columns_kind[1]);
+
+    const case_result all = run_case(
+        "all", view_all, window_all, columns_all, {10, 20, 10},
+        {96, 96, 40}, 40);
+    const case_result filtered = run_case(
+        "filter+sort+limit", view_filtered, window_filtered, columns_filtered,
+        {8, 16, 8}, {96, 32, 32}, 32);
+    const case_result kind = run_case(
+        "filter+sort+limit+column-subset", view_kind, window_kind, columns_kind,
+        {2, 4, 2}, {96, 12, 8}, 8);
+
+    // Same physical row (key 4) is visible row 4 in "all" and visible row 3 in
+    // "filter+sort+limit". The row stripe is view-dependent, so the emitted
+    // background layer for that key must change even though the cache entry is
+    // shared.
+    const auto find_background = [](const case_result &result,
+                                    std::uint32_t key)
+        -> std::optional<std::size_t> {
+        for (std::size_t i = 0; i < result.entries.size(); ++i)
+            if (result.entries[i].row_key == key &&
+                result.entries[i].column == 0 &&
+                result.entries[i].part == 0)
+                return i;
+        return std::nullopt;
+    };
+    const auto all_bg = find_background(all, 4);
+    const auto filtered_bg = find_background(filtered, 4);
+    check("views: key 4 changes visible-row parity",
+          all_bg.has_value() && filtered_bg.has_value() &&
+              all.entries[*all_bg].visible_row == 4 &&
+              filtered.entries[*filtered_bg].visible_row == 3);
+    if (all_bg.has_value() && filtered_bg.has_value())
+    {
+        const auto &all_layer = std::get<shape_layer>(all.emitted[*all_bg]);
+        const auto &filtered_layer =
+            std::get<shape_layer>(filtered.emitted[*filtered_bg]);
+        check("views: same cached row emits different final background layer",
+              all_layer.style.colors[0] != filtered_layer.style.colors[0] &&
+                  all_layer.style.colors[0] == backgrounds[0] &&
+                  filtered_layer.style.colors[0] ==
+                      backgrounds[0] + stripe_delta);
+    }
+
+    // Endpoint for the filtered case: plan + views → command::record_builder.
+    // Batch sizes must equal the plan's type counts, not the raw/cache counts.
+    command::record_builder builder{};
+    builder.begin_rendering(command::rendering_info{});
+    const auto pipeline = reinterpret_cast<VkPipeline>(
+        static_cast<std::uintptr_t>(0x1000));
+    const auto layout_handle = reinterpret_cast<VkPipelineLayout>(
+        static_cast<std::uintptr_t>(0x2000));
+    const auto descriptor_set = reinterpret_cast<VkDescriptorSet>(
+        static_cast<std::uintptr_t>(0x3000));
+    const VkViewport viewport{0.0F, 0.0F, 800.0F, 600.0F, 0.0F, 1.0F};
+    const VkRect2D scissor{{0, 0}, {800, 600}};
+    builder.setPipeline(pipeline);
+    builder.setPipelineLayout(layout_handle);
+    builder.setDescriptorSet(descriptor_set);
+    builder.setViewport(viewport);
+    builder.setScissor(scissor);
+    builder.setCameraIndex(1);
+    builder.setDynamicUI(true);
+    builder.setMesh(kQuadMesh);
+    for (const layer &item : filtered.emitted)
+        std::visit(
+            [&](const auto &typed) {
+                builder.addInsteance(shader_instance::assemble(typed));
+            },
+            item);
+    builder.active_inter().trySubmit();
+    builder.end_rendering();
+
+    const auto scopes = builder.scopes_view();
+    check("view-plan endpoint: one scope", scopes.size() == 1);
+    if (!scopes.empty())
+    {
+        const auto &rec = builder.inters[scopes[0].inter];
+        check("view-plan endpoint: three plan batches",
+              rec.commands.size() == 3 && rec.constants.size() == 3);
+        if (rec.commands.size() == 3 && rec.constants.size() == 3)
+        {
+            check("view-plan endpoint: batch sizes follow view+plan",
+                  rec.commands[0].instanceCount == filtered.counts[0] &&
+                      rec.commands[1].instanceCount == filtered.counts[1] &&
+                      rec.commands[2].instanceCount == filtered.counts[2]);
+            check("view-plan endpoint: program order follows plan phases",
+                  rec.constants[0].program ==
+                          shader_data::program_value<shader_data::Shape>() &&
+                      rec.constants[1].program ==
+                          shader_data::program_value<shader_data::TexQuad>() &&
+                      rec.constants[2].program ==
+                          shader_data::program_value<
+                              shader_data::PathStroke>());
+        }
+        check("view-plan endpoint: fixed draw state",
+              rec.draws.size() == 1 && rec.draws[0].draw_state.valid() &&
+                  rec.draws[0].draw_state.cameraIndex == 1 &&
+                  rec.draws[0].draw_state.dynamic_ui);
+        check("view-plan endpoint: command data committed",
+              rec.pendingData.empty() && rec.begin_info.has_value());
+    }
+    check("view-plan: used layers are far below precollect-all for small windows",
+          all.used == 40 && filtered.used == 32 && kind.used == 8);
+
+    if (fails != 0)
+        std::println("[selftest] view plan: {} failed", fails);
+    else
+        std::println("[selftest] view plan: all passed");
+    return fails;
+}
+
+// ── Runtime layer selector / modifier experiment ────────────────────────────
+// The plan answers "which layer at which column/cell/layout". This namespace
+// answers "which of those layers does a string key select, and how is its typed
+// payload modified?". The selector sees only row/column keys, named cell sets,
+// named textures and named components. It never sees the row type.
+//
+// Shape of a key:
+//     table:<column>:<cell-set-or-/id>:<component>
+// Examples:
+//     table:process:selected:background
+//     table:process:all:label
+//     table:process:#4:background
+//
+// Column metadata is an Impl-style named aggregate (the named-field
+// counterpart of a tuple). The table keeps it behind an erased column handle:
+//      (column) -> void* -> typed handle at the use site
+// The typed use sites are the static thunks below. Rules are deferred: they are
+// registered early and applied after the view/window/layout plan is concrete.
+namespace layer_selector_probe
+{
+    using shape_layer = shader_instance::ShapeLayers;
+    using tex_layer = shader_instance::TexQuadLayers;
+    using path_layer = shader_instance::PathStrokeLayers;
+    using layer_variant = table_view_plan::layer;
+
+    struct cell_rect
+    {
+        float x{};
+        float y{};
+        float w{};
+        float h{};
+    };
+
+    struct cell_ref
+    {
+        std::size_t visible_row{};
+        std::uint32_t row_key{};
+        std::size_t column{};
+    };
+
+    struct placement
+    {
+        cell_ref cell{};
+        cell_rect slot{};
+    };
+
+    struct cell_context
+    {
+        placement place{};
+        std::function_ref<std::uint32_t(std::string_view)> texture_by_name;
+    };
+
+    // These types live outside the column classes because GCC needs their
+    // default member initializers before the enclosing class is complete when
+    // they are used in the metadata type expression. The columns still expose
+    // them by name as sets_type/textures_type.
+    struct process_sets_type
+    {
+        std::vector<std::uint32_t> selected{};
+    };
+
+    struct process_textures_type
+    {
+        std::uint32_t avatar{7};
+        std::uint32_t glyph{0};
+    };
+
+    struct resource_sets_type
+    {
+        std::vector<std::uint32_t> selected{};
+    };
+
+    struct resource_textures_type
+    {
+        std::uint32_t spark{3};
+        std::uint32_t glyph{0};
+    };
+
+    struct process_column
+    {
+        static constexpr std::string_view name{"process"};
+
+        using sets_type = process_sets_type;
+        using textures_type = process_textures_type;
+
+        // Named metadata: sets and textures live together and are read by name.
+        using metadata_type = decltype(make_aggregate<"process_metadata">(
+            field<"sets">(sets_type{}), field<"textures">(textures_type{})));
+        metadata_type meta{};
+
+        [[nodiscard]] std::uint32_t cell_key(const cell_ref &cell) const noexcept
+        {
+            return cell.row_key;
+        }
+
+        [[nodiscard]] bool in_set(std::string_view set,
+                                  const cell_ref &cell) const noexcept
+        {
+            if (set == "all")
+                return true;
+            if (set == "selected")
+                return std::find(meta.sets.selected.begin(),
+                                 meta.sets.selected.end(),
+                                 cell.row_key) != meta.sets.selected.end();
+            if (set == "odd")
+                return (cell.visible_row % 2U) != 0U;
+            if (set == "even")
+                return (cell.visible_row % 2U) == 0U;
+            return false;
+        }
+
+        [[nodiscard]] std::uint32_t texture(std::string_view name) const noexcept
+        {
+            if (name == "avatar")
+                return meta.textures.avatar;
+            if (name == "glyph")
+                return meta.textures.glyph;
+            return 0;
+        }
+
+        [[nodiscard]] std::optional<std::size_t>
+        component_part(std::string_view component) const noexcept
+        {
+            if (component == "background")
+                return 0;
+            if (component == "label")
+                return 1;
+            if (component == "value")
+                return 2;
+            if (component == "path")
+                return 3;
+            return std::nullopt;
+        }
+    };
+
+    struct resource_column
+    {
+        static constexpr std::string_view name{"resources"};
+
+        using sets_type = resource_sets_type;
+        using textures_type = resource_textures_type;
+
+        using metadata_type = decltype(make_aggregate<"resources_metadata">(
+            field<"sets">(sets_type{}), field<"textures">(textures_type{})));
+        metadata_type meta{};
+
+        [[nodiscard]] std::uint32_t cell_key(const cell_ref &cell) const noexcept
+        {
+            return cell.row_key;
+        }
+
+        [[nodiscard]] bool in_set(std::string_view set,
+                                  const cell_ref &cell) const noexcept
+        {
+            if (set == "all")
+                return true;
+            if (set == "selected")
+                return std::find(meta.sets.selected.begin(),
+                                 meta.sets.selected.end(),
+                                 cell.row_key) != meta.sets.selected.end();
+            if (set == "odd")
+                return (cell.visible_row % 2U) != 0U;
+            if (set == "even")
+                return (cell.visible_row % 2U) == 0U;
+            return false;
+        }
+
+        [[nodiscard]] std::uint32_t texture(std::string_view name) const noexcept
+        {
+            if (name == "spark")
+                return meta.textures.spark;
+            if (name == "glyph")
+                return meta.textures.glyph;
+            return 0;
+        }
+
+        [[nodiscard]] std::optional<std::size_t>
+        component_part(std::string_view component) const noexcept
+        {
+            if (component == "background")
+                return 0;
+            if (component == "label")
+                return 1;
+            if (component == "value")
+                return 2;
+            if (component == "path")
+                return 3;
+            return std::nullopt;
+        }
+    };
+
+    // The table-side view of a column. Every operation is type-erased; the
+    // concrete column type only appears inside the thunks.
+    struct column_binding
+    {
+        std::string_view name{};
+        void *handle{};
+        std::uint32_t (*cell_key)(void *, const cell_ref &){};
+        bool (*in_set)(void *, std::string_view, const cell_ref &){};
+        std::uint32_t (*texture)(void *, std::string_view){};
+        std::optional<std::size_t> (*component_part)(void *, std::string_view){};
+    };
+
+    template <class Column>
+    std::uint32_t cell_key_thunk(void *handle, const cell_ref &cell)
+    {
+        return static_cast<Column *>(handle)->cell_key(cell);
+    }
+
+    template <class Column>
+    bool in_set_thunk(void *handle, std::string_view set, const cell_ref &cell)
+    {
+        return static_cast<Column *>(handle)->in_set(set, cell);
+    }
+
+    template <class Column>
+    std::uint32_t texture_thunk(void *handle, std::string_view name)
+    {
+        return static_cast<Column *>(handle)->texture(name);
+    }
+
+    template <class Column>
+    std::optional<std::size_t> component_part_thunk(void *handle,
+                                                    std::string_view component)
+    {
+        return static_cast<Column *>(handle)->component_part(component);
+    }
+
+    template <class Column>
+    [[nodiscard]] void *erase_column(Column &column) noexcept
+    {
+        return static_cast<void *>(&column);
+    }
+
+    template <class Column>
+    column_binding bind_column(Column &column)
+    {
+        return {.name = Column::name,
+                .handle = erase_column(column),
+                .cell_key = &cell_key_thunk<Column>,
+                .in_set = &in_set_thunk<Column>,
+                .texture = &texture_thunk<Column>,
+                .component_part = &component_part_thunk<Column>};
+    }
+
+    static_assert(
+        std::is_same_v<std::remove_cvref_t<decltype(column_binding::handle)>, void *>);
+    static_assert(std::is_same_v<
+                  std::remove_cvref_t<decltype(cell_context::texture_by_name)>,
+                  std::function_ref<std::uint32_t(std::string_view)>>);
+
+    struct plan_entry
+    {
+        std::size_t column{};
+        std::size_t visible_row{};
+        std::uint32_t row_key{};
+        std::size_t part{};
+    };
+
+    struct planned_cell
+    {
+        plan_entry entry{};
+        layer_variant layer{};
+        placement place{};
+    };
+
+    struct modifier_rule
+    {
+        std::string key{};
+        std::string column{};
+        std::size_t column_index{};
+        std::string cell_selector{};
+        std::string component{};
+        std::size_t part{};
+        std::optional<std::uint32_t> direct_key{};
+        int specificity{};
+        int order{};
+        void *state{};
+        void (*apply)(void *, void *, const cell_context &){};
+    };
+
+    struct key_parts
+    {
+        std::string column{};
+        std::string cell_selector{};
+        std::string component{};
+    };
+
+    [[nodiscard]] std::optional<key_parts> parse_key(std::string_view key)
+    {
+        std::array<std::string_view, 4> split{};
+        std::size_t count = 0;
+        std::size_t start = 0;
+        for (std::size_t i = 0; i <= key.size(); ++i)
+        {
+            if (i == key.size() || key[i] == ':')
+            {
+                if (count >= split.size())
+                    return std::nullopt;
+                split[count++] = key.substr(start, i - start);
+                start = i + 1;
+            }
+        }
+        if (count != 4 || split[0] != "table" || split[1].empty() ||
+            split[2].empty() || split[3].empty())
+            return std::nullopt;
+        return key_parts{std::string{split[1]}, std::string{split[2]},
+                         std::string{split[3]}};
+    }
+
+    [[nodiscard]] std::optional<std::uint32_t>
+    parse_direct_key(std::string_view text)
+    {
+        if (!text.starts_with('#') || text.size() < 2)
+            return std::nullopt;
+        std::uint32_t value = 0;
+        for (const char c : text.substr(1))
+        {
+            if (c < '0' || c > '9')
+                return std::nullopt;
+            value = value * 10U + static_cast<std::uint32_t>(c - '0');
+        }
+        return value;
+    }
+
+    class selector_engine
+    {
+      public:
+        std::vector<column_binding> columns{};
+        std::vector<modifier_rule> rules{};
+        int next_order{};
+
+        [[nodiscard]] std::optional<std::size_t>
+        find_column(std::string_view name) const
+        {
+            for (std::size_t i = 0; i < columns.size(); ++i)
+            {
+                if (columns[i].name == name)
+                    return i;
+            }
+            return std::nullopt;
+        }
+
+        bool add_rule(std::string_view key, void *state,
+                      void (*apply)(void *, void *, const cell_context &))
+        {
+            if (apply == nullptr)
+                return false;
+            const auto parsed = parse_key(key);
+            if (!parsed)
+                return false;
+            const auto column_index = find_column(parsed->column);
+            if (!column_index)
+                return false;
+            const column_binding &column = columns[*column_index];
+            const auto part =
+                column.component_part(column.handle, parsed->component);
+            if (!part)
+                return false;
+
+            std::optional<std::uint32_t> direct{};
+            int specificity = 1;
+            if (parsed->cell_selector.starts_with('#'))
+            {
+                direct = parse_direct_key(parsed->cell_selector);
+                if (!direct)
+                    return false;
+                specificity = 2;
+            }
+            else if (parsed->cell_selector == "all")
+            {
+                specificity = 0;
+            }
+            else if (parsed->cell_selector != "selected" &&
+                     parsed->cell_selector != "odd" &&
+                     parsed->cell_selector != "even")
+            {
+                // The named sets in this experiment are explicit column
+                // vocabulary. A production table can replace this with a
+                // named-set lookup thunk in column_binding.
+                return false;
+            }
+
+            rules.push_back(modifier_rule{
+                .key = std::string{key},
+                .column = parsed->column,
+                .column_index = *column_index,
+                .cell_selector = parsed->cell_selector,
+                .component = parsed->component,
+                .part = *part,
+                .direct_key = direct,
+                .specificity = specificity,
+                .order = next_order++,
+                .state = state,
+                .apply = apply,
+            });
+            return true;
+        }
+
+        static void *layer_of_part(layer_variant &layer, std::size_t part)
+        {
+            if (part == 0)
+                return &std::get<shape_layer>(layer);
+            if (part == 1 || part == 2)
+                return &std::get<tex_layer>(layer);
+            return &std::get<path_layer>(layer);
+        }
+
+        std::size_t apply(std::vector<planned_cell> &cells)
+        {
+            std::stable_sort(
+                rules.begin(), rules.end(),
+                [](const modifier_rule &lhs, const modifier_rule &rhs) {
+                    if (lhs.specificity != rhs.specificity)
+                        return lhs.specificity < rhs.specificity;
+                    return lhs.order < rhs.order;
+                });
+
+            std::size_t hits = 0;
+            for (const modifier_rule &rule : rules)
+            {
+                const column_binding &column = columns[rule.column_index];
+                for (planned_cell &planned : cells)
+                {
+                    if (planned.entry.column != rule.column_index ||
+                        planned.entry.part != rule.part)
+                        continue;
+
+                    const cell_ref cell{
+                        .visible_row = planned.entry.visible_row,
+                        .row_key = planned.entry.row_key,
+                        .column = planned.entry.column,
+                    };
+                    const bool matched =
+                        rule.direct_key
+                            ? column.cell_key(column.handle, cell) ==
+                                  *rule.direct_key
+                            : column.in_set(column.handle, rule.cell_selector,
+                                            cell);
+                    if (!matched)
+                        continue;
+
+                    const auto texture_lookup = [&](std::string_view name) {
+                        return column.texture(column.handle, name);
+                    };
+                    const std::function_ref<std::uint32_t(std::string_view)>
+                        texture_ref = texture_lookup;
+                    const cell_context context{
+                        .place = planned.place,
+                        .texture_by_name = texture_ref,
+                    };
+                    rule.apply(rule.state,
+                               layer_of_part(planned.layer, rule.part),
+                               context);
+                    ++hits;
+                }
+            }
+            return hits;
+        }
+    };
+
+    struct color_state
+    {
+        glm::vec4 value{};
+        std::size_t hits{};
+    };
+
+    struct radius_state
+    {
+        float scale{};
+        std::size_t hits{};
+    };
+
+    struct texture_state
+    {
+        std::string_view name{};
+        std::size_t hits{};
+    };
+
+    void apply_shape_fill(void *state, void *layer, const cell_context &)
+    {
+        auto &s = *static_cast<color_state *>(state);
+        auto &shape = *static_cast<shape_layer *>(layer);
+        for (auto &color : shape.style.colors)
+            color = s.value;
+        ++s.hits;
+    }
+
+    void apply_shape_radius_from_layout(void *state, void *layer,
+                                        const cell_context &ctx)
+    {
+        auto &s = *static_cast<radius_state *>(state);
+        auto &shape = *static_cast<shape_layer *>(layer);
+        shape.geometry.radii_px =
+            glm::vec4{std::max(0.0F, ctx.place.slot.h) * s.scale};
+        ++s.hits;
+    }
+
+    void apply_shape_border(void *state, void *layer, const cell_context &)
+    {
+        auto &s = *static_cast<color_state *>(state);
+        auto &shape = *static_cast<shape_layer *>(layer);
+        shape.style.border_color = s.value;
+        ++s.hits;
+    }
+
+    void apply_label_texture(void *state, void *layer, const cell_context &ctx)
+    {
+        auto &s = *static_cast<texture_state *>(state);
+        auto &texture = *static_cast<tex_layer *>(layer);
+        texture.texture.textureIndex = ctx.texture_by_name(s.name);
+        ++s.hits;
+    }
+} // namespace layer_selector_probe
+
+static int layer_selector_selftest()
+{
+    int fails = 0;
+    const auto check = [&](std::string_view what, bool ok) {
+        std::println("  {} {}", ok ? "PASS" : "FAIL", what);
+        if (!ok)
+            ++fails;
+    };
+
+    using namespace mcs::vulkan::table;
+    using namespace mcs::vulkan::table::ops_views;
+    using Row = table_ui::backend_impl::row;
+    using Status = table_ui::backend_impl::Status;
+    using Kind = table_ui::backend_impl::Kind;
+    namespace plan = table_view_plan;
+    namespace probe = layer_selector_probe;
+    using phase = plan::phase;
+    using layer = plan::layer;
+    using shape_layer = probe::shape_layer;
+    using tex_layer = probe::tex_layer;
+    using path_layer = probe::path_layer;
+
+    constexpr std::size_t kRows = 12;
+    soa_table<Row> storage;
+    storage.reserve(kRows);
+    for (std::size_t i = 0; i < kRows; ++i)
+    {
+        Row row{};
+        row.id = static_cast<std::int64_t>(i);
+        row.name = std::format("row-{:02}", i);
+        row.status = (i % 2 == 0) ? Status::ready : Status::busy;
+        row.size_bytes = static_cast<std::int64_t>(i) * 1000;
+        row.modified_at = "2026-12-19T00:00:00Z";
+        row.kind = (i % 2 == 1) ? Kind::png : Kind::gltf;
+        row.path = std::format("/row/{:02}", i);
+        storage.push_back(std::move(row));
+    }
+    check("selector: raw table has 12 rows", storage.size() == kRows);
+
+    table_views<Row> view{storage};
+    {
+        filter_eq<"status", Status> ready{Status::ready};
+        sort_by<"size_bytes"> desc{false};
+        limit page{0, 4};
+        run_views(view, ready, desc, page);
+    }
+    table_ui::range_window<table_views<Row>> window{&view, 0, 4};
+    check("selector: view is filter ready + size desc + limit 4",
+          view.index() == std::vector<std::uint32_t>{10, 8, 6, 4} &&
+              window.size() == 4);
+
+    // ── Column namespace / named metadata ──────────────────────────────
+    auto columns = make_aggregate<"selector_column_probe">(
+        field<"process">(probe::process_column{}),
+        field<"resources">(probe::resource_column{}));
+    columns.process.meta.sets.selected = {4, 8, 11};
+    columns.resources.meta.sets.selected = {6};
+    columns.process.meta.textures.avatar = 7;
+    columns.resources.meta.textures.spark = 3;
+    check("column namespace: sets and textures are named metadata",
+          columns.process.meta.sets.selected ==
+                  std::vector<std::uint32_t>{4, 8, 11} &&
+              columns.process.meta.textures.avatar == 7 &&
+              columns.resources.meta.textures.spark == 3);
+
+    probe::selector_engine engine;
+    engine.columns.push_back(probe::bind_column(columns.process));
+    engine.columns.push_back(probe::bind_column(columns.resources));
+    check("type erasure: erased column handle is the column object",
+          engine.columns[0].handle == probe::erase_column(columns.process) &&
+              engine.columns[1].handle == probe::erase_column(columns.resources));
+
+    // ── Named visual data and rules ────────────────────────────────────
+    const std::array<glm::vec4, 2> backgrounds{{
+        {0.105F, 0.130F, 0.175F, 1.0F},
+        {0.078F, 0.092F, 0.125F, 1.0F},
+    }};
+    const std::array<glm::vec4, 2> accents{{
+        {0.32F, 0.82F, 0.52F, 1.0F},
+        {0.98F, 0.68F, 0.28F, 1.0F},
+    }};
+    const glm::vec4 text_color{0.95F, 0.97F, 1.0F, 1.0F};
+    const glm::vec4 base_border{1.0F, 1.0F, 1.0F, 0.08F};
+    const glm::vec4 blue{0.10F, 0.30F, 0.80F, 1.0F};
+    const glm::vec4 green{0.10F, 0.65F, 0.25F, 1.0F};
+    const glm::vec4 red{0.85F, 0.15F, 0.15F, 1.0F};
+    const glm::vec4 selected_border{0.98F, 0.85F, 0.20F, 1.0F};
+    constexpr float base_radius = 16.0F;
+    constexpr float radius_scale = 0.125F;
+    constexpr float grid_cell_w = 280.0F;
+    constexpr float grid_cell_h = 96.0F;
+    constexpr float grid_gap = 10.0F;
+
+    probe::color_state direct_state{.value = red};
+    probe::color_state all_state{.value = blue};
+    probe::color_state selected_state{.value = green};
+    probe::radius_state radius_state{.scale = radius_scale};
+    probe::color_state border_state{.value = selected_border};
+    probe::texture_state process_label_state{.name = "avatar"};
+    probe::texture_state resource_label_state{.name = "spark"};
+
+    // Register the most specific rule first to prove specificity, not order,
+    // decides the winner. All rules are deferred until apply().
+    check("selector: #4 background rule accepted",
+          engine.add_rule("table:process:#4:background", &direct_state,
+                          &probe::apply_shape_fill));
+    check("selector: all background rule accepted",
+          engine.add_rule("table:process:all:background", &all_state,
+                          &probe::apply_shape_fill));
+    check("selector: selected background rule accepted",
+          engine.add_rule("table:process:selected:background", &selected_state,
+                          &probe::apply_shape_fill));
+    check("selector: selected radius rule accepted",
+          engine.add_rule("table:process:selected:background", &radius_state,
+                          &probe::apply_shape_radius_from_layout));
+    check("selector: selected border rule accepted",
+          engine.add_rule("table:process:selected:background", &border_state,
+                          &probe::apply_shape_border));
+    check("selector: process label texture rule accepted",
+          engine.add_rule("table:process:selected:label",
+                          &process_label_state, &probe::apply_label_texture));
+    check("selector: resource label texture rule accepted",
+          engine.add_rule("table:resources:selected:label",
+                          &resource_label_state, &probe::apply_label_texture));
+    check("selector: unknown component rejected",
+          !engine.add_rule("table:process:selected:bogus", nullptr,
+                           &probe::apply_shape_fill));
+    check("selector: unknown column rejected",
+          !engine.add_rule("table:missing:selected:background", nullptr,
+                           &probe::apply_shape_fill));
+    check("selector: malformed cell id rejected",
+          !engine.add_rule("table:process:#x:background", nullptr,
+                           &probe::apply_shape_fill));
+    check("deferred: no modifier ran during registration",
+          direct_state.hits == 0 && all_state.hits == 0 &&
+              selected_state.hits == 0 && radius_state.hits == 0 &&
+              border_state.hits == 0 && process_label_state.hits == 0 &&
+              resource_label_state.hits == 0);
+
+    // ── View/window plan and view-independent layer cache ───────────────
+    const auto &names = storage.template column<1>();
+    const auto &sizes = storage.template column<3>();
+
+    using cache_cell = std::array<std::optional<layer>, 4>;
+    using layer_cache = std::array<std::vector<cache_cell>, 2>;
+    layer_cache cache{};
+    for (auto &column : cache)
+        column.resize(kRows);
+
+    const auto make_cache_cell = [&](std::uint32_t key,
+                                     std::size_t column) {
+        cache_cell cell{};
+
+        shape_layer background{};
+        background.geometry.radii_px = {base_radius, base_radius, base_radius,
+                                        base_radius};
+        background.geometry.border_px = 1.0F;
+        background.geometry.border_soft_px = 0.8F;
+        for (auto &color : background.style.colors)
+            color = backgrounds[column];
+        background.style.border_color = base_border;
+        background.effect.effects =
+            shader_data::FX_FILL | shader_data::FX_BORDER;
+
+        tex_layer label{};
+        label.style.color = text_color;
+        label.texture.textureIndex = 0;
+        label.texture.samplerIndex = 0;
+        label.glyph.glyph_mode = 0;
+        label.glyph.px_range = 4.0F;
+        label.glyph.glyph_flags = 3U;
+
+        tex_layer value = label;
+        value.style.color = accents[column];
+
+        path_layer path{};
+        path.geometry.width = 1.5F;
+        path.geometry.point_count = 3;
+        path.geometry.points[0] = {0.0F, 0.5F};
+        const float v =
+            static_cast<float>((sizes[key] / 1000) % 12) / 11.0F;
+        path.geometry.points[1] = {0.5F, 1.0F - v};
+        path.geometry.points[2] = {1.0F, 0.5F};
+        path.style.color = accents[column];
+        path.style.color_b = accents[column];
+        path.effect.aa_width = 1.0F;
+
+        cell[0] = layer{background};
+        cell[1] = layer{label};
+        cell[2] = layer{value};
+        cell[3] = layer{path};
+        return cell;
+    };
+
+    std::size_t collected = 0;
+    for (std::size_t column = 0; column < 2; ++column)
+    {
+        for (std::size_t i = 0; i < window.size(); ++i)
+        {
+            const auto key = window.key(i);
+            cache[column][key] = make_cache_cell(key, column);
+            collected += 4;
+        }
+    }
+    check("selector: window cache collected only visible cells",
+          collected == 32);
+
+    const auto find_cached = [&](std::uint32_t key, std::size_t column,
+                                 std::size_t part) -> const layer * {
+        if (column >= cache.size() || key >= kRows)
+            return nullptr;
+        const auto &slot = cache[column][key][part];
+        return slot ? &*slot : nullptr;
+    };
+
+    const std::array<plan::span, 6> plan_spans{{
+        {phase::background, 0, 0, 5},
+        {phase::background, 1, 0, 5},
+        {phase::text, 0, 0, 5},
+        {phase::text, 1, 0, 5},
+        {phase::path, 0, 0, 5},
+        {phase::path, 1, 0, 5},
+    }};
+    const plan::result planned = plan::make_plan(
+        view, window, plan_spans, [](std::size_t) { return true; },
+        [&](std::uint32_t key, std::size_t column, std::size_t part) {
+            return find_cached(key, column, part);
+        });
+    check("selector: plan comes from view+window and has 32 entries",
+          planned.entries.size() == 32 &&
+              planned.type_counts == std::array<std::size_t, 3>{8, 16, 8});
+    bool has_non_visible_key = false;
+    for (const plan::entry &entry : planned.entries)
+        if (entry.row_key == 11)
+            has_non_visible_key = true;
+    check("selector: selected non-visible key 11 never enters the plan",
+          !has_non_visible_key);
+    check("deferred: plan did not trigger modifiers", all_state.hits == 0 &&
+                                                           direct_state.hits == 0);
+
+    // ── Layout + deferred modifiers: final layer per column/cell ───────
+    const auto layout_cell = [&](std::size_t row, std::size_t column) {
+        return probe::cell_rect{
+            static_cast<float>(column) * (grid_cell_w + grid_gap),
+            static_cast<float>(row) * (grid_cell_h + grid_gap),
+            grid_cell_w,
+            grid_cell_h,
+        };
+    };
+
+    std::vector<probe::planned_cell> cells;
+    cells.reserve(planned.entries.size());
+    for (const plan::entry &entry : planned.entries)
+    {
+        layer current = *entry.source;
+        const probe::cell_rect slot = layout_cell(entry.visible_row,
+                                                  entry.column);
+        std::visit(
+            [&](auto &typed) {
+                using T = std::decay_t<decltype(typed)>;
+                if constexpr (std::is_same_v<T, shape_layer>)
+                {
+                    typed.geometry.px_size = {slot.w, slot.h};
+                }
+                else if constexpr (std::is_same_v<T, tex_layer>)
+                {
+                    typed.geometry.px_size =
+                        entry.part == 1
+                            ? glm::vec2{
+                                  std::min(slot.w - 64.0F,
+                                           static_cast<float>(
+                                               names[entry.row_key].size()) *
+                                                   8.0F +
+                                               16.0F),
+                                  18.0F}
+                            : glm::vec2{72.0F, 28.0F};
+                }
+                else
+                {
+                    typed.geometry.px_size = {slot.w - 32.0F, 24.0F};
+                }
+            },
+            current);
+        cells.push_back(probe::planned_cell{
+            .entry =
+                {
+                    .column = entry.column,
+                    .visible_row = entry.visible_row,
+                    .row_key = entry.row_key,
+                    .part = entry.part,
+                },
+            .layer = std::move(current),
+            .place =
+                {
+                    .cell =
+                        {
+                            .visible_row = entry.visible_row,
+                            .row_key = entry.row_key,
+                            .column = entry.column,
+                        },
+                    .slot = slot,
+                },
+        });
+    }
+    check("selector: layout+plan produced one final cell per entry",
+          cells.size() == planned.entries.size());
+    check("deferred: layout did not trigger modifiers",
+          all_state.hits == 0 && direct_state.hits == 0 &&
+              selected_state.hits == 0 && radius_state.hits == 0 &&
+              border_state.hits == 0 && process_label_state.hits == 0 &&
+              resource_label_state.hits == 0);
+
+    const std::size_t applied = engine.apply(cells);
+    check("batch: seven rules applied to fourteen planned layers",
+          applied == 14);
+    check("batch: all=4 selected=2 #4=1",
+          all_state.hits == 4 && selected_state.hits == 2 &&
+              direct_state.hits == 1);
+    check("batch: layout=2 border=2 label process=2 label resource=1",
+          radius_state.hits == 2 && border_state.hits == 2 &&
+              process_label_state.hits == 2 && resource_label_state.hits == 1);
+
+    const auto find_cell = [&](std::size_t column, std::size_t part,
+                               std::uint32_t key) -> const probe::planned_cell * {
+        for (const probe::planned_cell &cell : cells)
+        {
+            if (cell.entry.column == column && cell.entry.part == part &&
+                cell.entry.row_key == key)
+                return &cell;
+        }
+        return nullptr;
+    };
+    const auto shape_of = [&](std::size_t column,
+                              std::uint32_t key) -> const shape_layer * {
+        const probe::planned_cell *cell = find_cell(column, 0, key);
+        return cell ? &std::get<shape_layer>(cell->layer) : nullptr;
+    };
+    const auto label_of = [&](std::size_t column,
+                              std::uint32_t key) -> const tex_layer * {
+        const probe::planned_cell *cell = find_cell(column, 1, key);
+        return cell ? &std::get<tex_layer>(cell->layer) : nullptr;
+    };
+
+    const shape_layer *p10 = shape_of(0, 10);
+    const shape_layer *p8 = shape_of(0, 8);
+    const shape_layer *p6 = shape_of(0, 6);
+    const shape_layer *p4 = shape_of(0, 4);
+    const shape_layer *r4 = shape_of(1, 4);
+    const tex_layer *l10 = label_of(0, 10);
+    const tex_layer *l8 = label_of(0, 8);
+    const tex_layer *l6 = label_of(0, 6);
+    const tex_layer *l4 = label_of(0, 4);
+    const tex_layer *rl10 = label_of(1, 10);
+    const tex_layer *rl6 = label_of(1, 6);
+
+    check("cascade: #4 remains red even though it was registered first",
+          p4 && p4->style.colors[0] == red);
+    check("cascade: selected row 8 is green, non-selected rows 10/6 are blue",
+          p8 && p8->style.colors[0] == green && p10 &&
+              p10->style.colors[0] == blue && p6 &&
+              p6->style.colors[0] == blue);
+    check("layout: shape size follows the layout slot",
+          p10 && p10->geometry.px_size == glm::vec2{grid_cell_w, grid_cell_h});
+    check("layout: selected modifier reads slot height",
+          p8 && p8->geometry.radii_px == glm::vec4{12.0F} && p4 &&
+              p4->geometry.radii_px == glm::vec4{12.0F} && p10 &&
+              p10->geometry.radii_px == glm::vec4{base_radius});
+    check("modifier: border applies only to selected cells",
+          p8 && p8->style.border_color == selected_border && p4 &&
+              p4->style.border_color == selected_border && p10 &&
+              p10->style.border_color == base_border);
+    check("type erasure: process label reads named texture through void* column",
+          l8 && l8->texture.textureIndex == 7 && l4 &&
+              l4->texture.textureIndex == 7 && l10 &&
+              l10->texture.textureIndex == 0 && l6 &&
+              l6->texture.textureIndex == 0);
+    check("selector isolation: resource background unchanged, resource texture is 3",
+          r4 && r4->style.colors[0] == backgrounds[1] && rl6 &&
+              rl6->texture.textureIndex == 3 && rl10 &&
+              rl10->texture.textureIndex == 0);
+
+    const layer *cached4 = find_cached(4, 0, 0);
+    const layer *cached8 = find_cached(8, 0, 0);
+    const shape_layer *cache_shape4 =
+        cached4 ? &std::get<shape_layer>(*cached4) : nullptr;
+    const shape_layer *cache_shape8 =
+        cached8 ? &std::get<shape_layer>(*cached8) : nullptr;
+    check("deferred: cache base layers are not modified",
+          cache_shape4 &&
+              cache_shape4->style.colors[0] == backgrounds[0] &&
+              cache_shape4->geometry.radii_px == glm::vec4{base_radius} &&
+              cache_shape8 && cache_shape8->style.colors[0] == backgrounds[0]);
+
+    std::println(
+        "[layer-selector] rules={} applied={} hits(all/sel/#4/radius/border/"
+        "labelP/labelR)={}/{}/{}/{}/{}/{}/{}",
+        engine.rules.size(), applied, all_state.hits, selected_state.hits,
+        direct_state.hits, radius_state.hits, border_state.hits,
+        process_label_state.hits, resource_label_state.hits);
+    if (p4 && p8 && p10)
+        std::println("[layer-selector] final process bg: #10=({:.2f},{:.2f},"
+                     "{:.2f}) #8=({:.2f},{:.2f},{:.2f}) #4=({:.2f},{:.2f},{:.2f}) "
+                     "radii #8=#4={} label tex P#8/P#4={}/{}",
+                     p10->style.colors[0].x, p10->style.colors[0].y,
+                     p10->style.colors[0].z, p8->style.colors[0].x,
+                     p8->style.colors[0].y, p8->style.colors[0].z,
+                     p4->style.colors[0].x, p4->style.colors[0].y,
+                     p4->style.colors[0].z, p4->geometry.radii_px.x,
+                     l8 ? l8->texture.textureIndex : 0,
+                     l4 ? l4->texture.textureIndex : 0);
+
+    // ── Command endpoint: layout + modifiers reach the submitted bytes ──
+    command::record_builder builder{};
+    builder.begin_rendering(command::rendering_info{});
+    const auto pipeline = reinterpret_cast<VkPipeline>(
+        static_cast<std::uintptr_t>(0x1000));
+    const auto layout_handle = reinterpret_cast<VkPipelineLayout>(
+        static_cast<std::uintptr_t>(0x2000));
+    const auto descriptor_set = reinterpret_cast<VkDescriptorSet>(
+        static_cast<std::uintptr_t>(0x3000));
+    const VkViewport viewport{0.0F, 0.0F, 800.0F, 600.0F, 0.0F, 1.0F};
+    const VkRect2D scissor{{0, 0}, {800, 600}};
+    builder.setPipeline(pipeline);
+    builder.setPipelineLayout(layout_handle);
+    builder.setDescriptorSet(descriptor_set);
+    builder.setViewport(viewport);
+    builder.setScissor(scissor);
+    builder.setCameraIndex(1);
+    builder.setDynamicUI(true);
+    builder.setMesh(kQuadMesh);
+    for (const probe::planned_cell &cell : cells)
+        std::visit(
+            [&](const auto &typed) {
+                builder.addInsteance(shader_instance::assemble(typed));
+            },
+            cell.layer);
+    builder.active_inter().trySubmit();
+    builder.end_rendering();
+
+    const auto scopes = builder.scopes_view();
+    check("selector endpoint: one rendering scope", scopes.size() == 1);
+    if (!scopes.empty())
+    {
+        const auto &rec = builder.inters[scopes[0].inter];
+        check("selector endpoint: three batches keep the plan order",
+              rec.commands.size() == 3 && rec.constants.size() == 3);
+        if (rec.commands.size() == 3 && rec.constants.size() == 3)
+        {
+            check("selector endpoint: batch counts are plan counts 8/16/8",
+                  rec.commands[0].instanceCount == planned.type_counts[0] &&
+                      rec.commands[1].instanceCount == planned.type_counts[1] &&
+                      rec.commands[2].instanceCount == planned.type_counts[2]);
+            check("selector endpoint: program order Shape/TexQuad/PathStroke",
+                  rec.constants[0].program ==
+                          shader_data::program_value<shader_data::Shape>() &&
+                      rec.constants[1].program ==
+                          shader_data::program_value<shader_data::TexQuad>() &&
+                      rec.constants[2].program ==
+                          shader_data::program_value<shader_data::PathStroke>());
+            check("selector endpoint: batch heap offsets follow the plan",
+                  rec.constants[0].address_offset == 0 &&
+                      rec.constants[1].address_offset ==
+                          planned.type_counts[0] * sizeof(shader_data::Shape) &&
+                      rec.constants[2].address_offset ==
+                          planned.type_counts[0] * sizeof(shader_data::Shape) +
+                              planned.type_counts[1] *
+                                  sizeof(shader_data::TexQuad));
+            check("selector endpoint: fixed draw state",
+                  rec.draws.size() == 1 && rec.draws[0].draw_state.valid() &&
+                      rec.draws[0].draw_state.cameraIndex == 1 &&
+                      rec.draws[0].draw_state.dynamic_ui);
+            check("selector endpoint: command data committed",
+                  rec.pendingData.empty() && rec.begin_info.has_value());
+        }
+        check("selector endpoint: one draw item", rec.draws.size() == 1);
+
+        const std::size_t shape_count = planned.type_counts[0];
+        const std::size_t tex_count = planned.type_counts[1];
+        const std::size_t path_count = planned.type_counts[2];
+        const std::size_t shape_bytes = shape_count * sizeof(shader_data::Shape);
+        const std::size_t tex_bytes = tex_count * sizeof(shader_data::TexQuad);
+        check("selector endpoint: heap bytes equal submitted layer data",
+              builder.heap.size() ==
+                  shape_bytes + tex_bytes +
+                      path_count * sizeof(shader_data::PathStroke));
+        if (builder.heap.size() >=
+            shape_bytes + tex_bytes + path_count * sizeof(shader_data::PathStroke))
+        {
+            const auto read_shape = [&](std::size_t index) {
+                return builder.heap.read<shader_data::Shape>(
+                    index * sizeof(shader_data::Shape));
+            };
+            const auto read_tex = [&](std::size_t index) {
+                return builder.heap.read<shader_data::TexQuad>(
+                    shape_bytes + index * sizeof(shader_data::TexQuad));
+            };
+            const auto h0 = read_shape(0);
+            const auto h1 = read_shape(1);
+            const auto h2 = read_shape(2);
+            const auto h3 = read_shape(3);
+            const auto h4 = read_shape(4);
+            const auto t2 = read_tex(2);
+            const auto t6 = read_tex(6);
+            const auto t12 = read_tex(12);
+
+            check("selector endpoint: submitted colors follow the cascade",
+                  h0.colors[0] == blue && h1.colors[0] == green &&
+                      h2.colors[0] == blue && h3.colors[0] == red &&
+                      h4.colors[0] == backgrounds[1]);
+            check("selector endpoint: submitted radii follow layout modifier",
+                  h1.radii_px == glm::vec4{12.0F} &&
+                      h3.radii_px == glm::vec4{12.0F} &&
+                      h0.radii_px == glm::vec4{base_radius});
+            check("selector endpoint: submitted label textures follow type-erased lookup",
+                  t2.textureIndex == 7 && t6.textureIndex == 7 &&
+                      t12.textureIndex == 3 && t2.samplerIndex == 0);
+            std::println(
+                "[layer-selector] endpoint heap: shape[0] color=({:.2f},{:.2f},"
+                "{:.2f}) px=({},{}) radius={:.1f}; shape[1] color=({:.2f},{:.2f},"
+                "{:.2f}) radius={:.1f}; shape[3] color=({:.2f},{:.2f},{:.2f}) "
+                "radius={:.1f}; labels P#8/P#4/R#6 tex={}/{}/{}",
+                h0.colors[0].x, h0.colors[0].y, h0.colors[0].z, h0.px_size.x,
+                h0.px_size.y, h0.radii_px.x, h1.colors[0].x, h1.colors[0].y,
+                h1.colors[0].z, h1.radii_px.x, h3.colors[0].x, h3.colors[0].y,
+                h3.colors[0].z, h3.radii_px.x, t2.textureIndex,
+                t6.textureIndex, t12.textureIndex);
+        }
+    }
+
+    if (fails != 0)
+        std::println("[selftest] layer selector: {} failed", fails);
+    else
+        std::println("[selftest] layer selector: all passed");
+    return fails;
+}
+
+// Standalone, framework-free submit-flow experiment.
+//
+// Route:
+//   raw backend rows
+//     -> table_views (filter/sort/limit) + range_window
+//     -> widget layout + table layout config
+//     -> per-column layer input cache (real shader_instance layers)
+//     -> selector keys
+//        table : column : cell-pattern : component-pattern
+//     -> column-owned selectorMap(static_string) -> component id handle
+//     -> handle.id_to_component(row, column) -> real typed layer
+//     -> type-erased data modifiers
+//     -> pre-submit layer cache
+//     -> batch plan built from cache data
+//     -> command::record_builder
+//
+// Selector/component ids are column-local. The engine only passes opaque ids
+// through the column's own mapping; it has no global component schema.
+namespace layer_submit_probe
+{
+    using static_string = mcs::vulkan::meta::static_string;
+    using shape_layer = shader_instance::ShapeLayers;
+    using tex_layer = shader_instance::TexQuadLayers;
+    using path_layer = shader_instance::PathStrokeLayers;
+    using layer = std::variant<shape_layer, tex_layer, path_layer>;
+
+    inline constexpr std::uint32_t invalid_component =
+        std::numeric_limits<std::uint32_t>::max();
+
+    struct selector_entry
+    {
+        static_string name{};
+        std::uint32_t id{};
+    };
+
+    // The id is column-local. selectorMap returns this small handle, and the
+    // handle keeps the resolver to the column that produced the id.
+    struct component_id
+    {
+        std::uint32_t value{invalid_component};
+        void *owner{};
+        void *(*resolve)(void *, std::uint32_t, std::size_t,
+                          std::size_t) noexcept{};
+
+        [[nodiscard]] bool valid() const noexcept
+        {
+            return resolve != nullptr && value != invalid_component;
+        }
+
+        [[nodiscard]] void *id_to_component(std::size_t row,
+                                            std::size_t column) const noexcept
+        {
+            return resolve ? resolve(owner, value, row, column) : nullptr;
+        }
+    };
+
+    struct cell_layers
+    {
+        shape_layer background{};
+        tex_layer label{};
+        tex_layer value{};
+        path_layer path{};
+    };
+
+    struct process_column_tag
+    {
+        static constexpr std::string_view name{"process"};
+        static constexpr std::size_t column_index{0};
+        static constexpr std::array<std::uint32_t, 2> selected_keys{{4, 8}};
+        static constexpr std::uint32_t background_id{0};
+        static constexpr std::uint32_t label_id{1};
+        static constexpr std::uint32_t value_id{2};
+        static constexpr std::uint32_t path_id{3};
+        static constexpr std::uint32_t label_texture{7};
+        static constexpr static_string label_texture_name{"avatar"};
+        static constexpr std::array<selector_entry, 4> selectors{{
+            {static_string{"background"}, background_id},
+            {static_string{"label"}, label_id},
+            {static_string{"value"}, value_id},
+            {static_string{"path"}, path_id},
+        }};
+    };
+
+    struct resources_column_tag
+    {
+        static constexpr std::string_view name{"resources"};
+        static constexpr std::size_t column_index{1};
+        static constexpr std::array<std::uint32_t, 1> selected_keys{{6}};
+        static constexpr std::uint32_t background_id{4};
+        static constexpr std::uint32_t label_id{5};
+        static constexpr std::uint32_t value_id{6};
+        static constexpr std::uint32_t path_id{7};
+        static constexpr std::uint32_t label_texture{3};
+        static constexpr static_string label_texture_name{"spark"};
+        static constexpr std::array<selector_entry, 4> selectors{{
+            {static_string{"background"}, background_id},
+            {static_string{"label"}, label_id},
+            {static_string{"value"}, value_id},
+            {static_string{"sparkline"}, path_id},
+        }};
+    };
+
+    template <class Tag>
+    struct column_model
+    {
+        using tag = Tag;
+        static constexpr std::string_view name{Tag::name};
+        static constexpr std::size_t column_index{Tag::column_index};
+
+        std::vector<cell_layers> cells{};
+
+        [[nodiscard]] static std::span<const selector_entry>
+        selectorEntries() noexcept
+        {
+            return {Tag::selectors.data(), Tag::selectors.size()};
+        }
+
+        [[nodiscard]] bool cellSelected(std::uint32_t row_key) const noexcept
+        {
+            for (const std::uint32_t key : Tag::selected_keys)
+                if (key == row_key)
+                    return true;
+            return false;
+        }
+
+        [[nodiscard]] component_id selectorMap(static_string name) noexcept
+        {
+            for (const selector_entry &entry : Tag::selectors)
+                if (entry.name.view() == name.view())
+                    return component_id{entry.id, this, &resolve_component};
+            return {};
+        }
+
+        static void *resolve_component(void *owner, std::uint32_t id,
+                                       std::size_t row,
+                                       std::size_t column) noexcept
+        {
+            auto &self = *static_cast<column_model *>(owner);
+            if (column != Tag::column_index || row >= self.cells.size())
+                return nullptr;
+            cell_layers &cell = self.cells[row];
+            if (id == Tag::background_id)
+                return &cell.background;
+            if (id == Tag::label_id)
+                return &cell.label;
+            if (id == Tag::value_id)
+                return &cell.value;
+            if (id == Tag::path_id)
+                return &cell.path;
+            return nullptr;
+        }
+    };
+
+    using process_column = column_model<process_column_tag>;
+    using resources_column = column_model<resources_column_tag>;
+
+    struct column_binding
+    {
+        std::string_view name{};
+        void *object{};
+        std::span<const selector_entry> (*entries)(void *) noexcept{};
+        component_id (*selector_map)(void *, static_string) noexcept{};
+        bool (*cell_selected)(void *, std::uint32_t) noexcept{};
+    };
+
+    template <class Column>
+    std::span<const selector_entry> entries_thunk(void *) noexcept
+    {
+        return Column::selectorEntries();
+    }
+
+    template <class Column>
+    component_id selector_map_thunk(void *object, static_string name) noexcept
+    {
+        return static_cast<Column *>(object)->selectorMap(name);
+    }
+
+    template <class Column>
+    bool cell_selected_thunk(void *object, std::uint32_t row_key) noexcept
+    {
+        return static_cast<Column *>(object)->cellSelected(row_key);
+    }
+
+    template <class Column>
+    column_binding bind_column(Column &column) noexcept
+    {
+        return column_binding{
+            .name = Column::name,
+            .object = &column,
+            .entries = &entries_thunk<Column>,
+            .selector_map = &selector_map_thunk<Column>,
+            .cell_selected = &cell_selected_thunk<Column>,
+        };
+    }
+
+    inline constexpr bool glob_match(std::string_view pattern,
+                                     std::string_view text) noexcept
+    {
+        std::size_t p = 0;
+        std::size_t t = 0;
+        std::size_t star = std::string_view::npos;
+        std::size_t retry = 0;
+        while (t < text.size())
+        {
+            if (p < pattern.size() &&
+                (pattern[p] == '?' || pattern[p] == text[t]))
+            {
+                ++p;
+                ++t;
+            }
+            else if (p < pattern.size() && pattern[p] == '*')
+            {
+                star = p++;
+                retry = t;
+            }
+            else if (star != std::string_view::npos)
+            {
+                p = star + 1;
+                t = ++retry;
+            }
+            else
+            {
+                return false;
+            }
+        }
+        while (p < pattern.size() && pattern[p] == '*')
+            ++p;
+        return p == pattern.size();
+    }
+
+    struct selector_key
+    {
+        std::array<std::string_view, 4> parts{};
+        bool valid{};
+    };
+
+    inline constexpr selector_key parse_selector_key(
+        std::string_view key) noexcept
+    {
+        selector_key out{};
+        std::size_t start = 0;
+        std::size_t count = 0;
+        for (std::size_t i = 0; i <= key.size(); ++i)
+        {
+            if (i != key.size() && key[i] != ':')
+                continue;
+            if (count >= out.parts.size() || i == start)
+                return {};
+            out.parts[count++] = key.substr(start, i - start);
+            start = i + 1;
+        }
+        out.valid = count == out.parts.size();
+        return out;
+    }
+
+    inline bool cell_key_matches(std::string_view pattern,
+                                 std::uint32_t row_key,
+                                 std::size_t visible_row,
+                                 bool selected)
+    {
+        if (selected && glob_match(pattern, "selected"))
+            return true;
+        if ((visible_row & 1U) != 0U)
+        {
+            if (glob_match(pattern, "odd"))
+                return true;
+        }
+        else if (glob_match(pattern, "even"))
+        {
+            return true;
+        }
+        return glob_match(pattern, std::format("#{}", row_key));
+    }
+} // namespace layer_submit_probe
+
+// Small independent selector/column mapping experiment. It proves that the
+// mapping is column-owned, that ids are column-local, and that
+// selectorMap(...).id_to_component(row, column) reaches the real typed layer.
+static int layer_selector_map_selftest()
+{
+    int fails = 0;
+    const auto check = [&](std::string_view what, bool ok) {
+        std::println("  {} {}", ok ? "PASS" : "FAIL", what);
+        if (!ok)
+            ++fails;
+    };
+
+    namespace probe = layer_submit_probe;
+    probe::process_column process{};
+    probe::resources_column resources{};
+    process.cells.resize(2);
+    resources.cells.resize(2);
+
+    const auto p_background =
+        process.selectorMap(static_string{"background"});
+    const auto p_label = process.selectorMap(static_string{"label"});
+    const auto r_background =
+        resources.selectorMap(static_string{"background"});
+    const auto r_label = resources.selectorMap(static_string{"label"});
+    const auto r_sparkline =
+        resources.selectorMap(static_string{"sparkline"});
+
+    check("map: process background is column-local id 0",
+          p_background.valid() &&
+              p_background.value == probe::process_column_tag::background_id);
+    check("map: resources background is column-local id 4",
+          r_background.valid() &&
+              r_background.value == probe::resources_column_tag::background_id);
+    check("map: same component name maps independently in each column",
+          p_label.valid() && r_label.valid() &&
+              p_label.value == probe::process_column_tag::label_id &&
+              r_label.value == probe::resources_column_tag::label_id &&
+              p_label.value != r_label.value);
+    check("map: resources sparkline resolves to column-local id 7",
+          r_sparkline.valid() &&
+              r_sparkline.value == probe::resources_column_tag::path_id);
+    check("map: selector names stay column-private",
+          !process.selectorMap(static_string{"sparkline"}).valid() &&
+              !resources.selectorMap(static_string{"path"}).valid() &&
+              !process.selectorMap(static_string{"bogus"}).valid());
+
+    check("resolve: background handle reaches ShapeLayers in process row 0",
+          p_background.id_to_component(0, 0) ==
+              &process.cells[0].background);
+    check("resolve: label handle reaches TexQuadLayers in process row 1",
+          p_label.id_to_component(1, 0) == &process.cells[1].label);
+    check("resolve: resources sparkline reaches PathStrokeLayers",
+          r_sparkline.id_to_component(0, 1) ==
+              &resources.cells[0].path);
+    check("resolve: column and row coordinates are checked",
+          p_background.id_to_component(0, 1) == nullptr &&
+              r_background.id_to_component(0, 0) == nullptr &&
+              p_background.id_to_component(2, 0) == nullptr);
+
+    auto *shape =
+        static_cast<shader_instance::ShapeLayers *>(
+            p_background.id_to_component(0, 0));
+    const glm::vec4 marker{0.25F, 0.50F, 0.75F, 1.0F};
+    shape->style.colors[0] = marker;
+    check("resolve: void* is the live typed layer, not a copy",
+          process.cells[0].background.style.colors[0] == marker);
+
+    const auto ids_for = [](const auto &column, std::string_view pattern) {
+        std::vector<std::uint32_t> ids;
+        for (const probe::selector_entry &entry : column.selectorEntries())
+            if (probe::glob_match(pattern, entry.name.view()))
+                ids.push_back(entry.id);
+        return ids;
+    };
+    check("wildcard: la* matches only labels, with distinct local ids",
+          ids_for(process, "la*") == std::vector<std::uint32_t>{1} &&
+              ids_for(resources, "la*") ==
+                  std::vector<std::uint32_t>{5});
+    check("wildcard: * enumerates each column's own local ids",
+          ids_for(process, "*") ==
+                  std::vector<std::uint32_t>{0, 1, 2, 3} &&
+              ids_for(resources, "*") ==
+                  std::vector<std::uint32_t>{4, 5, 6, 7});
+    check("wildcard: spark* matches resource sparkline, not process path",
+          ids_for(resources, "spark*") ==
+                  std::vector<std::uint32_t>{7} &&
+              ids_for(process, "spark*").empty());
+
+    const auto parsed =
+        probe::parse_selector_key("table:process:#4:background");
+    check("key: four colon-separated segments are parsed",
+          parsed.valid && parsed.parts[0] == "table" &&
+              parsed.parts[1] == "process" && parsed.parts[2] == "#4" &&
+              parsed.parts[3] == "background");
+    check("key: malformed key is rejected",
+          !probe::parse_selector_key("table:process:#4").valid &&
+              !probe::parse_selector_key("table::selected:background").valid);
+    check("cell filter: selected and #id match only the intended cell",
+          probe::cell_key_matches("selected", 4, 3, true) &&
+              !probe::cell_key_matches("selected", 10, 0, false) &&
+              probe::cell_key_matches("#4", 4, 3, true) &&
+              !probe::cell_key_matches("#4", 8, 1, true));
+
+    std::println(
+        "[submit-flow/selector-map] entries P/R={}/{} local ids P=0..3 "
+        "R=4..7; exact+wildcard handles resolve through id_to_component",
+        probe::process_column::selectorEntries().size(),
+        probe::resources_column::selectorEntries().size());
+
+    if (fails != 0)
+        std::println("[selftest] layer selector map: {} failed", fails);
+    else
+        std::println("[selftest] layer selector map: all passed");
+    return fails;
+}
+
+// One end-to-end test function for the full route: raw data, view/window,
+// widget+table layout, selector rules, pre-submit layer cache, batch plan, and
+// record_builder bytes.
+static int layer_submit_pipeline_selftest()
+{
+    int fails = 0;
+    const auto check = [&](std::string_view what, bool ok) {
+        std::println("  {} {}", ok ? "PASS" : "FAIL", what);
+        if (!ok)
+            ++fails;
+    };
+
+    using namespace mcs::vulkan::table;
+    using namespace mcs::vulkan::table::ops_views;
+    using Row = table_ui::backend_impl::row;
+    using Status = table_ui::backend_impl::Status;
+    using Kind = table_ui::backend_impl::Kind;
+    namespace probe = layer_submit_probe;
+    using shape_layer = probe::shape_layer;
+    using tex_layer = probe::tex_layer;
+    using path_layer = probe::path_layer;
+
+    // ── 1. Raw backend rows and view/window filtering ──────────────────
+    constexpr std::size_t kRows = 12;
+    soa_table<Row> storage;
+    storage.reserve(kRows);
+    for (std::size_t i = 0; i < kRows; ++i)
+    {
+        Row row{};
+        row.id = static_cast<std::int64_t>(i);
+        row.name = std::format("row-{:02}", i);
+        row.status = (i % 2 == 0) ? Status::ready : Status::busy;
+        row.size_bytes = static_cast<std::int64_t>(i) * 1000;
+        row.modified_at = "2026-12-19T00:00:00Z";
+        row.kind = (i % 2 == 1) ? Kind::png : Kind::gltf;
+        row.path = std::format("/row/{:02}", i);
+        storage.push_back(std::move(row));
+    }
+    check("flow: raw backend table has 12 rows", storage.size() == kRows);
+
+    table_views<Row> view{storage};
+    {
+        filter_eq<"status", Status> ready{Status::ready};
+        sort_by<"size_bytes"> desc{false};
+        limit page{0, 4};
+        run_views(view, ready, desc, page);
+    }
+    table_ui::range_window<table_views<Row>> window{&view, 0, 4};
+    check("flow: filter+sort+limit+window gives {10,8,6,4}",
+          view.index() == std::vector<std::uint32_t>{10, 8, 6, 4} &&
+              window.size() == 4);
+
+    // ── 2. Widget layout information + table layout configuration ──────
+    struct rect
+    {
+        float x{};
+        float y{};
+        float w{};
+        float h{};
+    };
+    struct widget_layout
+    {
+        rect frame{};
+        float pixel_w{800.0F};
+        float pixel_h{600.0F};
+    };
+    struct table_layout_config
+    {
+        float header_h{36.0F};
+        float pad_x{12.0F};
+        float pad_y{10.0F};
+        std::array<float, 2> column_w{300.0F, 240.0F};
+        float column_gap{12.0F};
+        float row_h{96.0F};
+        float row_gap{10.0F};
+        float block_radius{12.0F};
+        float inset_x{10.0F};
+        float label_y{10.0F};
+        float label_h{18.0F};
+        float value_y{32.0F};
+        float value_h{24.0F};
+        float path_y{62.0F};
+        float path_h{22.0F};
+    };
+    struct component_rects
+    {
+        rect background{};
+        rect label{};
+        rect value{};
+        rect path{};
+    };
+
+    const widget_layout widget{
+        rect{40.0F, 30.0F, 620.0F, 500.0F},
+        800.0F,
+        600.0F,
+    };
+    const table_layout_config table{};
+
+    const auto cell_rect_of = [&](std::size_t visible_row,
+                                  std::size_t column) {
+        float x = widget.frame.x + table.pad_x;
+        for (std::size_t c = 0; c < column; ++c)
+            x += table.column_w[c] + table.column_gap;
+        const float y = widget.frame.y + table.header_h + table.pad_y +
+                        static_cast<float>(visible_row) *
+                            (table.row_h + table.row_gap);
+        return rect{x, y, table.column_w[column], table.row_h};
+    };
+    const auto component_rects_of = [&](const rect &cell) {
+        const float inner_w = cell.w - table.inset_x * 2.0F;
+        return component_rects{
+            cell,
+            rect{cell.x + table.inset_x, cell.y + table.label_y, inner_w,
+                 table.label_h},
+            rect{cell.x + table.inset_x, cell.y + table.value_y, inner_w,
+                 table.value_h},
+            rect{cell.x + table.inset_x, cell.y + table.path_y, inner_w,
+                 table.path_h},
+        };
+    };
+    const auto model_for = [&](const rect &r) {
+        const glm::vec2 center{
+            r.x / widget.pixel_w * 2.0F - 1.0F + r.w / widget.pixel_w,
+            r.y / widget.pixel_h * 2.0F - 1.0F + r.h / widget.pixel_h,
+        };
+        const glm::vec2 scale{
+            r.w / widget.pixel_w * 2.0F,
+            r.h / widget.pixel_h * 2.0F,
+        };
+        return glm::translate(glm::mat4{1.0F},
+                              glm::vec3{center.x, center.y, 0.0F}) *
+               glm::scale(glm::mat4{1.0F},
+                          glm::vec3{scale.x, scale.y, 1.0F});
+    };
+
+    bool layout_fits = true;
+    for (std::size_t row = 0; row < window.size(); ++row)
+        for (std::size_t column = 0; column < 2; ++column)
+        {
+            const rect cell = cell_rect_of(row, column);
+            layout_fits =
+                layout_fits && cell.x >= widget.frame.x &&
+                cell.y >= widget.frame.y &&
+                cell.x + cell.w <= widget.frame.x + widget.frame.w &&
+                cell.y + cell.h <= widget.frame.y + widget.frame.h;
+        }
+    const bool widget_inside_view =
+        widget.frame.x >= 0.0F && widget.frame.y >= 0.0F &&
+        widget.frame.x + widget.frame.w <= widget.pixel_w &&
+        widget.frame.y + widget.frame.h <= widget.pixel_h;
+    check("flow: widget frame lies inside the pixel view", widget_inside_view);
+    check("flow: table slots fit inside the widget content frame",
+          layout_fits);
+
+    // ── 3. Per-column layer input set from layout + raw row data ────────
+    probe::process_column process{};
+    probe::resources_column resources{};
+    process.cells.resize(window.size());
+    resources.cells.resize(window.size());
+
+    const auto &sizes = storage.template column<3>();
+    const std::array<glm::vec4, 2> backgrounds{{
+        {0.105F, 0.130F, 0.175F, 1.0F},
+        {0.078F, 0.092F, 0.125F, 1.0F},
+    }};
+    const std::array<glm::vec4, 2> accents{{
+        {0.32F, 0.82F, 0.52F, 1.0F},
+        {0.98F, 0.68F, 0.28F, 1.0F},
+    }};
+    const glm::vec4 text_color{0.95F, 0.97F, 1.0F, 1.0F};
+    const glm::vec4 base_border{1.0F, 1.0F, 1.0F, 0.08F};
+    const glm::vec4 selected_fill{0.16F, 0.45F, 0.90F, 1.0F};
+    const glm::vec4 selected_border{0.98F, 0.85F, 0.20F, 1.0F};
+    const glm::vec4 direct_fill{0.92F, 0.35F, 0.12F, 1.0F};
+    const glm::vec4 label_override{0.95F, 0.80F, 0.25F, 1.0F};
+    const glm::vec4 resource_path_override{0.90F, 0.25F, 0.75F, 1.0F};
+    constexpr float base_radius = 12.0F;
+    constexpr float selected_radius = 18.0F;
+    constexpr float base_path_width = 1.5F;
+    constexpr float process_path_width = 2.25F;
+    constexpr float resource_path_width = 3.0F;
+
+    const auto fill_cell = [&](probe::cell_layers &cell,
+                               std::size_t visible_row, std::size_t column,
+                               std::uint32_t row_key,
+                               const glm::vec4 &background_color,
+                               const glm::vec4 &accent_color,
+                               std::uint32_t label_texture) {
+        const rect slot = cell_rect_of(visible_row, column);
+        const component_rects parts = component_rects_of(slot);
+
+        shape_layer &background = cell.background;
+        background.mvp.model = model_for(parts.background);
+        background.geometry.px_size = {parts.background.w,
+                                       parts.background.h};
+        background.geometry.radii_px = glm::vec4{table.block_radius};
+        background.geometry.border_px = 1.0F;
+        background.geometry.border_soft_px = 0.8F;
+        for (auto &color : background.style.colors)
+            color = background_color;
+        background.style.border_color = base_border;
+        background.effect.effects =
+            shader_data::FX_FILL | shader_data::FX_BORDER;
+
+        tex_layer &label = cell.label;
+        label.mvp.model = model_for(parts.label);
+        label.geometry.px_size = {parts.label.w, parts.label.h};
+        label.style.color = text_color;
+        label.style.opacity = 1.0F;
+        label.texture.textureIndex = label_texture;
+        label.texture.samplerIndex = 0U;
+        label.glyph.glyph_mode = 0U;
+        label.glyph.px_range = 4.0F;
+        label.glyph.glyph_flags = 3U;
+
+        tex_layer &value = cell.value;
+        value.mvp.model = model_for(parts.value);
+        value.geometry.px_size = {parts.value.w, parts.value.h};
+        value.style.color = accent_color;
+        value.style.opacity = 1.0F;
+        value.texture.textureIndex = 0U;
+        value.texture.samplerIndex = 0U;
+        value.glyph.glyph_mode = 0U;
+        value.glyph.px_range = 4.0F;
+        value.glyph.glyph_flags = 3U;
+
+        path_layer &path = cell.path;
+        path.mvp.model = model_for(parts.path);
+        path.geometry.px_size = {parts.path.w, parts.path.h};
+        path.geometry.width = base_path_width;
+        path.geometry.point_count = 3U;
+        const float v =
+            static_cast<float>((sizes[row_key] / 1000) % 12) / 11.0F;
+        path.geometry.points[0] = {0.0F, 0.5F};
+        path.geometry.points[1] = {0.5F, 1.0F - v};
+        path.geometry.points[2] = {1.0F, 0.5F};
+        path.style.color = accent_color;
+        path.style.color_b = accent_color;
+        path.effect.aa_width = 1.0F;
+    };
+
+    for (std::size_t row = 0; row < window.size(); ++row)
+    {
+        const std::uint32_t key = window.key(row);
+        fill_cell(process.cells[row], row, 0, key, backgrounds[0],
+                  accents[0], probe::process_column_tag::label_texture);
+        fill_cell(resources.cells[row], row, 1, key, backgrounds[1],
+                  accents[1], probe::resources_column_tag::label_texture);
+    }
+    const std::size_t input_cells =
+        process.cells.size() + resources.cells.size();
+    const std::size_t input_layers = input_cells * 4;
+    check("flow: widget/table layout yields 8 cells and 32 layer inputs",
+          input_cells == 8 && input_layers == 32);
+
+    // ── 4. Selector rules over the input layer set ──────────────────────
+    // Key grammar: table : column : cell : component.
+    // Columns own selectorMap(name) -> component_id, and every resolved
+    // component_id resolves its own void* row/column layer through the column.
+    struct rule_context
+    {
+        std::uint32_t row_key{};
+        std::size_t visible_row{};
+        std::size_t column{};
+        std::string_view column_name{};
+        std::uint32_t component_id{};
+        std::string_view component_name{};
+    };
+    struct rule
+    {
+        std::string_view key{};
+        void *state{};
+        void (*apply)(void *, void *, const rule_context &){};
+        std::size_t hits{};
+    };
+    struct background_state
+    {
+        glm::vec4 fill{};
+        glm::vec4 border{};
+        float radius{};
+    };
+    struct fill_state
+    {
+        glm::vec4 fill{};
+    };
+    struct label_state
+    {
+        glm::vec4 color{};
+    };
+    struct path_state
+    {
+        float width{};
+        glm::vec4 color{};
+    };
+
+    const auto apply_background_style =
+        +[](void *state, void *layer, const rule_context &) {
+            const auto &style = *static_cast<background_state *>(state);
+            auto &shape = *static_cast<shape_layer *>(layer);
+            for (auto &color : shape.style.colors)
+                color = style.fill;
+            shape.style.border_color = style.border;
+            shape.geometry.radii_px = glm::vec4{style.radius};
+        };
+    const auto apply_direct_fill =
+        +[](void *state, void *layer, const rule_context &) {
+            const auto &style = *static_cast<fill_state *>(state);
+            auto &shape = *static_cast<shape_layer *>(layer);
+            for (auto &color : shape.style.colors)
+                color = style.fill;
+        };
+    const auto apply_label_color =
+        +[](void *state, void *layer, const rule_context &) {
+            const auto &style = *static_cast<label_state *>(state);
+            auto &label = *static_cast<tex_layer *>(layer);
+            label.style.color = style.color;
+        };
+    const auto apply_path_style =
+        +[](void *state, void *layer, const rule_context &) {
+            const auto &style = *static_cast<path_state *>(state);
+            auto &path = *static_cast<path_layer *>(layer);
+            path.geometry.width = style.width;
+            path.style.color = style.color;
+            path.style.color_b = style.color;
+        };
+
+    background_state selected_background_state{
+        selected_fill, selected_border, selected_radius};
+    fill_state direct_background_state{direct_fill};
+    label_state label_state_value{label_override};
+    path_state process_path_state{process_path_width, accents[0]};
+    path_state resource_path_state{resource_path_width,
+                                   resource_path_override};
+
+    std::vector<rule> rules;
+    rules.push_back(
+        {std::string_view{"table:*:selected:background"},
+         &selected_background_state, apply_background_style});
+    rules.push_back(
+        {std::string_view{"table:process:#4:background"},
+         &direct_background_state, apply_direct_fill});
+    rules.push_back(
+        {std::string_view{"table:*:*:la*"}, &label_state_value,
+         apply_label_color});
+    rules.push_back(
+        {std::string_view{"table:resources:*:spark*"},
+         &resource_path_state, apply_path_style});
+    rules.push_back(
+        {std::string_view{"table:process:*:path"}, &process_path_state,
+         apply_path_style});
+    check("flow: selector route registers five keyed modification rules",
+          rules.size() == 5);
+
+    const std::array<probe::column_binding, 2> bindings{{
+        probe::bind_column(process),
+        probe::bind_column(resources),
+    }};
+
+    std::size_t invalid_rule_count = 0;
+    bool mapping_failed = false;
+    std::size_t selector_map_calls = 0;
+    std::size_t id_to_component_calls = 0;
+    std::size_t selector_applied = 0;
+    for (rule &current_rule : rules)
+    {
+        const probe::selector_key parsed =
+            probe::parse_selector_key(current_rule.key);
+        if (!parsed.valid)
+        {
+            ++invalid_rule_count;
+            continue;
+        }
+        if (!probe::glob_match(parsed.parts[0], "table"))
+            continue;
+
+        for (std::size_t row = 0; row < window.size(); ++row)
+        {
+            const std::uint32_t row_key = window.key(row);
+            for (std::size_t column = 0; column < bindings.size(); ++column)
+            {
+                const probe::column_binding &binding = bindings[column];
+                if (!probe::glob_match(parsed.parts[1], binding.name))
+                    continue;
+                const bool selected =
+                    binding.cell_selected(binding.object, row_key);
+                if (!probe::cell_key_matches(parsed.parts[2], row_key, row,
+                                             selected))
+                    continue;
+
+                const auto entries = binding.entries(binding.object);
+                for (const probe::selector_entry &entry : entries)
+                {
+                    if (!probe::glob_match(parsed.parts[3],
+                                           entry.name.view()))
+                        continue;
+                    ++selector_map_calls;
+                    const probe::component_id component =
+                        binding.selector_map(binding.object, entry.name);
+                    if (!component.valid())
+                    {
+                        mapping_failed = true;
+                        continue;
+                    }
+                    void *layer = component.id_to_component(row, column);
+                    ++id_to_component_calls;
+                    if (layer == nullptr)
+                    {
+                        mapping_failed = true;
+                        continue;
+                    }
+                    const rule_context context{
+                        row_key,
+                        row,
+                        column,
+                        binding.name,
+                        entry.id,
+                        entry.name.view(),
+                    };
+                    current_rule.apply(current_rule.state, layer, context);
+                    ++current_rule.hits;
+                    ++selector_applied;
+                }
+            }
+        }
+    }
+    check("flow: every selector rule key has four colon-separated segments",
+          invalid_rule_count == 0);
+    check("flow: selectorMap + id_to_component resolve every matched target",
+          !mapping_failed && selector_map_calls == id_to_component_calls &&
+              selector_applied == selector_map_calls);
+    check("flow: selector hits are selected backgrounds(3), direct(1), "
+          "labels(8), resource sparklines(4), process paths(4)",
+          rules.size() == 5 && rules[0].hits == 3 && rules[1].hits == 1 &&
+              rules[2].hits == 8 && rules[3].hits == 4 &&
+              rules[4].hits == 4);
+    check("flow: exactly 20 column-mapped layers were modified",
+          selector_map_calls == 20 && id_to_component_calls == 20 &&
+              selector_applied == 20);
+
+    // ── 5. Pre-submit layer cache after selector rules ──────────────────
+    struct cache_entry
+    {
+        std::uint32_t row_key{};
+        std::size_t visible_row{};
+        std::size_t column{};
+        std::uint32_t component_id{};
+        std::string_view component{};
+        probe::layer layer{};
+    };
+    std::vector<cache_entry> cache;
+    cache.reserve(input_layers);
+    const auto append_cell = [&](std::size_t row, std::size_t column,
+                                 const probe::cell_layers &cell,
+                                 std::uint32_t background_id,
+                                 std::uint32_t label_id,
+                                 std::uint32_t value_id,
+                                 std::uint32_t path_id,
+                                 std::string_view path_name) {
+        const std::uint32_t row_key = window.key(row);
+        cache.push_back({row_key, row, column, background_id, "background",
+                         probe::layer{cell.background}});
+        cache.push_back({row_key, row, column, label_id, "label",
+                         probe::layer{cell.label}});
+        cache.push_back({row_key, row, column, value_id, "value",
+                         probe::layer{cell.value}});
+        cache.push_back({row_key, row, column, path_id, path_name,
+                         probe::layer{cell.path}});
+    };
+    for (std::size_t row = 0; row < window.size(); ++row)
+    {
+        append_cell(
+            row, 0, process.cells[row],
+            probe::process_column_tag::background_id,
+            probe::process_column_tag::label_id,
+            probe::process_column_tag::value_id,
+            probe::process_column_tag::path_id, "path");
+        append_cell(
+            row, 1, resources.cells[row],
+            probe::resources_column_tag::background_id,
+            probe::resources_column_tag::label_id,
+            probe::resources_column_tag::value_id,
+            probe::resources_column_tag::path_id, "sparkline");
+    }
+    check("flow: pre-submit cache holds 32 final layers",
+          cache.size() == 32);
+
+    const auto find_cached =
+        [&](std::uint32_t key, std::size_t column,
+            std::string_view component) -> const probe::layer * {
+        for (const cache_entry &entry : cache)
+            if (entry.row_key == key && entry.column == column &&
+                entry.component == component)
+                return &entry.layer;
+        return nullptr;
+    };
+    const auto cached_shape = [&](std::uint32_t key,
+                                  std::size_t column) -> const shape_layer * {
+        const probe::layer *layer =
+            find_cached(key, column, "background");
+        return layer ? &std::get<shape_layer>(*layer) : nullptr;
+    };
+    const auto cached_label = [&](std::uint32_t key,
+                                  std::size_t column) -> const tex_layer * {
+        const probe::layer *layer = find_cached(key, column, "label");
+        return layer ? &std::get<tex_layer>(*layer) : nullptr;
+    };
+    const auto cached_path = [&](std::uint32_t key, std::size_t column,
+                                 std::string_view component)
+        -> const path_layer * {
+        const probe::layer *layer = find_cached(key, column, component);
+        return layer ? &std::get<path_layer>(*layer) : nullptr;
+    };
+
+    const shape_layer *cached_s8 = cached_shape(8, 0);
+    const shape_layer *cached_s4 = cached_shape(4, 0);
+    const shape_layer *cached_s10 = cached_shape(10, 0);
+    const shape_layer *cached_r6 = cached_shape(6, 1);
+    check("flow: cached backgrounds contain selected and direct results",
+          cached_s8 && cached_s8->style.colors[0] == selected_fill &&
+              cached_s4 && cached_s4->style.colors[0] == direct_fill &&
+              cached_s10 &&
+              cached_s10->style.colors[0] == backgrounds[0] &&
+              cached_r6 && cached_r6->style.colors[0] == selected_fill);
+    check("flow: direct rule overrides fill only; selected radius/border stay",
+          cached_s8 && cached_s4 && cached_s10 &&
+              cached_s8->geometry.radii_px ==
+                  glm::vec4{selected_radius} &&
+              cached_s4->geometry.radii_px ==
+                  glm::vec4{selected_radius} &&
+              cached_s4->style.border_color == selected_border &&
+              cached_s10->geometry.radii_px == glm::vec4{base_radius});
+
+    const tex_layer *cached_l4 = cached_label(4, 0);
+    const tex_layer *cached_lr6 = cached_label(6, 1);
+    const tex_layer *cached_l10 = cached_label(10, 0);
+    check("flow: cached labels follow wildcard rule and column textures",
+          cached_l4 && cached_l4->style.color == label_override &&
+              cached_l4->texture.textureIndex ==
+                  probe::process_column_tag::label_texture &&
+              cached_lr6 && cached_lr6->style.color == label_override &&
+              cached_lr6->texture.textureIndex ==
+                  probe::resources_column_tag::label_texture &&
+              cached_l10 && cached_l10->style.color == label_override);
+
+    const path_layer *cached_p4 =
+        cached_path(4, 0, "path");
+    const path_layer *cached_pr6 =
+        cached_path(6, 1, "sparkline");
+    check("flow: path rules use per-column component names",
+          cached_p4 &&
+              cached_p4->geometry.width == process_path_width &&
+              cached_p4->style.color == accents[0] &&
+              cached_pr6 &&
+              cached_pr6->geometry.width == resource_path_width &&
+              cached_pr6->style.color == resource_path_override);
+
+    // ── 6. Plan over the cache: batch optimization by layer program ─────
+    struct submit_plan_batch
+    {
+        std::uint8_t phase{};
+        std::size_t begin{};
+        std::size_t count{};
+    };
+    struct submit_plan
+    {
+        std::vector<std::size_t> order{};
+        std::vector<submit_plan_batch> batches{};
+    };
+    const auto phase_of = [](const probe::layer &layer) -> std::uint8_t {
+        if (std::holds_alternative<shape_layer>(layer))
+            return 0U;
+        if (std::holds_alternative<tex_layer>(layer))
+            return 1U;
+        return 2U;
+    };
+    const auto make_submit_plan =
+        [&](const std::vector<cache_entry> &entries) {
+            submit_plan result{};
+            result.order.resize(entries.size());
+            for (std::size_t i = 0; i < entries.size(); ++i)
+                result.order[i] = i;
+            std::stable_sort(
+                result.order.begin(), result.order.end(),
+                [&](std::size_t lhs, std::size_t rhs) {
+                    return phase_of(entries[lhs].layer) <
+                           phase_of(entries[rhs].layer);
+                });
+            for (std::size_t i = 0; i < result.order.size();)
+            {
+                const std::uint8_t phase =
+                    phase_of(entries[result.order[i]].layer);
+                std::size_t end = i + 1;
+                while (end < result.order.size() &&
+                       phase_of(entries[result.order[end]].layer) == phase)
+                    ++end;
+                result.batches.push_back({phase, i, end - i});
+                i = end;
+            }
+            return result;
+        };
+
+    const submit_plan planned = make_submit_plan(cache);
+    check("flow: plan consumes all 32 cached layers",
+          planned.order.size() == 32);
+    check("flow: plan groups Shape/Texture/PathStroke batches as 8/16/8",
+          planned.batches.size() == 3 &&
+              planned.batches[0].phase == 0 &&
+              planned.batches[0].begin == 0 &&
+              planned.batches[0].count == 8 &&
+              planned.batches[1].phase == 1 &&
+              planned.batches[1].begin == 8 &&
+              planned.batches[1].count == 16 &&
+              planned.batches[2].phase == 2 &&
+              planned.batches[2].begin == 24 &&
+              planned.batches[2].count == 8);
+
+    // ── 7. command::record_builder consumes the planned cache ──────────
+    const auto pipeline = reinterpret_cast<VkPipeline>(
+        static_cast<std::uintptr_t>(0x1000));
+    const auto pipeline_layout = reinterpret_cast<VkPipelineLayout>(
+        static_cast<std::uintptr_t>(0x2000));
+    const auto descriptor_set = reinterpret_cast<VkDescriptorSet>(
+        static_cast<std::uintptr_t>(0x3000));
+    const VkViewport viewport{0.0F, 0.0F, 800.0F, 600.0F, 0.0F, 1.0F};
+    const VkRect2D scissor{{0, 0}, {800, 600}};
+    const auto configure = [&](command::record_builder &builder) {
+        builder.begin_rendering(command::rendering_info{});
+        builder.setPipeline(pipeline);
+        builder.setPipelineLayout(pipeline_layout);
+        builder.setDescriptorSet(descriptor_set);
+        builder.setViewport(viewport);
+        builder.setScissor(scissor);
+        builder.setCameraIndex(1);
+        builder.setDynamicUI(true);
+        builder.setMesh(kQuadMesh);
+    };
+    const auto add_layers = [&](command::record_builder &builder,
+                                const auto &order) {
+        for (const std::size_t index : order)
+            std::visit(
+                [&](const auto &typed) {
+                    builder.addInsteance(
+                        shader_instance::assemble(typed));
+                },
+                cache[index].layer);
+    };
+
+    command::record_builder unbatched{};
+    configure(unbatched);
+    for (const cache_entry &entry : cache)
+        std::visit(
+            [&](const auto &typed) {
+                unbatched.addInsteance(
+                    shader_instance::assemble(typed));
+            },
+            entry.layer);
+    unbatched.active_inter().trySubmit();
+    unbatched.end_rendering();
+    const auto unbatched_scopes = unbatched.scopes_view();
+    std::size_t unbatched_commands = 0;
+    if (unbatched_scopes.size() == 1)
+        unbatched_commands =
+            unbatched.inters[unbatched_scopes[0].inter].commands.size();
+    check("flow: unbatched cell-order cache would issue 24 commands",
+          unbatched_scopes.size() == 1 && unbatched_commands == 24);
+
+    command::record_builder submitted{};
+    configure(submitted);
+    add_layers(submitted, planned.order);
+    submitted.active_inter().trySubmit();
+    submitted.end_rendering();
+    const auto scopes = submitted.scopes_view();
+    std::size_t planned_commands = 0;
+    check("flow: submitted command stream has one rendering scope",
+          scopes.size() == 1);
+    if (!scopes.empty())
+    {
+        const auto &rec = submitted.inters[scopes[0].inter];
+        planned_commands = rec.commands.size();
+        check("flow: planned stream has three commands/constants",
+              rec.commands.size() == 3 && rec.constants.size() == 3);
+        if (rec.commands.size() == 3 && rec.constants.size() == 3)
+        {
+            check("flow: command batches match plan counts 8/16/8",
+                  rec.commands[0].instanceCount == 8U &&
+                      rec.commands[1].instanceCount == 16U &&
+                      rec.commands[2].instanceCount == 8U);
+            check("flow: command programs are Shape, TexQuad, PathStroke",
+                  rec.constants[0].program ==
+                          shader_data::program_value<
+                              shader_data::Shape>() &&
+                      rec.constants[1].program ==
+                          shader_data::program_value<
+                              shader_data::TexQuad>() &&
+                      rec.constants[2].program ==
+                          shader_data::program_value<
+                              shader_data::PathStroke>());
+            check("flow: command heap offsets follow the plan batches",
+                  rec.constants[0].address_offset == 0 &&
+                      rec.constants[1].address_offset ==
+                          8 * sizeof(shader_data::Shape) &&
+                      rec.constants[2].address_offset ==
+                          8 * sizeof(shader_data::Shape) +
+                              16 * sizeof(shader_data::TexQuad));
+            check("flow: every indirect command uses the quad mesh",
+                  rec.commands[0].indexCount == kQuadMesh.indexCount &&
+                      rec.commands[1].indexCount == kQuadMesh.indexCount &&
+                      rec.commands[2].indexCount == kQuadMesh.indexCount);
+        }
+        check("flow: command data is committed",
+              rec.pendingData.empty() && rec.begin_info.has_value());
+        check("flow: one draw item with three indirect commands",
+              rec.draws.size() == 1 &&
+                  rec.draws[0].data_ranges.draw_count() == 3);
+        if (rec.draws.size() == 1)
+            check("flow: fixed draw state is attached",
+                  rec.draws[0].draw_state.valid() &&
+                      rec.draws[0].draw_state.cameraIndex == 1 &&
+                      rec.draws[0].draw_state.dynamic_ui);
+
+        constexpr std::size_t shape_count = 8;
+        constexpr std::size_t tex_count = 16;
+        constexpr std::size_t path_count = 8;
+        constexpr std::size_t shape_bytes =
+            shape_count * sizeof(shader_data::Shape);
+        constexpr std::size_t tex_bytes =
+            tex_count * sizeof(shader_data::TexQuad);
+        constexpr std::size_t path_bytes =
+            path_count * sizeof(shader_data::PathStroke);
+        check("flow: heap bytes equal the planned instance data",
+              submitted.heap.size() ==
+                  shape_bytes + tex_bytes + path_bytes);
+
+        if (submitted.heap.size() == shape_bytes + tex_bytes + path_bytes)
+        {
+            const auto read_shape = [&](std::size_t index) {
+                return submitted.heap.read<shader_data::Shape>(
+                    index * sizeof(shader_data::Shape));
+            };
+            const auto read_tex = [&](std::size_t index) {
+                return submitted.heap.read<shader_data::TexQuad>(
+                    shape_bytes + index * sizeof(shader_data::TexQuad));
+            };
+            const auto read_path = [&](std::size_t index) {
+                return submitted.heap.read<shader_data::PathStroke>(
+                    shape_bytes + tex_bytes +
+                    index * sizeof(shader_data::PathStroke));
+            };
+
+            const auto s0 = read_shape(0);
+            const auto s1 = read_shape(1);
+            const auto s2 = read_shape(2);
+            const auto s5 = read_shape(5);
+            const auto s6 = read_shape(6);
+            check("flow: final shape batch has selected/direct/base colors",
+                  s0.colors[0] == backgrounds[0] &&
+                      s1.colors[0] == backgrounds[1] &&
+                      s2.colors[0] == selected_fill &&
+                      s5.colors[0] == selected_fill &&
+                      s6.colors[0] == direct_fill);
+            check("flow: final shape batch keeps selector precedence",
+                  s0.radii_px == glm::vec4{base_radius} &&
+                      s0.border_color == base_border &&
+                      s2.radii_px == glm::vec4{selected_radius} &&
+                      s2.border_color == selected_border &&
+                      s6.radii_px == glm::vec4{selected_radius} &&
+                      s6.border_color == selected_border);
+
+            const rect cell0 = cell_rect_of(0, 0);
+            const rect cell1 = cell_rect_of(0, 1);
+            const glm::mat4 model0 = model_for(cell0);
+            const glm::mat4 model1 = model_for(cell1);
+            const auto approx = [](float a, float b) {
+                return std::abs(a - b) <= 1.0e-6F;
+            };
+            check("flow: final shape px_size comes from table layout",
+                  s0.px_size == glm::vec2{cell0.w, cell0.h} &&
+                      s1.px_size == glm::vec2{cell1.w, cell1.h});
+            check("flow: final shape translation comes from widget+table layout",
+                  approx(s0.model[3][0], model0[3][0]) &&
+                      approx(s0.model[3][1], model0[3][1]) &&
+                      approx(s1.model[3][0], model1[3][0]) &&
+                      approx(s1.model[3][1], model1[3][1]));
+
+            const auto t0 = read_tex(0);
+            const auto t1 = read_tex(1);
+            const auto t2 = read_tex(2);
+            const auto t3 = read_tex(3);
+            const auto t4 = read_tex(4);
+            check("flow: final labels are modified, values stay untouched",
+                  t0.color == label_override &&
+                      t2.color == label_override &&
+                      t4.color == label_override &&
+                      t1.color == accents[0] &&
+                      t3.color == accents[1]);
+            check("flow: final label textures come from column metadata",
+                  t0.textureIndex ==
+                          probe::process_column_tag::label_texture &&
+                      t2.textureIndex ==
+                          probe::resources_column_tag::label_texture &&
+                      t1.textureIndex == 0 && t3.textureIndex == 0);
+            const rect label0_rect =
+                component_rects_of(cell0).label;
+            const glm::mat4 label0_model = model_for(label0_rect);
+            check("flow: final label px_size/model come from table layout",
+                  t0.px_size ==
+                          glm::vec2{label0_rect.w, label0_rect.h} &&
+                      approx(t0.model[3][0], label0_model[3][0]) &&
+                      approx(t0.model[3][1], label0_model[3][1]));
+
+            const auto p0 = read_path(0);
+            const auto p1 = read_path(1);
+            const auto p2 = read_path(2);
+            check("flow: final path batch follows per-column selector rules",
+                  p0.width == process_path_width &&
+                      p0.color == accents[0] &&
+                      p1.width == resource_path_width &&
+                      p1.color == resource_path_override &&
+                      p2.width == process_path_width);
+            const float raw_v =
+                static_cast<float>(
+                    (sizes[window.key(0)] / 1000) % 12) /
+                11.0F;
+            check("flow: final path points consume raw backend row data",
+                  p0.point_count == 3U &&
+                      approx(p0.points[1].y, 1.0F - raw_v));
+            const rect path0_rect =
+                component_rects_of(cell0).path;
+            check("flow: final path px_size comes from table layout",
+                  p0.px_size ==
+                      glm::vec2{path0_rect.w, path0_rect.h});
+        }
+    }
+
+    std::println(
+        "[submit-flow] raw={} view={} window={} | cells={} inputs={} | "
+        "rules={} selector targets={}",
+        kRows, view.size(), window.size(), input_cells, input_layers,
+        rules.size(), selector_applied);
+    std::println(
+        "[submit-flow] cache={} plan_batches={} | unbatched commands={} "
+        "planned commands={} | final batch counts shape/text/path=8/16/8",
+        cache.size(), planned.batches.size(), unbatched_commands,
+        planned_commands);
+    std::println(
+        "[submit-flow] selector/column layout: ids P=0..3 R=4..7; widget "
+        "frame=({},{},{},{}) col_w=({},{}) row_h={}",
+        widget.frame.x, widget.frame.y, widget.frame.w, widget.frame.h,
+        table.column_w[0], table.column_w[1], table.row_h);
+
+    if (fails != 0)
+        std::println("[selftest] layer submit pipeline: {} failed", fails);
+    else
+        std::println("[selftest] layer submit pipeline: all passed");
+    return fails;
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// submit_framework
+//
+// 目标：把“任意 row_type + 任意 view_type 规则 + 任意 column selector”的
+// 表格提交路径，收束成一个由概念约束主干、由类型擦除实现组合的框架。
+//
+// 主线（编译期概念）：
+//   RowSource<Source>
+//     -> row_type
+//     -> ViewRule(source) -> RowView（结果类型运行期擦除）
+//     -> TableLayout::cell(row, column)
+//     -> ColumnModel（列对象运行期擦除）
+//     -> CellModel（列内 cell 的组件运行期擦除）
+//     -> delayed selector rules（owning std::move_only_function）
+//     -> submit cache -> batch plan -> command::record_builder
+//
+// 自定义点：
+//   RowSource : 表数据怎么按 row_key 访问，row_type 是什么。
+//   ViewRule  : 过滤/排序/limit/window 产生哪种 view_type。
+//   TableLayout : widget 信息 + 表布局配置如何给出 cell_rect。
+//   ColumnModel : 列的 selector 名映射、cell 集合、cell 生成与访问。
+//   CellModel   : cell 内组件的存储、按组件 id 取层、同步遍历组件。
+//   layer_adapter<Layer> : 某类层如何进入批量 key，如何提交到 record_builder。
+//   add_rule    : 选择器键 + 延迟修改回调。
+//
+// 类型擦除层次：
+//   - view_type 结果 -> any_row_view（OO）
+//   - column      -> column_base<Row, Layout>（OO）
+//   - cell 组件   -> void* + layer_ops*（按层类型定制的函数表）
+//   - selector rule callback -> owning std::move_only_function
+//   - component selector id -> component_id handle -> id_to_component(row,column)
+// 同步、非拥有的 cell 组件访问使用 std::function_ref，绝不把它存进延迟规则。
+//
+// selector key 语法：table : column : cell : component，支持 '*' 和 '?'。
+// cell 过滤支持 selected / odd / even / #<row_key>。
+// ═══════════════════════════════════════════════════════════════════════════
+namespace submit_framework
+{
+    using static_string = mcs::vulkan::meta::static_string;
+    using row_key = std::uint32_t;
+
+    inline constexpr std::uint32_t invalid_component =
+        std::numeric_limits<std::uint32_t>::max();
+
+    struct cell_rect
+    {
+        float x{};
+        float y{};
+        float w{};
+        float h{};
+    };
+
+    // 框架拥有的 row 身份；row 的内容通过 RowSource::row(key) 取得。
+    struct row_ref
+    {
+        row_key key{};
+        std::size_t visible_row{};
+    };
+
+    struct cell_slot
+    {
+        row_ref row{};
+        std::size_t column{};
+        cell_rect rect{};
+    };
+
+    // 层的最终出口由这个窄接口擦除。流水线/selector/column 不依赖具体
+    // Shape/TexQuad/PathStroke，只把已组装好的层交给 sink；sink 可以是
+    // record_builder，也可以是 table::draw_context 的适配器。
+    class layer_sink
+    {
+      public:
+        virtual ~layer_sink() = default;
+        virtual void submit(const shader_data::Shape &) = 0;
+        virtual void submit(const shader_data::TexQuad &) = 0;
+        virtual void submit(const shader_data::PathStroke &) = 0;
+    };
+
+    class record_builder_layer_sink final : public layer_sink
+    {
+      public:
+        explicit record_builder_layer_sink(
+            command::record_builder &builder) noexcept
+            : builder_(builder)
+        {
+        }
+
+        void submit(const shader_data::Shape &instance) override
+        {
+            builder_.addInsteance(instance);
+        }
+        void submit(const shader_data::TexQuad &instance) override
+        {
+            builder_.addInsteance(instance);
+        }
+        void submit(const shader_data::PathStroke &instance) override
+        {
+            builder_.addInsteance(instance);
+        }
+
+      private:
+        command::record_builder &builder_;
+    };
+
+    // 一层怎么进提交流，完全由该层的 adapter 决定。batch_key 只表达排序分组，
+    // 框架不知道它对应 Shape / TexQuad / PathStroke 中的哪一种；submit 只把
+    // 该层的产物送进薄 sink 接口。
+    struct layer_ops
+    {
+        std::uint32_t batch_key{};
+        void (*submit)(const void *, layer_sink &){};
+    };
+
+    struct component_view
+    {
+        std::uint32_t id{};
+        void *layer{};
+        const layer_ops *ops{};
+    };
+
+    // 层类型适配器：主模板故意不定义，由模型侧按层类型特化。
+    template <class Layer>
+    struct layer_adapter;
+
+    template <class Layer>
+    inline constexpr layer_ops layer_ops_for{
+        layer_adapter<Layer>::batch_key,
+        +[](const void *raw, layer_sink &sink) {
+            layer_adapter<Layer>::submit(
+                *static_cast<const Layer *>(raw), sink);
+        },
+    };
+
+    struct selector_entry
+    {
+        static_string name{};
+        std::uint32_t id{};
+    };
+
+    // selectorMap 返回的组件句柄。组件 id 是列内局部值，句柄记住了创建它的
+    // 列，所以同一数字在不同列里不会串线。
+    struct component_id
+    {
+        std::uint32_t value{invalid_component};
+        void *owner{};
+        void *(*resolve)(void *, std::uint32_t, std::size_t,
+                          std::size_t){};
+
+        [[nodiscard]] bool valid() const noexcept
+        {
+            return resolve != nullptr && value != invalid_component;
+        }
+
+        [[nodiscard]] void *id_to_component(std::size_t row,
+                                            std::size_t column) const
+        {
+            return resolve ? resolve(owner, value, row, column) : nullptr;
+        }
+    };
+
+    template <class Cell>
+    concept CellModel = requires(Cell &cell, std::uint32_t id,
+                                 std::function_ref<void(component_view)> visit) {
+        { cell.component(id) } -> std::convertible_to<void *>;
+        { cell.visitComponents(visit) } -> std::same_as<void>;
+    };
+
+    template <class Source>
+    concept RowSource = requires(const Source &source, row_key key) {
+        typename Source::row_type;
+        { source.size() } -> std::convertible_to<std::size_t>;
+        {
+            source.row(key)
+        } -> std::convertible_to<const typename Source::row_type &>;
+    };
+
+    template <class Layout>
+    concept TableLayout = requires(const Layout &layout,
+                                   std::size_t visible_row,
+                                   std::size_t column) {
+        { layout.cell(visible_row, column) } -> std::convertible_to<cell_rect>;
+    };
+
+    template <class View>
+    concept RowView = requires(const View &view, std::size_t i) {
+        { view.size() } -> std::convertible_to<std::size_t>;
+        { view.key(i) } -> std::convertible_to<row_key>;
+    };
+
+    template <class Rule, class Source>
+    concept ViewRule =
+        RowSource<Source> &&
+        requires(const std::remove_cvref_t<Rule> &rule, const Source &source) {
+            { rule(source) } -> RowView;
+        };
+
+    template <class Column, class Row, class Layout>
+    concept ColumnModel =
+        requires(const Column &column, row_key key, static_string name) {
+            typename Column::row_type;
+            typename Column::cell_type;
+            requires std::same_as<typename Column::row_type, Row>;
+            requires CellModel<typename Column::cell_type>;
+            { column.name() } -> std::convertible_to<std::string_view>;
+            {
+                column.selectorEntries()
+            } -> std::convertible_to<std::span<const selector_entry>>;
+            {
+                column.selectorId(name)
+            } -> std::same_as<std::optional<std::uint32_t>>;
+            { column.cellSelected(key) } -> std::convertible_to<bool>;
+        } &&
+        requires(Column &column, const Row &row, const cell_slot &slot,
+                 const Layout &layout, std::size_t visible_row) {
+            { column.buildCell(row, slot, layout) } -> std::same_as<void>;
+            {
+                column.cellAt(visible_row)
+            } -> std::same_as<typename Column::cell_type &>;
+        };
+
+    // 可复用的 cell 模型：组件类型由列决定，组件顺序即 tuple 顺序，组件 id 由
+    // 列填写。组件遍历只提供同步 std::function_ref，不拥有回调。
+    template <class... Layers>
+    struct cell_model
+    {
+        using tuple_type = std::tuple<Layers...>;
+        static constexpr std::size_t component_count = sizeof...(Layers);
+
+        tuple_type layers{};
+        std::array<std::uint32_t, component_count> component_ids{};
+
+        template <class... L>
+        requires (sizeof...(L) == component_count)
+        void set_layers(L &&...items)
+        {
+            layers = std::make_tuple(std::forward<L>(items)...);
+        }
+
+        void set_component_ids(
+            std::array<std::uint32_t, component_count> ids) noexcept
+        {
+            component_ids = ids;
+        }
+
+        template <std::size_t... I>
+        [[nodiscard]] void *component_impl(
+            std::uint32_t id, std::index_sequence<I...>) noexcept
+        {
+            void *found = nullptr;
+            ((component_ids[I] == id
+                  ? static_cast<void>(found =
+                                          static_cast<void *>(
+                                              &std::get<I>(layers)))
+                  : static_cast<void>(0)),
+             ...);
+            return found;
+        }
+
+        [[nodiscard]] void *component(std::uint32_t id) noexcept
+        {
+            return component_impl(
+                id, std::index_sequence_for<Layers...>{});
+        }
+
+        template <std::size_t... I>
+        [[nodiscard]] const void *component_impl(
+            std::uint32_t id, std::index_sequence<I...>) const noexcept
+        {
+            const void *found = nullptr;
+            ((component_ids[I] == id
+                  ? static_cast<void>(found =
+                                          static_cast<const void *>(
+                                              &std::get<I>(layers)))
+                  : static_cast<void>(0)),
+             ...);
+            return found;
+        }
+
+        [[nodiscard]] const void *component(std::uint32_t id) const noexcept
+        {
+            return component_impl(
+                id, std::index_sequence_for<Layers...>{});
+        }
+
+        template <std::size_t... I>
+        void visit_impl(std::function_ref<void(component_view)> visit,
+                        std::index_sequence<I...>)
+        {
+            (visit(component_view{
+                 component_ids[I],
+                 static_cast<void *>(&std::get<I>(layers)),
+                 &layer_ops_for<std::remove_cvref_t<
+                     std::tuple_element_t<I, tuple_type>>>,
+             }),
+             ...);
+        }
+
+        void visitComponents(std::function_ref<void(component_view)> visit)
+        {
+            visit_impl(visit, std::index_sequence_for<Layers...>{});
+        }
+    };
+
+    struct rule_context
+    {
+        row_ref row{};
+        std::size_t column{};
+        cell_rect rect{};
+        std::string_view column_name{};
+        std::uint32_t component_id{};
+        std::string_view component_name{};
+    };
+
+    // view 结果只有 size/key 进主干，具体 view_type 在 set_view_rule 时擦除。
+    class any_row_view
+    {
+      public:
+        virtual ~any_row_view() = default;
+        [[nodiscard]] virtual std::size_t size() const = 0;
+        [[nodiscard]] virtual row_key key(std::size_t i) const = 0;
+    };
+
+    template <class View>
+    class row_view_model final : public any_row_view
+    {
+      public:
+        explicit row_view_model(View view) : view_(std::move(view)) {}
+
+        [[nodiscard]] std::size_t size() const override
+        {
+            return static_cast<std::size_t>(view_.size());
+        }
+
+        [[nodiscard]] row_key key(std::size_t i) const override
+        {
+            return static_cast<row_key>(view_.key(i));
+        }
+
+      private:
+        View view_;
+    };
+
+    // 列的类型擦除接口。模型侧只负责局部 selector id、cell 生成与 cell 存储；
+    // 框架在这里统一提供 selectorMap -> component_id 与
+    // handle.id_to_component(row,column) 的中间层。
+    template <class Row, class Layout>
+    class column_base
+    {
+      public:
+        using row_type = Row;
+        using layout_type = Layout;
+        virtual ~column_base() = default;
+
+        [[nodiscard]] virtual std::string_view name() const = 0;
+        [[nodiscard]] virtual std::span<const selector_entry>
+        selectorEntries() const = 0;
+        [[nodiscard]] virtual std::optional<std::uint32_t> selectorId(
+            static_string name) const = 0;
+        [[nodiscard]] virtual bool cellSelected(row_key key) const = 0;
+        virtual void buildCell(const Row &row, const cell_slot &slot,
+                               const Layout &layout) = 0;
+        [[nodiscard]] virtual void *resolveComponent(
+            std::uint32_t id, std::size_t visible_row) = 0;
+        virtual void visitComponents(
+            std::size_t visible_row,
+            std::function_ref<void(component_view)> visit) = 0;
+
+        [[nodiscard]] component_id selectorMap(static_string name)
+        {
+            const std::optional<std::uint32_t> id = selectorId(name);
+            if (!id.has_value())
+                return {};
+            return component_id{*id, this, &resolve_thunk};
+        }
+
+        [[nodiscard]] void *id_to_component(std::uint32_t id,
+                                            std::size_t row,
+                                            std::size_t column)
+        {
+            if (column != column_index_)
+                return nullptr;
+            return resolveComponent(id, row);
+        }
+
+        void setColumnIndex(std::size_t index) noexcept
+        {
+            column_index_ = index;
+        }
+
+        [[nodiscard]] std::size_t columnIndex() const noexcept
+        {
+            return column_index_;
+        }
+
+      private:
+        [[nodiscard]] static void *resolve_thunk(
+            void *owner, std::uint32_t id, std::size_t row,
+            std::size_t column)
+        {
+            return static_cast<column_base *>(owner)->id_to_component(
+                id, row, column);
+        }
+
+        std::size_t column_index_{};
+    };
+
+    template <class Column, class Row, class Layout>
+    requires ColumnModel<Column, Row, Layout>
+    class column_adapter final : public column_base<Row, Layout>
+    {
+      public:
+        explicit column_adapter(Column column)
+            : column_(std::move(column))
+        {
+        }
+
+        [[nodiscard]] std::string_view name() const override
+        {
+            return column_.name();
+        }
+
+        [[nodiscard]] std::span<const selector_entry>
+        selectorEntries() const override
+        {
+            return column_.selectorEntries();
+        }
+
+        [[nodiscard]] std::optional<std::uint32_t> selectorId(
+            static_string name) const override
+        {
+            return column_.selectorId(name);
+        }
+
+        [[nodiscard]] bool cellSelected(row_key key) const override
+        {
+            return column_.cellSelected(key);
+        }
+
+        void buildCell(const Row &row, const cell_slot &slot,
+                       const Layout &layout) override
+        {
+            column_.buildCell(row, slot, layout);
+        }
+
+        [[nodiscard]] void *resolveComponent(
+            std::uint32_t id, std::size_t visible_row) override
+        {
+            return column_.cellAt(visible_row).component(id);
+        }
+
+        void visitComponents(
+            std::size_t visible_row,
+            std::function_ref<void(component_view)> visit) override
+        {
+            column_.cellAt(visible_row).visitComponents(visit);
+        }
+
+      private:
+        Column column_;
+    };
+
+    struct selector_rule
+    {
+        std::string key{};
+        // 延迟规则必须自己拥有状态，不能保存 std::function_ref。
+        std::move_only_function<void(void *, const rule_context &)> apply{};
+        std::size_t hits{};
+    };
+
+    struct cache_entry
+    {
+        row_ref row{};
+        std::size_t column{};
+        std::uint32_t component_id{};
+        const void *layer{};
+        const layer_ops *ops{};
+    };
+
+    struct plan_batch
+    {
+        std::uint32_t batch_key{};
+        std::size_t begin{};
+        std::size_t count{};
+    };
+
+    struct prepare_stats
+    {
+        std::size_t visible_rows{};
+        std::size_t cells{};
+        std::size_t cache_entries{};
+        std::size_t batches{};
+        std::size_t selector_map_calls{};
+        std::size_t id_to_component_calls{};
+        std::size_t selector_applied{};
+        std::vector<std::size_t> rule_hits{};
+    };
+
+    inline constexpr bool glob_match(std::string_view pattern,
+                                     std::string_view text) noexcept
+    {
+        std::size_t p = 0;
+        std::size_t t = 0;
+        std::size_t star = std::string_view::npos;
+        std::size_t retry = 0;
+        while (t < text.size())
+        {
+            if (p < pattern.size() &&
+                (pattern[p] == '?' || pattern[p] == text[t]))
+            {
+                ++p;
+                ++t;
+            }
+            else if (p < pattern.size() && pattern[p] == '*')
+            {
+                star = p++;
+                retry = t;
+            }
+            else if (star != std::string_view::npos)
+            {
+                p = star + 1;
+                t = ++retry;
+            }
+            else
+            {
+                return false;
+            }
+        }
+        while (p < pattern.size() && pattern[p] == '*')
+            ++p;
+        return p == pattern.size();
+    }
+
+    struct selector_key
+    {
+        std::array<std::string_view, 4> parts{};
+        bool valid{};
+    };
+
+    inline constexpr selector_key parse_selector_key(
+        std::string_view key) noexcept
+    {
+        selector_key out{};
+        std::size_t start = 0;
+        std::size_t count = 0;
+        for (std::size_t i = 0; i <= key.size(); ++i)
+        {
+            if (i != key.size() && key[i] != ':')
+                continue;
+            if (count >= out.parts.size() || i == start)
+                return {};
+            out.parts[count++] = key.substr(start, i - start);
+            start = i + 1;
+        }
+        out.valid = count == out.parts.size();
+        return out;
+    }
+
+    inline bool cell_key_matches(std::string_view pattern,
+                                 row_key key,
+                                 std::size_t visible_row,
+                                 bool selected)
+    {
+        if (selected && glob_match(pattern, "selected"))
+            return true;
+        if ((visible_row & 1U) != 0U)
+        {
+            if (glob_match(pattern, "odd"))
+                return true;
+        }
+        else if (glob_match(pattern, "even"))
+        {
+            return true;
+        }
+        return glob_match(pattern, std::format("#{}", key));
+    }
+
+    // 表提交流水线：row_type/layout 编译期显式，view 结果、列、延迟规则与
+    // 组件层运行期擦除。模板参数只承担主干输入概念，不承担定制对象种类。
+    template <class Source, class Layout>
+    requires RowSource<Source> && TableLayout<Layout> &&
+             std::move_constructible<Source> &&
+             std::move_constructible<Layout>
+    class submit_pipeline
+    {
+      public:
+        using row_type = typename Source::row_type;
+        using source_type = Source;
+        using layout_type = Layout;
+
+        submit_pipeline(Source source, Layout layout,
+                        std::string_view table_name = "table")
+            : source_(std::make_unique<Source>(std::move(source))),
+              layout_(std::move(layout)),
+              table_name_(table_name)
+        {
+        }
+
+        submit_pipeline(const submit_pipeline &) = delete;
+        submit_pipeline &operator=(const submit_pipeline &) = delete;
+        submit_pipeline(submit_pipeline &&) = default;
+        submit_pipeline &operator=(submit_pipeline &&) = default;
+
+        template <class Rule>
+        requires ViewRule<Rule, Source>
+        void set_view_rule(Rule &&rule)
+        {
+            using rule_type = std::remove_cvref_t<Rule>;
+            using view_type = std::remove_cvref_t<
+                std::invoke_result_t<const rule_type &, const Source &>>;
+            static_assert(RowView<view_type>);
+            auto view = std::forward<Rule>(rule)(*source_);
+            view_ = std::make_unique<row_view_model<view_type>>(
+                std::move(view));
+            prepared_ = false;
+        }
+
+        // 已经由宿主算好的 row view（例如 table 的可见窗口）可以直接注入。
+        // 结果类型仍在边界处擦除，主干只需要 size/key。
+        template <class View>
+        requires RowView<std::remove_cvref_t<View>>
+        void set_view(View &&view)
+        {
+            using view_type = std::remove_cvref_t<View>;
+            view_ = std::make_unique<row_view_model<view_type>>(
+                std::forward<View>(view));
+            prepared_ = false;
+        }
+
+        void set_layout(Layout layout)
+        requires std::assignable_from<Layout &, Layout>
+        {
+            layout_ = std::move(layout);
+            prepared_ = false;
+        }
+
+        template <class Column>
+        requires ColumnModel<std::remove_cvref_t<Column>, row_type, Layout> &&
+                 std::constructible_from<std::remove_cvref_t<Column>, Column>
+        void add_column(Column &&column)
+        {
+            using column_type = std::remove_cvref_t<Column>;
+            auto adapter =
+                std::make_unique<column_adapter<column_type, row_type, Layout>>(
+                    std::forward<Column>(column));
+            adapter->setColumnIndex(columns_.size());
+            columns_.push_back(std::move(adapter));
+            prepared_ = false;
+        }
+
+        template <class Callback>
+        requires std::invocable<Callback &, void *, const rule_context &>
+        void add_rule(std::string_view key, Callback &&callback)
+        {
+            if (!parse_selector_key(key).valid)
+                throw std::invalid_argument(
+                    "submit_pipeline: selector must have four segments");
+            selector_rule rule;
+            rule.key = std::string{key};
+            rule.apply =
+                std::move_only_function<void(void *, const rule_context &)>(
+                    std::forward<Callback>(callback));
+            rules_.push_back(std::move(rule));
+            prepared_ = false;
+        }
+
+        [[nodiscard]] std::size_t view_size() const noexcept
+        {
+            return view_ ? view_->size() : 0U;
+        }
+
+        [[nodiscard]] row_key view_key(std::size_t visible_row) const
+        {
+            if (!view_)
+                throw std::logic_error("submit_pipeline: no view");
+            return view_->key(visible_row);
+        }
+
+        [[nodiscard]] std::size_t column_count() const noexcept
+        {
+            return columns_.size();
+        }
+
+        [[nodiscard]] std::size_t rule_count() const noexcept
+        {
+            return rules_.size();
+        }
+
+        [[nodiscard]] std::string_view table_name() const noexcept
+        {
+            return table_name_;
+        }
+
+        [[nodiscard]] bool prepared() const noexcept
+        {
+            return prepared_;
+        }
+
+        void prepare()
+        {
+            if (!view_)
+                throw std::logic_error(
+                    "submit_pipeline: view rule is not set");
+            stats_ = prepare_stats{};
+            for (selector_rule &rule : rules_)
+                rule.hits = 0;
+            build_cells();
+            validate_cells();
+            apply_rules();
+            build_cache();
+            build_plan();
+            const std::size_t visible_rows = view_->size();
+            stats_.visible_rows = visible_rows;
+            stats_.cells = visible_rows * columns_.size();
+            stats_.cache_entries = cache_.size();
+            stats_.batches = plan_batches_.size();
+            stats_.rule_hits.resize(rules_.size());
+            for (std::size_t i = 0; i < rules_.size(); ++i)
+                stats_.rule_hits[i] = rules_[i].hits;
+            prepared_ = true;
+        }
+
+        void submit(layer_sink &sink)
+        {
+            if (!prepared_)
+                prepare();
+            for (const std::size_t index : plan_order_)
+            {
+                const cache_entry &entry = cache_[index];
+                entry.ops->submit(entry.layer, sink);
+            }
+        }
+
+        void submit(command::record_builder &builder)
+        {
+            record_builder_layer_sink sink{builder};
+            submit(static_cast<layer_sink &>(sink));
+        }
+
+        [[nodiscard]] std::span<const cache_entry> cache() const noexcept
+        {
+            return {cache_.data(), cache_.size()};
+        }
+
+        [[nodiscard]] std::span<const plan_batch> batches() const noexcept
+        {
+            return {plan_batches_.data(), plan_batches_.size()};
+        }
+
+        [[nodiscard]] std::span<const std::size_t> order() const noexcept
+        {
+            return {plan_order_.data(), plan_order_.size()};
+        }
+
+        [[nodiscard]] const prepare_stats &stats() const noexcept
+        {
+            return stats_;
+        }
+
+      private:
+        void build_cells()
+        {
+            for (std::size_t row = 0; row < view_->size(); ++row)
+            {
+                const row_key key = view_->key(row);
+                const row_type &record = source_->row(key);
+                for (std::size_t column = 0; column < columns_.size();
+                     ++column)
+                {
+                    cell_slot slot{};
+                    slot.row.key = key;
+                    slot.row.visible_row = row;
+                    slot.column = column;
+                    slot.rect = layout_.cell(row, column);
+                    columns_[column]->buildCell(record, slot, layout_);
+                }
+            }
+        }
+
+        void apply_rules()
+        {
+            for (selector_rule &rule : rules_)
+            {
+                const selector_key parsed = parse_selector_key(rule.key);
+                if (!parsed.valid ||
+                    !glob_match(parsed.parts[0], table_name_))
+                    continue;
+
+                for (std::size_t row = 0; row < view_->size(); ++row)
+                {
+                    const row_key key = view_->key(row);
+                    for (std::size_t column = 0; column < columns_.size();
+                         ++column)
+                    {
+                        column_base<row_type, Layout> &current =
+                            *columns_[column];
+                        if (!glob_match(parsed.parts[1], current.name()))
+                            continue;
+                        const bool selected = current.cellSelected(key);
+                        if (!cell_key_matches(parsed.parts[2], key, row,
+                                              selected))
+                            continue;
+
+                        const cell_slot slot{
+                            row_ref{key, row},
+                            column,
+                            layout_.cell(row, column),
+                        };
+                        const std::span<const selector_entry> entries =
+                            current.selectorEntries();
+                        for (const selector_entry &entry : entries)
+                        {
+                            if (!glob_match(parsed.parts[3],
+                                            entry.name.view()))
+                                continue;
+                            ++stats_.selector_map_calls;
+                            const component_id component =
+                                current.selectorMap(entry.name);
+                            if (!component.valid())
+                                throw std::runtime_error(
+                                    "submit_pipeline: selectorMap failed");
+                            void *layer =
+                                component.id_to_component(row, column);
+                            ++stats_.id_to_component_calls;
+                            if (layer == nullptr)
+                                throw std::runtime_error(
+                                    "submit_pipeline: id_to_component failed");
+                            const rule_context context{
+                                .row = {key, row},
+                                .column = column,
+                                .rect = slot.rect,
+                                .column_name = current.name(),
+                                .component_id = entry.id,
+                                .component_name = entry.name.view(),
+                            };
+                            rule.apply(layer, context);
+                            ++stats_.selector_applied;
+                            ++rule.hits;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 组件 id 只在单个 cell 内有意义。若同一 cell 内出现重复 id，
+        // id_to_component 将产生歧义；在规则应用前拒绝，而不是让 cache /
+        // 规则命中路径去猜。
+        void validate_cells()
+        {
+            std::vector<std::uint32_t> seen;
+            for (std::size_t row = 0; row < view_->size(); ++row)
+            {
+                for (std::size_t column = 0; column < columns_.size();
+                     ++column)
+                {
+                    seen.clear();
+                    auto visitor = [&](component_view component) {
+                        if (component.id == invalid_component)
+                            throw std::runtime_error(
+                                "submit_pipeline: invalid component id in cell");
+                        if (std::find(seen.begin(), seen.end(),
+                                      component.id) != seen.end())
+                            throw std::runtime_error(
+                                "submit_pipeline: duplicate component id in cell");
+                        seen.push_back(component.id);
+                    };
+                    const std::function_ref<void(component_view)> callback =
+                        visitor;
+                    columns_[column]->visitComponents(row, callback);
+                }
+            }
+        }
+
+        void build_cache()
+        {
+            cache_.clear();
+            for (std::size_t row = 0; row < view_->size(); ++row)
+            {
+                const row_key key = view_->key(row);
+                for (std::size_t column = 0; column < columns_.size();
+                     ++column)
+                {
+                    auto visitor = [&](component_view component) {
+                        if (component.layer == nullptr ||
+                            component.ops == nullptr)
+                            return;
+                        cache_.push_back(cache_entry{
+                            .row = {key, row},
+                            .column = column,
+                            .component_id = component.id,
+                            .layer = component.layer,
+                            .ops = component.ops,
+                        });
+                    };
+                    const std::function_ref<void(component_view)> callback =
+                        visitor;
+                    columns_[column]->visitComponents(row, callback);
+                }
+            }
+        }
+
+        void build_plan()
+        {
+            plan_order_.resize(cache_.size());
+            for (std::size_t i = 0; i < cache_.size(); ++i)
+                plan_order_[i] = i;
+            std::stable_sort(
+                plan_order_.begin(), plan_order_.end(),
+                [&](std::size_t lhs, std::size_t rhs) {
+                    return cache_[lhs].ops->batch_key <
+                           cache_[rhs].ops->batch_key;
+                });
+            plan_batches_.clear();
+            for (std::size_t begin = 0; begin < plan_order_.size();)
+            {
+                const std::uint32_t batch_key =
+                    cache_[plan_order_[begin]].ops->batch_key;
+                std::size_t end = begin + 1;
+                while (end < plan_order_.size() &&
+                       cache_[plan_order_[end]].ops->batch_key == batch_key)
+                    ++end;
+                plan_batches_.push_back(
+                    {batch_key, begin, end - begin});
+                begin = end;
+            }
+        }
+
+        std::unique_ptr<Source> source_;
+        Layout layout_;
+        std::string table_name_;
+        std::unique_ptr<any_row_view> view_;
+        std::vector<std::unique_ptr<column_base<row_type, Layout>>>
+            columns_;
+        std::vector<selector_rule> rules_;
+        std::vector<cache_entry> cache_;
+        std::vector<std::size_t> plan_order_;
+        std::vector<plan_batch> plan_batches_;
+        prepare_stats stats_{};
+        bool prepared_{};
+    };
+
+    // ── shader_instance 层的模型适配器（仅模型侧知道具体层类型） ─────────
+    template <>
+    struct layer_adapter<shader_instance::ShapeLayers>
+    {
+        static constexpr std::uint32_t batch_key = 0;
+        static void submit(const shader_instance::ShapeLayers &layer,
+                           layer_sink &sink)
+        {
+            sink.submit(shader_instance::assemble(layer));
+        }
+    };
+
+    template <>
+    struct layer_adapter<shader_instance::TexQuadLayers>
+    {
+        static constexpr std::uint32_t batch_key = 1;
+        static void submit(const shader_instance::TexQuadLayers &layer,
+                           layer_sink &sink)
+        {
+            sink.submit(shader_instance::assemble(layer));
+        }
+    };
+
+    template <>
+    struct layer_adapter<shader_instance::PathStrokeLayers>
+    {
+        static constexpr std::uint32_t batch_key = 2;
+        static void submit(
+            const shader_instance::PathStrokeLayers &layer,
+            layer_sink &sink)
+        {
+            sink.submit(shader_instance::assemble(layer));
+        }
+    };
+} // namespace submit_framework
+
+// ── 模型工具：与具体业务无关的 row_store / view / layout / 层工厂 ───────
+namespace submit_models
+{
+    using row_key = submit_framework::row_key;
+    using cell_rect = submit_framework::cell_rect;
+    using cell_slot = submit_framework::cell_slot;
+    using shape_layer = shader_instance::ShapeLayers;
+    using tex_layer = shader_instance::TexQuadLayers;
+    using path_layer = shader_instance::PathStrokeLayers;
+    using static_string = mcs::vulkan::meta::static_string;
+
+    template <class Row>
+    class row_store
+    {
+      public:
+        using row_type = Row;
+
+        row_store() = default;
+        explicit row_store(std::vector<Row> rows)
+            : rows_(std::move(rows))
+        {
+        }
+
+        [[nodiscard]] std::size_t size() const noexcept
+        {
+            return rows_.size();
+        }
+
+        [[nodiscard]] const Row &row(row_key key) const noexcept
+        {
+            return rows_[key];
+        }
+
+        [[nodiscard]] const std::vector<Row> &rows() const noexcept
+        {
+            return rows_;
+        }
+
+      private:
+        std::vector<Row> rows_;
+    };
+
+    template <class Row>
+    struct key_view
+    {
+        using row_type = Row;
+        std::vector<row_key> keys{};
+
+        [[nodiscard]] std::size_t size() const noexcept
+        {
+            return keys.size();
+        }
+
+        [[nodiscard]] row_key key(std::size_t i) const noexcept
+        {
+            return keys[i];
+        }
+    };
+
+    template <class BaseView>
+    struct window_view
+    {
+        using row_type = typename BaseView::row_type;
+        BaseView base{};
+        std::size_t first{};
+        std::size_t count{};
+
+        [[nodiscard]] std::size_t size() const noexcept
+        {
+            return count;
+        }
+
+        [[nodiscard]] row_key key(std::size_t i) const noexcept
+        {
+            return base.key(first + i);
+        }
+    };
+
+    struct grid_layout
+    {
+        cell_rect widget_frame{40.0F, 30.0F, 620.0F, 500.0F};
+        float pixel_w{800.0F};
+        float pixel_h{600.0F};
+        std::vector<float> column_widths{300.0F, 240.0F};
+        float header_h{36.0F};
+        float pad_x{12.0F};
+        float pad_y{10.0F};
+        float row_h{96.0F};
+        float row_gap{10.0F};
+        float column_gap{12.0F};
+        float corner_radius{12.0F};
+        float inset_x{10.0F};
+
+        [[nodiscard]] cell_rect cell(std::size_t visible_row,
+                                     std::size_t column) const noexcept
+        {
+            float x = widget_frame.x + pad_x;
+            for (std::size_t c = 0; c < column; ++c)
+                x += column_widths[c] + column_gap;
+            const float y =
+                widget_frame.y + header_h + pad_y +
+                static_cast<float>(visible_row) * (row_h + row_gap);
+            return {x, y, column_widths[column], row_h};
+        }
+
+        [[nodiscard]] glm::mat4 model_for(const cell_rect &r) const noexcept
+        {
+            const glm::vec2 center{
+                r.x / pixel_w * 2.0F - 1.0F + r.w / pixel_w,
+                r.y / pixel_h * 2.0F - 1.0F + r.h / pixel_h,
+            };
+            const glm::vec2 scale{
+                r.w / pixel_w * 2.0F,
+                r.h / pixel_h * 2.0F,
+            };
+            return glm::translate(
+                       glm::mat4{1.0F},
+                       glm::vec3{center.x, center.y, 0.0F}) *
+                   glm::scale(glm::mat4{1.0F},
+                              glm::vec3{scale.x, scale.y, 1.0F});
+        }
+    };
+
+    inline const glm::vec4 k_text_color{0.95F, 0.97F, 1.0F, 1.0F};
+    inline const glm::vec4 k_base_border{1.0F, 1.0F, 1.0F, 0.08F};
+    inline const glm::vec4 k_selected_fill{0.16F, 0.45F, 0.90F, 1.0F};
+    inline const glm::vec4 k_selected_border{0.98F, 0.85F, 0.20F, 1.0F};
+    inline const glm::vec4 k_direct_fill{0.92F, 0.35F, 0.12F, 1.0F};
+    inline constexpr float k_base_radius{12.0F};
+    inline constexpr float k_selected_radius{18.0F};
+    inline constexpr float k_base_path_width{1.5F};
+
+    inline shape_layer make_panel(const grid_layout &layout,
+                                  const cell_rect &rect, float radius,
+                                  const glm::vec4 &fill,
+                                  const glm::vec4 &border)
+    {
+        shape_layer layer{};
+        layer.mvp.model = layout.model_for(rect);
+        layer.geometry.px_size = {rect.w, rect.h};
+        layer.geometry.radii_px = glm::vec4{radius};
+        layer.geometry.border_px = 1.0F;
+        layer.geometry.border_soft_px = 0.8F;
+        for (auto &color : layer.style.colors)
+            color = fill;
+        layer.style.border_color = border;
+        layer.effect.effects =
+            shader_data::FX_FILL | shader_data::FX_BORDER;
+        return layer;
+    }
+
+    inline tex_layer make_text(const grid_layout &layout,
+                               const cell_rect &rect,
+                               const glm::vec4 &color,
+                               std::uint32_t texture_index)
+    {
+        tex_layer layer{};
+        layer.mvp.model = layout.model_for(rect);
+        layer.geometry.px_size = {rect.w, rect.h};
+        layer.style.color = color;
+        layer.style.opacity = 1.0F;
+        layer.texture.textureIndex = texture_index;
+        layer.texture.samplerIndex = 0U;
+        layer.glyph.glyph_mode = 0U;
+        layer.glyph.px_range = 4.0F;
+        layer.glyph.glyph_flags = 3U;
+        return layer;
+    }
+
+    inline path_layer make_path(const grid_layout &layout,
+                                const cell_rect &rect, float width,
+                                const glm::vec4 &color, float fraction)
+    {
+        path_layer layer{};
+        layer.mvp.model = layout.model_for(rect);
+        layer.geometry.px_size = {rect.w, rect.h};
+        layer.geometry.width = width;
+        layer.geometry.point_count = 3U;
+        layer.geometry.points[0] = {0.0F, 0.5F};
+        layer.geometry.points[1] = {0.5F, 1.0F - fraction};
+        layer.geometry.points[2] = {1.0F, 0.5F};
+        layer.style.color = color;
+        layer.style.color_b = color;
+        layer.effect.aa_width = 1.0F;
+        return layer;
+    }
+
+    inline std::optional<std::uint32_t> lookup_selector(
+        std::span<const submit_framework::selector_entry> entries,
+        static_string name) noexcept
+    {
+        for (const submit_framework::selector_entry &entry : entries)
+            if (entry.name.view() == name.view())
+                return entry.id;
+        return std::nullopt;
+    }
+
+    template <class Keys>
+    [[nodiscard]] bool contains_key(const Keys &keys, row_key key) noexcept
+    {
+        for (const row_key item : keys)
+            if (item == key)
+                return true;
+        return false;
+    }
+
+    inline void begin_record_builder(command::record_builder &builder)
+    {
+        builder.begin_rendering(command::rendering_info{});
+        const auto pipeline = reinterpret_cast<VkPipeline>(
+            static_cast<std::uintptr_t>(0x1000));
+        const auto pipeline_layout = reinterpret_cast<VkPipelineLayout>(
+            static_cast<std::uintptr_t>(0x2000));
+        const auto descriptor_set = reinterpret_cast<VkDescriptorSet>(
+            static_cast<std::uintptr_t>(0x3000));
+        const VkViewport viewport{
+            0.0F, 0.0F, 800.0F, 600.0F, 0.0F, 1.0F};
+        const VkRect2D scissor{{0, 0}, {800, 600}};
+        builder.setPipeline(pipeline);
+        builder.setPipelineLayout(pipeline_layout);
+        builder.setDescriptorSet(descriptor_set);
+        builder.setViewport(viewport);
+        builder.setScissor(scissor);
+        builder.setCameraIndex(1);
+        builder.setDynamicUI(true);
+        builder.setMesh(kQuadMesh);
+    }
+} // namespace submit_models
+
+// ── 真实 table 对象接入：通过 table_ui 的 render 路径消费 submit_pipeline ──
+// 旧 backend_impl 仍保留为兼容/对照；这个 backend 的 body 内容已经不经过
+// table_ui 的逐调用提交，而是：
+//   table_render → render_context.window/layout → submit_pipeline.prepare
+//   → layer plan → DrawSink.submit。
+// 它直接读取 table 自己的 SoA storage；view 取自 table 已经算好的 window。
+// 当前这一版先接 body 内容提交；header/命中选择仍在表框架旧路径上，
+// 下一步可在 prepare 上增加 transient hit context 后再迁移。
+namespace table_ui::submit_bridge
+{
+    using row_key = submit_framework::row_key;
+    using cell_rect = submit_framework::cell_rect;
+    using selector_entry = submit_framework::selector_entry;
+    using static_string = mcs::vulkan::meta::static_string;
+
+    struct bridge_row
+    {
+        std::int64_t id{};
+        std::int64_t value{};
+    };
+
+    using bridge_cell = submit_framework::cell_model<
+        submit_models::shape_layer, submit_models::tex_layer,
+        submit_models::path_layer>;
+
+    inline const glm::vec4 id_background{0.11F, 0.15F, 0.21F, 1.0F};
+    inline const glm::vec4 value_background{0.08F, 0.11F, 0.16F, 1.0F};
+    inline const glm::vec4 id_accent{0.35F, 0.85F, 0.65F, 1.0F};
+    inline const glm::vec4 value_accent{0.98F, 0.65F, 0.30F, 1.0F};
+
+    struct bridge_source
+    {
+        using row_type = bridge_row;
+        std::shared_ptr<mcs::vulkan::table::soa_table<bridge_row>> storage{};
+
+        [[nodiscard]] std::size_t size() const noexcept
+        {
+            return storage ? storage->size() : 0U;
+        }
+
+        // 读取 table 自己的 SoA 列，按物理 row key 返回普通 row 值。
+        // RowSource 只要求可转成 const row_type&；by-value 让这里不需要
+        // 额外复制整表或维护第二份 AOS 数据。
+        [[nodiscard]] bridge_row row(row_key key) const noexcept
+        {
+            bridge_row out{};
+            if (!storage || key >= storage->size())
+                return out;
+            out.id = storage->template column<0>()[key];
+            out.value = storage->template column<1>()[key];
+            return out;
+        }
+    };
+
+    struct bridge_column
+    {
+        using row_type = bridge_row;
+        using cell_type = bridge_cell;
+
+        bool value_column{};
+        std::vector<cell_type> cells_{};
+        static constexpr std::array<selector_entry, 0> selectors{};
+
+        [[nodiscard]] std::string_view name() const noexcept
+        {
+            return value_column ? "value" : "id";
+        }
+
+        [[nodiscard]] std::span<const selector_entry>
+        selectorEntries() const noexcept
+        {
+            return {selectors.data(), selectors.size()};
+        }
+
+        [[nodiscard]] std::optional<std::uint32_t> selectorId(
+            static_string) const noexcept
+        {
+            return std::nullopt;
+        }
+
+        [[nodiscard]] bool cellSelected(row_key) const noexcept
+        {
+            return false;
+        }
+
+        void buildCell(const bridge_row &row,
+                       const submit_framework::cell_slot &slot,
+                       const submit_models::grid_layout &layout)
+        {
+            if (cells_.size() <= slot.row.visible_row)
+                cells_.resize(slot.row.visible_row + 1);
+
+            const float inset = layout.inset_x;
+            const cell_rect label{
+                slot.rect.x + inset, slot.rect.y + 8.0F,
+                slot.rect.w - inset * 2.0F, 20.0F};
+            const cell_rect path_rect{
+                slot.rect.x + inset, slot.rect.y + slot.rect.h - 22.0F,
+                slot.rect.w - inset * 2.0F, 14.0F};
+            const std::int64_t field = value_column ? row.value : row.id;
+            const std::uint32_t texture =
+                (value_column ? 70U : 50U) +
+                static_cast<std::uint32_t>(field % 9);
+            const float fraction =
+                value_column
+                    ? static_cast<float>(row.value % 10) / 10.0F
+                    : static_cast<float>(row.id % 5) / 5.0F;
+
+            bridge_cell cell;
+            cell.set_layers(
+                submit_models::make_panel(
+                    layout, slot.rect, layout.corner_radius,
+                    value_column ? value_background : id_background,
+                    submit_models::k_base_border),
+                submit_models::make_text(
+                    layout, label,
+                    value_column ? value_accent : id_accent, texture),
+                submit_models::make_path(
+                    layout, path_rect, 2.0F,
+                    value_column ? value_accent : id_accent, fraction));
+            cell.set_component_ids({0, 1, 2});
+            cells_[slot.row.visible_row] = std::move(cell);
+        }
+
+        [[nodiscard]] cell_type &cellAt(std::size_t visible_row) noexcept
+        {
+            return cells_[visible_row];
+        }
+    };
+
+    template <class Sink>
+    class draw_sink final : public submit_framework::layer_sink
+    {
+      public:
+        explicit draw_sink(const table::draw_context<Sink> &draw) noexcept
+            : draw_(draw)
+        {
+        }
+
+        void submit(const shader_data::Shape &instance) override
+        {
+            draw_.submit(instance);
+        }
+        void submit(const shader_data::TexQuad &instance) override
+        {
+            draw_.submit(instance);
+        }
+        void submit(const shader_data::PathStroke &instance) override
+        {
+            draw_.submit(instance);
+        }
+
+      private:
+        const table::draw_context<Sink> &draw_;
+    };
+
+    struct bridge_backend
+    {
+        using row_type = bridge_row;
+        using views_type = mcs::vulkan::table::table_views<bridge_row>;
+        using style_type = test_backend::style_type;
+        using pipeline_type = submit_framework::submit_pipeline<
+            bridge_source, submit_models::grid_layout>;
+
+        static constexpr std::size_t column_count = 2;
+
+        std::shared_ptr<mcs::vulkan::table::soa_table<bridge_row>> storage{};
+        std::array<table_column_spec, column_count> columns{};
+        table_config config{};
+        style_type style{};
+        std::unique_ptr<pipeline_type> pipeline{};
+
+        static table::tick_result<column_count> apply_tick(
+            bridge_backend &) noexcept
+        {
+            return {};
+        }
+
+        static views_type build_view(bridge_backend &self)
+        {
+            return views_type{*self.storage};
+        }
+
+        template <class Sink>
+        static submit_models::grid_layout bridge_layout(
+            const bridge_backend &self,
+            const table::render_context<views_type, column_count, Sink> &ctx)
+        {
+            submit_models::grid_layout layout{};
+            layout.widget_frame = {
+                ctx.layout.table.x, ctx.layout.table.y,
+                ctx.layout.table.w, ctx.layout.table.h};
+            layout.pixel_w = ctx.draw.pixels.w;
+            layout.pixel_h = ctx.draw.pixels.h;
+            layout.column_widths = {ctx.columns.w[0], ctx.columns.w[1]};
+            layout.header_h = ctx.body_y - ctx.layout.table.y;
+            layout.pad_x = ctx.columns.x[0] - ctx.layout.table.x;
+            layout.pad_y = 0.0F;
+            layout.row_h = self.config.layout.row_h;
+            layout.row_gap = 0.0F;
+            layout.column_gap = ctx.columns.x[1] -
+                                 (ctx.columns.x[0] + ctx.columns.w[0]);
+            layout.corner_radius = 6.0F;
+            layout.inset_x = 10.0F;
+            return layout;
+        }
+
+        template <class Sink>
+        static void apply_render(
+            bridge_backend &self,
+            const table::render_context<views_type, column_count, Sink> &ctx,
+            table::render_phase phase)
+        {
+            if (phase != table::render_phase::body)
+                return;
+
+            if (!self.pipeline)
+            {
+                self.pipeline = std::make_unique<pipeline_type>(
+                    bridge_source{self.storage},
+                    submit_models::grid_layout{}, "bridge");
+                self.pipeline->add_column(bridge_column{false});
+                self.pipeline->add_column(bridge_column{true});
+            }
+
+            submit_models::key_view<bridge_row> view;
+            view.keys.reserve(ctx.window.size());
+            for (std::size_t i = 0; i < ctx.window.size(); ++i)
+                view.keys.push_back(ctx.window.key(i));
+
+            self.pipeline->set_view(std::move(view));
+            self.pipeline->set_layout(bridge_layout(self, ctx));
+            self.pipeline->prepare();
+            draw_sink<Sink> sink{ctx.draw};
+            self.pipeline->submit(sink);
+        }
+
+        template <class Target, class Event>
+        static void on_click(bridge_backend &, const Target &,
+                             const Event &) noexcept
+        {
+        }
+        template <class Target, class Event>
+        static void on_right_click(bridge_backend &, const Target &,
+                                  const Event &) noexcept
+        {
+        }
+        template <class Target, class Event>
+        static void on_double_click(bridge_backend &, const Target &,
+                                    const Event &) noexcept
+        {
+        }
+        template <class Target, class Event>
+        static void on_triple_click(bridge_backend &, const Target &,
+                                    const Event &) noexcept
+        {
+        }
+        static void on_key(
+            bridge_backend &,
+            const table::event_context<views_type, column_count> &,
+            const input::key_payload &) noexcept
+        {
+        }
+        static void on_char(bridge_backend &,
+                            const input::char_payload &) noexcept
+        {
+        }
+    };
+
+    inline bridge_backend make_bridge_backend()
+    {
+        bridge_backend impl{};
+        impl.storage =
+            std::make_shared<mcs::vulkan::table::soa_table<bridge_row>>();
+        impl.storage->reserve(3);
+        impl.storage->push_back(bridge_row{1, 120});
+        impl.storage->push_back(bridge_row{2, 45});
+        impl.storage->push_back(bridge_row{3, 80});
+
+        impl.columns[0] = {"id", 260.0F, false};
+        impl.columns[1] = {"value", 160.0F, false};
+
+        impl.config.layout.row_h = 56.0F;
+        impl.config.layout.header_h = 32.0F;
+        impl.config.layout.margin = 24.0F;
+        impl.config.layout.bar = 6.0F;
+        impl.config.layout.corner = 6.0F;
+        impl.config.layout.thumb_min = 20.0F;
+        impl.config.layout.default_w = 700.0F;
+        impl.config.layout.default_h = 280.0F;
+        impl.config.layout.table_radius = 8.0F;
+        impl.config.layout.border_width = 1.0F;
+
+        impl.style.theme.background = {0.06F, 0.08F, 0.12F, 1.0F};
+        impl.style.theme.border = {1.0F, 1.0F, 1.0F, 0.08F};
+        impl.style.theme.cell_hover = {0.16F, 0.45F, 0.90F, 0.35F};
+        impl.style.theme.cell_active = {0.16F, 0.45F, 0.90F, 0.70F};
+        impl.style.theme.bar_track = {1.0F, 1.0F, 1.0F, 0.06F};
+        impl.style.theme.bar_track_hover = {1.0F, 1.0F, 1.0F, 0.10F};
+        impl.style.theme.bar_thumb = {0.60F, 0.70F, 0.80F, 0.50F};
+        impl.style.theme.bar_thumb_hover = {0.70F, 0.80F, 0.90F, 0.70F};
+        impl.style.theme.bar_thumb_active = {0.80F, 0.90F, 1.0F, 0.90F};
+        impl.style.theme.grip = {1.0F, 1.0F, 1.0F, 0.20F};
+        impl.style.theme.grip_hover = {1.0F, 1.0F, 1.0F, 0.35F};
+        impl.style.theme.grip_active = {1.0F, 1.0F, 1.0F, 0.50F};
+        impl.style.theme.grip_dot = {1.0F, 1.0F, 1.0F, 0.40F};
+        return impl;
+    }
+} // namespace table_ui::submit_bridge
+
+// ── 表 A：复用既有 backend_impl::row；view 是 window_view<key_view<...>> ──
+namespace submit_files
+{
+    using files_row = table_ui::backend_impl::row;
+    using files_source = submit_models::row_store<files_row>;
+    using files_cell = submit_framework::cell_model<
+        submit_models::shape_layer, submit_models::tex_layer,
+        submit_models::tex_layer, submit_models::path_layer>;
+    using static_string = mcs::vulkan::meta::static_string;
+    using selector_entry = submit_framework::selector_entry;
+    using row_key = submit_framework::row_key;
+    using cell_rect = submit_framework::cell_rect;
+
+    inline const glm::vec4 process_background{
+        0.105F, 0.130F, 0.175F, 1.0F};
+    inline const glm::vec4 resources_background{
+        0.078F, 0.092F, 0.125F, 1.0F};
+    inline const glm::vec4 process_accent{0.32F, 0.82F, 0.52F, 1.0F};
+    inline const glm::vec4 resources_accent{0.98F, 0.68F, 0.28F, 1.0F};
+    inline const glm::vec4 label_override{0.95F, 0.80F, 0.25F, 1.0F};
+    inline const glm::vec4 resource_path_override{
+        0.90F, 0.25F, 0.75F, 1.0F};
+    inline constexpr std::uint32_t process_label_texture{7};
+    inline constexpr std::uint32_t resources_label_texture{3};
+    inline constexpr float process_path_width{2.25F};
+    inline constexpr float resource_path_width{3.0F};
+
+    struct component_rects
+    {
+        cell_rect background{};
+        cell_rect label{};
+        cell_rect value{};
+        cell_rect path{};
+    };
+
+    [[nodiscard]] inline component_rects component_rects_for(
+        const cell_rect &cell,
+        const submit_models::grid_layout &layout) noexcept
+    {
+        const float inner_w = cell.w - layout.inset_x * 2.0F;
+        return {
+            cell,
+            {cell.x + layout.inset_x, cell.y + 10.0F, inner_w, 18.0F},
+            {cell.x + layout.inset_x, cell.y + 32.0F, inner_w, 24.0F},
+            {cell.x + layout.inset_x, cell.y + 62.0F, inner_w, 22.0F},
+        };
+    }
+
+    [[nodiscard]] inline files_cell make_files_cell(
+        const files_row &row, const submit_framework::cell_slot &slot,
+        const submit_models::grid_layout &layout,
+        const glm::vec4 &background_color, const glm::vec4 &accent_color,
+        std::uint32_t label_texture,
+        std::array<std::uint32_t, 4> component_ids)
+    {
+        const component_rects parts =
+            component_rects_for(slot.rect, layout);
+        const float v =
+            static_cast<float>((row.size_bytes / 1000) % 12) / 11.0F;
+        files_cell result;
+        result.set_layers(
+            submit_models::make_panel(layout, parts.background,
+                                      layout.corner_radius, background_color,
+                                      submit_models::k_base_border),
+            submit_models::make_text(layout, parts.label,
+                                     submit_models::k_text_color,
+                                     label_texture),
+            submit_models::make_text(layout, parts.value, accent_color, 0U),
+            submit_models::make_path(layout, parts.path,
+                                     submit_models::k_base_path_width,
+                                     accent_color, v));
+        result.set_component_ids(component_ids);
+        return result;
+    }
+
+    struct process_column
+    {
+        using row_type = files_row;
+        using cell_type = files_cell;
+
+        static constexpr std::array<selector_entry, 4> selectors{{
+            {static_string{"background"}, 0},
+            {static_string{"label"}, 1},
+            {static_string{"value"}, 2},
+            {static_string{"path"}, 3},
+        }};
+        static constexpr std::array<row_key, 2> selected_keys{{4, 8}};
+        std::vector<cell_type> cells_{};
+
+        [[nodiscard]] std::string_view name() const noexcept
+        {
+            return "process";
+        }
+
+        [[nodiscard]] std::span<const selector_entry>
+        selectorEntries() const noexcept
+        {
+            return {selectors.data(), selectors.size()};
+        }
+
+        [[nodiscard]] std::optional<std::uint32_t> selectorId(
+            static_string name) const noexcept
+        {
+            return submit_models::lookup_selector(selectorEntries(), name);
+        }
+
+        [[nodiscard]] bool cellSelected(row_key key) const noexcept
+        {
+            return submit_models::contains_key(selected_keys, key);
+        }
+
+        void buildCell(const files_row &row,
+                       const submit_framework::cell_slot &slot,
+                       const submit_models::grid_layout &layout)
+        {
+            if (cells_.size() <= slot.row.visible_row)
+                cells_.resize(slot.row.visible_row + 1);
+            cells_[slot.row.visible_row] = make_files_cell(
+                row, slot, layout, process_background, process_accent,
+                process_label_texture, {0, 1, 2, 3});
+        }
+
+        [[nodiscard]] cell_type &cellAt(std::size_t visible_row) noexcept
+        {
+            return cells_[visible_row];
+        }
+    };
+
+    struct resources_column
+    {
+        using row_type = files_row;
+        using cell_type = files_cell;
+
+        static constexpr std::array<selector_entry, 4> selectors{{
+            {static_string{"background"}, 4},
+            {static_string{"label"}, 5},
+            {static_string{"value"}, 6},
+            {static_string{"sparkline"}, 7},
+        }};
+        static constexpr std::array<row_key, 1> selected_keys{{6}};
+        std::vector<cell_type> cells_{};
+
+        [[nodiscard]] std::string_view name() const noexcept
+        {
+            return "resources";
+        }
+
+        [[nodiscard]] std::span<const selector_entry>
+        selectorEntries() const noexcept
+        {
+            return {selectors.data(), selectors.size()};
+        }
+
+        [[nodiscard]] std::optional<std::uint32_t> selectorId(
+            static_string name) const noexcept
+        {
+            return submit_models::lookup_selector(selectorEntries(), name);
+        }
+
+        [[nodiscard]] bool cellSelected(row_key key) const noexcept
+        {
+            return submit_models::contains_key(selected_keys, key);
+        }
+
+        void buildCell(const files_row &row,
+                       const submit_framework::cell_slot &slot,
+                       const submit_models::grid_layout &layout)
+        {
+            if (cells_.size() <= slot.row.visible_row)
+                cells_.resize(slot.row.visible_row + 1);
+            cells_[slot.row.visible_row] = make_files_cell(
+                row, slot, layout, resources_background, resources_accent,
+                resources_label_texture, {4, 5, 6, 7});
+        }
+
+        [[nodiscard]] cell_type &cellAt(std::size_t visible_row) noexcept
+        {
+            return cells_[visible_row];
+        }
+    };
+
+    using files_view = submit_models::window_view<
+        submit_models::key_view<files_row>>;
+
+    struct view_rule
+    {
+        [[nodiscard]] files_view operator()(const files_source &source) const
+        {
+            std::vector<row_key> keys;
+            for (std::size_t i = 0; i < source.size(); ++i)
+            {
+                const row_key key = static_cast<row_key>(i);
+                if (source.row(key).status ==
+                    table_ui::backend_impl::Status::ready)
+                    keys.push_back(key);
+            }
+            std::sort(keys.begin(), keys.end(),
+                      [&](row_key lhs, row_key rhs) {
+                          return source.row(lhs).size_bytes >
+                                 source.row(rhs).size_bytes;
+                      });
+            if (keys.size() > 4)
+                keys.resize(4);
+            const std::size_t count = keys.size();
+            submit_models::key_view<files_row> base{std::move(keys)};
+            return files_view{std::move(base), 0U, count};
+        }
+    };
+} // namespace submit_files
+
+// ── 表 B：新 row_type；view 是 key_view，不是 window_view ────────────────
+namespace submit_downloads
+{
+    enum class download_state : std::int32_t
+    {
+        queued,
+        active,
+        done
+    };
+
+    struct download_row
+    {
+        std::int64_t id{};
+        std::string name{};
+        download_state state{download_state::queued};
+        int priority{};
+        std::int64_t bytes{};
+        std::int64_t total_bytes{};
+        int owner_id{};
+    };
+
+    using download_source = submit_models::row_store<download_row>;
+    using task_cell = submit_framework::cell_model<
+        submit_models::shape_layer, submit_models::tex_layer,
+        submit_models::path_layer>;
+    using owner_cell = submit_framework::cell_model<
+        submit_models::shape_layer, submit_models::tex_layer,
+        submit_models::tex_layer>;
+    using static_string = mcs::vulkan::meta::static_string;
+    using selector_entry = submit_framework::selector_entry;
+    using row_key = submit_framework::row_key;
+    using cell_rect = submit_framework::cell_rect;
+
+    inline const glm::vec4 task_background{
+        0.10F, 0.12F, 0.16F, 1.0F};
+    inline const glm::vec4 owner_background{
+        0.07F, 0.09F, 0.12F, 1.0F};
+    inline const glm::vec4 task_accent{0.30F, 0.75F, 0.95F, 1.0F};
+    inline const glm::vec4 owner_accent{0.95F, 0.65F, 0.30F, 1.0F};
+    inline const glm::vec4 title_override{0.98F, 0.82F, 0.25F, 1.0F};
+    inline const glm::vec4 owner_override{0.55F, 0.75F, 0.95F, 1.0F};
+    inline const glm::vec4 progress_color{0.35F, 0.90F, 0.60F, 1.0F};
+    inline constexpr std::uint32_t title_texture{21};
+    inline constexpr std::uint32_t owner_texture_base{30};
+    inline constexpr std::uint32_t count_texture{0};
+    inline constexpr float progress_width{2.5F};
+
+    struct task_rects
+    {
+        cell_rect background{};
+        cell_rect title{};
+        cell_rect progress{};
+    };
+    struct owner_rects
+    {
+        cell_rect background{};
+        cell_rect owner{};
+        cell_rect count{};
+    };
+
+    [[nodiscard]] inline task_rects task_rects_for(
+        const cell_rect &cell,
+        const submit_models::grid_layout &layout) noexcept
+    {
+        const float inner_w = cell.w - layout.inset_x * 2.0F;
+        return {
+            cell,
+            {cell.x + layout.inset_x, cell.y + 8.0F, inner_w, 20.0F},
+            {cell.x + layout.inset_x, cell.y + 52.0F, inner_w, 18.0F},
+        };
+    }
+
+    [[nodiscard]] inline owner_rects owner_rects_for(
+        const cell_rect &cell,
+        const submit_models::grid_layout &layout) noexcept
+    {
+        const float inner_w = cell.w - layout.inset_x * 2.0F;
+        return {
+            cell,
+            {cell.x + layout.inset_x, cell.y + 8.0F, inner_w, 18.0F},
+            {cell.x + layout.inset_x, cell.y + 34.0F, inner_w, 24.0F},
+        };
+    }
+
+    [[nodiscard]] inline task_cell make_task_cell(
+        const download_row &row, const submit_framework::cell_slot &slot,
+        const submit_models::grid_layout &layout)
+    {
+        const task_rects parts = task_rects_for(slot.rect, layout);
+        const float fraction =
+            row.total_bytes > 0
+                ? static_cast<float>(row.bytes) /
+                      static_cast<float>(row.total_bytes)
+                : 0.0F;
+        task_cell result;
+        result.set_layers(
+            submit_models::make_panel(layout, parts.background,
+                                      layout.corner_radius, task_background,
+                                      submit_models::k_base_border),
+            submit_models::make_text(layout, parts.title,
+                                     submit_models::k_text_color,
+                                     title_texture),
+            submit_models::make_path(layout, parts.progress,
+                                     submit_models::k_base_path_width,
+                                     task_accent, fraction));
+        result.set_component_ids({0, 1, 2});
+        return result;
+    }
+
+    [[nodiscard]] inline owner_cell make_owner_cell(
+        const download_row &row, const submit_framework::cell_slot &slot,
+        const submit_models::grid_layout &layout)
+    {
+        const owner_rects parts = owner_rects_for(slot.rect, layout);
+        owner_cell result;
+        result.set_layers(
+            submit_models::make_panel(layout, parts.background,
+                                      layout.corner_radius, owner_background,
+                                      submit_models::k_base_border),
+            submit_models::make_text(
+                layout, parts.owner, owner_accent,
+                owner_texture_base +
+                    static_cast<std::uint32_t>(row.owner_id)),
+            submit_models::make_text(layout, parts.count,
+                                     submit_models::k_text_color,
+                                     count_texture));
+        result.set_component_ids({10, 11, 12});
+        return result;
+    }
+
+    struct task_column
+    {
+        using row_type = download_row;
+        using cell_type = task_cell;
+
+        static constexpr std::array<selector_entry, 3> selectors{{
+            {static_string{"background"}, 0},
+            {static_string{"title"}, 1},
+            {static_string{"progress"}, 2},
+        }};
+        static constexpr std::array<row_key, 2> selected_keys{{0, 6}};
+        std::vector<cell_type> cells_{};
+
+        [[nodiscard]] std::string_view name() const noexcept
+        {
+            return "task";
+        }
+
+        [[nodiscard]] std::span<const selector_entry>
+        selectorEntries() const noexcept
+        {
+            return {selectors.data(), selectors.size()};
+        }
+
+        [[nodiscard]] std::optional<std::uint32_t> selectorId(
+            static_string name) const noexcept
+        {
+            return submit_models::lookup_selector(selectorEntries(), name);
+        }
+
+        [[nodiscard]] bool cellSelected(row_key key) const noexcept
+        {
+            return submit_models::contains_key(selected_keys, key);
+        }
+
+        void buildCell(const download_row &row,
+                       const submit_framework::cell_slot &slot,
+                       const submit_models::grid_layout &layout)
+        {
+            if (cells_.size() <= slot.row.visible_row)
+                cells_.resize(slot.row.visible_row + 1);
+            cells_[slot.row.visible_row] =
+                make_task_cell(row, slot, layout);
+        }
+
+        [[nodiscard]] cell_type &cellAt(std::size_t visible_row) noexcept
+        {
+            return cells_[visible_row];
+        }
+    };
+
+    struct owner_column
+    {
+        using row_type = download_row;
+        using cell_type = owner_cell;
+
+        static constexpr std::array<selector_entry, 3> selectors{{
+            {static_string{"background"}, 10},
+            {static_string{"owner"}, 11},
+            {static_string{"count"}, 12},
+        }};
+        static constexpr std::array<row_key, 1> selected_keys{{3}};
+        std::vector<cell_type> cells_{};
+
+        [[nodiscard]] std::string_view name() const noexcept
+        {
+            return "owner";
+        }
+
+        [[nodiscard]] std::span<const selector_entry>
+        selectorEntries() const noexcept
+        {
+            return {selectors.data(), selectors.size()};
+        }
+
+        [[nodiscard]] std::optional<std::uint32_t> selectorId(
+            static_string name) const noexcept
+        {
+            return submit_models::lookup_selector(selectorEntries(), name);
+        }
+
+        [[nodiscard]] bool cellSelected(row_key key) const noexcept
+        {
+            return submit_models::contains_key(selected_keys, key);
+        }
+
+        void buildCell(const download_row &row,
+                       const submit_framework::cell_slot &slot,
+                       const submit_models::grid_layout &layout)
+        {
+            if (cells_.size() <= slot.row.visible_row)
+                cells_.resize(slot.row.visible_row + 1);
+            cells_[slot.row.visible_row] =
+                make_owner_cell(row, slot, layout);
+        }
+
+        [[nodiscard]] cell_type &cellAt(std::size_t visible_row) noexcept
+        {
+            return cells_[visible_row];
+        }
+    };
+
+    using downloads_view =
+        submit_models::key_view<download_row>;
+
+    struct view_rule
+    {
+        [[nodiscard]] downloads_view operator()(
+            const download_source &source) const
+        {
+            std::vector<row_key> keys;
+            for (std::size_t i = 0; i < source.size(); ++i)
+            {
+                const row_key key = static_cast<row_key>(i);
+                if (source.row(key).state == download_state::active)
+                    keys.push_back(key);
+            }
+            std::sort(keys.begin(), keys.end(),
+                      [&](row_key lhs, row_key rhs) {
+                          return source.row(lhs).priority >
+                                 source.row(rhs).priority;
+                      });
+            if (keys.size() > 3)
+                keys.resize(3);
+            return downloads_view{std::move(keys)};
+        }
+    };
+} // namespace submit_downloads
+
+// ── 表 C：单列、无规则、非默认 batch_key（含重复/交叉）────
+// 这一表故意不使用 cell_model/layer_adapter 的默认映射：Shape 被放到 key 1，
+// TexQuad 被放到 key 0，且每个 cell 有两个 TexQuad。它验证 plan 由
+// layer_ops.batch_key 驱动，并按稳定顺序聚合同 key 项，而不是按类型或 cache 顺序。
+namespace submit_badges
+{
+    using row_key = submit_framework::row_key;
+    using selector_entry = submit_framework::selector_entry;
+    using cell_rect = submit_framework::cell_rect;
+    using static_string = mcs::vulkan::meta::static_string;
+
+    struct badge_row
+    {
+        std::int64_t id{};
+        int level{};
+        std::string label{};
+    };
+
+    using badge_source = submit_models::row_store<badge_row>;
+    using badge_view = submit_models::key_view<badge_row>;
+
+    inline const glm::vec4 badge_panel_fill{
+        0.12F, 0.16F, 0.22F, 1.0F};
+    inline const glm::vec4 badge_label_a_color{
+        0.95F, 0.55F, 0.25F, 1.0F};
+    inline const glm::vec4 badge_label_b_color{
+        0.35F, 0.85F, 0.95F, 1.0F};
+    inline const glm::vec4 badge_path_color{
+        0.85F, 0.35F, 0.75F, 1.0F};
+
+    inline constexpr submit_framework::layer_ops badge_tex_ops{
+        0,
+        +[](const void *raw, submit_framework::layer_sink &sink) {
+            sink.submit(shader_instance::assemble(
+                *static_cast<const submit_models::tex_layer *>(raw)));
+        },
+    };
+    inline constexpr submit_framework::layer_ops badge_shape_ops{
+        1,
+        +[](const void *raw, submit_framework::layer_sink &sink) {
+            sink.submit(shader_instance::assemble(
+                *static_cast<const submit_models::shape_layer *>(raw)));
+        },
+    };
+    inline constexpr submit_framework::layer_ops badge_path_ops{
+        2,
+        +[](const void *raw, submit_framework::layer_sink &sink) {
+            sink.submit(shader_instance::assemble(
+                *static_cast<const submit_models::path_layer *>(raw)));
+        },
+    };
+
+    struct badge_cell
+    {
+        submit_models::tex_layer label_a{};
+        submit_models::shape_layer shape{};
+        submit_models::tex_layer label_b{};
+        submit_models::path_layer path{};
+
+        [[nodiscard]] void *component(std::uint32_t id) noexcept
+        {
+            switch (id)
+            {
+            case 10:
+                return &label_a;
+            case 11:
+                return &shape;
+            case 12:
+                return &label_b;
+            case 13:
+                return &path;
+            default:
+                return nullptr;
+            }
+        }
+
+        void visitComponents(
+            std::function_ref<void(submit_framework::component_view)> visit)
+        {
+            visit({10, &label_a, &badge_tex_ops});
+            visit({11, &shape, &badge_shape_ops});
+            visit({12, &label_b, &badge_tex_ops});
+            visit({13, &path, &badge_path_ops});
+        }
+    };
+
+    struct badge_column
+    {
+        using row_type = badge_row;
+        using cell_type = badge_cell;
+
+        static constexpr std::array<selector_entry, 0> selectors{};
+        std::vector<cell_type> cells_{};
+
+        [[nodiscard]] std::string_view name() const noexcept
+        {
+            return "badge";
+        }
+
+        [[nodiscard]] std::span<const selector_entry>
+        selectorEntries() const noexcept
+        {
+            return {selectors.data(), selectors.size()};
+        }
+
+        [[nodiscard]] std::optional<std::uint32_t> selectorId(
+            static_string) const noexcept
+        {
+            return std::nullopt;
+        }
+
+        [[nodiscard]] bool cellSelected(row_key) const noexcept
+        {
+            return false;
+        }
+
+        void buildCell(const badge_row &row,
+                       const submit_framework::cell_slot &slot,
+                       const submit_models::grid_layout &layout)
+        {
+            if (cells_.size() <= slot.row.visible_row)
+                cells_.resize(slot.row.visible_row + 1);
+
+            const float inner_w =
+                slot.rect.w - layout.inset_x * 2.0F;
+            const float half = (inner_w - 8.0F) * 0.5F;
+            const cell_rect a{
+                slot.rect.x + layout.inset_x, slot.rect.y + 8.0F,
+                half, 18.0F};
+            const cell_rect b{
+                a.x + half + 8.0F, a.y, half, 18.0F};
+            const cell_rect path_rect{
+                slot.rect.x + layout.inset_x, slot.rect.y + 34.0F,
+                inner_w, 18.0F};
+
+            badge_cell cell;
+            cell.label_a = submit_models::make_text(
+                layout, a, badge_label_a_color,
+                20U + static_cast<std::uint32_t>(row.level));
+            cell.shape = submit_models::make_panel(
+                layout, slot.rect, layout.corner_radius,
+                badge_panel_fill, submit_models::k_base_border);
+            cell.label_b = submit_models::make_text(
+                layout, b, badge_label_b_color,
+                30U + static_cast<std::uint32_t>(row.level));
+            cell.path = submit_models::make_path(
+                layout, path_rect, 2.0F, badge_path_color,
+                static_cast<float>(row.level % 5) / 5.0F);
+            cells_[slot.row.visible_row] = std::move(cell);
+        }
+
+        [[nodiscard]] cell_type &cellAt(std::size_t visible_row) noexcept
+        {
+            return cells_[visible_row];
+        }
+    };
+
+    struct view_rule
+    {
+        [[nodiscard]] badge_view operator()(
+            const badge_source &source) const
+        {
+            std::vector<row_key> keys;
+            for (std::size_t i = 0; i < source.size(); ++i)
+            {
+                const row_key key = static_cast<row_key>(i);
+                if (source.row(key).level >= 2)
+                    keys.push_back(key);
+            }
+            std::sort(keys.begin(), keys.end(),
+                      [&](row_key lhs, row_key rhs) {
+                          return source.row(lhs).level >
+                                 source.row(rhs).level;
+                      });
+            if (keys.size() > 2)
+                keys.resize(2);
+            badge_view out;
+            out.keys = std::move(keys);
+            return out;
+        }
+    };
+} // namespace submit_badges
+
+// 负例/契约测试用小模型。它们故意破坏一条契约，供 prepare() 的验证点命中。
+namespace submit_contract
+{
+    using row_key = submit_framework::row_key;
+    using selector_entry = submit_framework::selector_entry;
+    using static_string = mcs::vulkan::meta::static_string;
+
+    struct test_row
+    {
+        std::int64_t id{};
+    };
+
+    using test_source = submit_models::row_store<test_row>;
+
+    struct duplicate_cell
+    {
+        submit_models::shape_layer first{};
+        submit_models::shape_layer second{};
+
+        [[nodiscard]] void *component(std::uint32_t id) noexcept
+        {
+            return id == 1 ? &first : nullptr;
+        }
+
+        void visitComponents(
+            std::function_ref<void(submit_framework::component_view)> visit)
+        {
+            visit({1, &first,
+                   &submit_framework::layer_ops_for<
+                       submit_models::shape_layer>});
+            visit({1, &second,
+                   &submit_framework::layer_ops_for<
+                       submit_models::shape_layer>});
+        }
+    };
+
+    struct single_cell
+    {
+        submit_models::shape_layer background{};
+
+        [[nodiscard]] void *component(std::uint32_t id) noexcept
+        {
+            return id == 0 ? &background : nullptr;
+        }
+
+        void visitComponents(
+            std::function_ref<void(submit_framework::component_view)> visit)
+        {
+            visit({0, &background,
+                   &submit_framework::layer_ops_for<
+                       submit_models::shape_layer>});
+        }
+    };
+
+    struct duplicate_column
+    {
+        using row_type = test_row;
+        using cell_type = duplicate_cell;
+
+        static constexpr std::array<selector_entry, 0> selectors{};
+        std::vector<cell_type> cells_{};
+
+        [[nodiscard]] std::string_view name() const noexcept
+        {
+            return "duplicate";
+        }
+
+        [[nodiscard]] std::span<const selector_entry>
+        selectorEntries() const noexcept
+        {
+            return {selectors.data(), selectors.size()};
+        }
+
+        [[nodiscard]] std::optional<std::uint32_t> selectorId(
+            static_string) const noexcept
+        {
+            return std::nullopt;
+        }
+
+        [[nodiscard]] bool cellSelected(row_key) const noexcept
+        {
+            return false;
+        }
+
+        void buildCell(const test_row &,
+                       const submit_framework::cell_slot &slot,
+                       const submit_models::grid_layout &)
+        {
+            if (cells_.size() <= slot.row.visible_row)
+                cells_.resize(slot.row.visible_row + 1);
+            cells_[slot.row.visible_row] = duplicate_cell{};
+        }
+
+        [[nodiscard]] cell_type &cellAt(std::size_t visible_row) noexcept
+        {
+            return cells_[visible_row];
+        }
+    };
+
+    struct missing_column
+    {
+        using row_type = test_row;
+        using cell_type = single_cell;
+
+        static constexpr std::array<selector_entry, 1> selectors{{
+            {static_string{"ghost"}, 99},
+        }};
+        std::vector<cell_type> cells_{};
+
+        [[nodiscard]] std::string_view name() const noexcept
+        {
+            return "missing";
+        }
+
+        [[nodiscard]] std::span<const selector_entry>
+        selectorEntries() const noexcept
+        {
+            return {selectors.data(), selectors.size()};
+        }
+
+        [[nodiscard]] std::optional<std::uint32_t> selectorId(
+            static_string name) const noexcept
+        {
+            return submit_models::lookup_selector(selectorEntries(), name);
+        }
+
+        [[nodiscard]] bool cellSelected(row_key) const noexcept
+        {
+            return true;
+        }
+
+        void buildCell(const test_row &,
+                       const submit_framework::cell_slot &slot,
+                       const submit_models::grid_layout &)
+        {
+            if (cells_.size() <= slot.row.visible_row)
+                cells_.resize(slot.row.visible_row + 1);
+            cells_[slot.row.visible_row] = single_cell{};
+        }
+
+        [[nodiscard]] cell_type &cellAt(std::size_t visible_row) noexcept
+        {
+            return cells_[visible_row];
+        }
+    };
+} // namespace submit_contract
+
+// 编译期检查：主干输入概念、模型实现、以及既有 range_window 也能作为 RowView。
+static_assert(submit_framework::RowView<
+    table_ui::range_window<
+        mcs::vulkan::table::table_views<table_ui::backend_impl::row>>>);
+static_assert(submit_framework::TableLayout<submit_models::grid_layout>);
+static_assert(submit_framework::RowSource<submit_files::files_source>);
+static_assert(submit_framework::RowSource<submit_downloads::download_source>);
+static_assert(submit_framework::ViewRule<
+    submit_files::view_rule, submit_files::files_source>);
+static_assert(submit_framework::ViewRule<
+    submit_downloads::view_rule, submit_downloads::download_source>);
+static_assert(submit_framework::CellModel<submit_files::files_cell>);
+static_assert(submit_framework::CellModel<submit_downloads::task_cell>);
+static_assert(submit_framework::CellModel<submit_downloads::owner_cell>);
+static_assert(submit_framework::ColumnModel<
+    submit_files::process_column, submit_files::files_row,
+    submit_models::grid_layout>);
+static_assert(submit_framework::ColumnModel<
+    submit_files::resources_column, submit_files::files_row,
+    submit_models::grid_layout>);
+static_assert(submit_framework::ColumnModel<
+    submit_downloads::task_column, submit_downloads::download_row,
+    submit_models::grid_layout>);
+static_assert(submit_framework::ColumnModel<
+    submit_downloads::owner_column, submit_downloads::download_row,
+    submit_models::grid_layout>);
+static_assert(submit_framework::RowSource<submit_badges::badge_source>);
+static_assert(submit_framework::ViewRule<
+    submit_badges::view_rule, submit_badges::badge_source>);
+static_assert(submit_framework::CellModel<submit_badges::badge_cell>);
+static_assert(submit_framework::ColumnModel<
+    submit_badges::badge_column, submit_badges::badge_row,
+    submit_models::grid_layout>);
+static_assert(submit_framework::CellModel<
+    submit_contract::duplicate_cell>);
+static_assert(submit_framework::ColumnModel<
+    submit_contract::duplicate_column, submit_contract::test_row,
+    submit_models::grid_layout>);
+static_assert(submit_framework::ColumnModel<
+    submit_contract::missing_column, submit_contract::test_row,
+    submit_models::grid_layout>);
+static_assert(submit_framework::RowSource<
+    table_ui::submit_bridge::bridge_source>);
+static_assert(submit_framework::ColumnModel<
+    table_ui::submit_bridge::bridge_column,
+    table_ui::submit_bridge::bridge_row, submit_models::grid_layout>);
+static_assert(table_ui::table::impl::Input<
+    table_ui::submit_bridge::bridge_backend>);
+
+static int submit_files_table_selftest()
+{
+    int fails = 0;
+    const auto check = [&](std::string_view what, bool ok) {
+        std::println("  {} {}", ok ? "PASS" : "FAIL", what);
+        if (!ok)
+            ++fails;
+    };
+
+    namespace sf = submit_framework;
+    namespace sm = submit_models;
+    namespace files = submit_files;
+
+    std::vector<files::files_row> rows;
+    rows.reserve(12);
+    for (std::size_t i = 0; i < 12; ++i)
+    {
+        files::files_row row{};
+        row.id = static_cast<std::int64_t>(i);
+        row.name = std::format("row-{:02}", i);
+        row.status = (i % 2 == 0) ? table_ui::backend_impl::Status::ready
+                                  : table_ui::backend_impl::Status::busy;
+        row.size_bytes = static_cast<std::int64_t>(i) * 1000;
+        row.modified_at = "2026-12-19T00:00:00Z";
+        row.kind = (i % 2 == 1) ? table_ui::backend_impl::Kind::png
+                                 : table_ui::backend_impl::Kind::gltf;
+        row.path = std::format("/row/{:02}", i);
+        rows.push_back(std::move(row));
+    }
+    files::files_source source{std::move(rows)};
+    check("files: raw RowSource has 12 rows", source.size() == 12);
+
+    const files::files_view view = files::view_rule{}(source);
+    check("files: view rule filters ready, sorts size desc, limits 4",
+          view.size() == 4 && view.key(0) == 10 && view.key(1) == 8 &&
+              view.key(2) == 6 && view.key(3) == 4);
+
+    sm::grid_layout layout{};
+    using pipeline_type =
+        sf::submit_pipeline<files::files_source, sm::grid_layout>;
+    pipeline_type pipeline{std::move(source), layout, "files"};
+    pipeline.set_view_rule(files::view_rule{});
+    check("files: erased view exposes keys {10,8,6,4}",
+          pipeline.view_size() == 4 && pipeline.view_key(0) == 10 &&
+              pipeline.view_key(1) == 8 && pipeline.view_key(2) == 6 &&
+              pipeline.view_key(3) == 4);
+
+    pipeline.add_column(files::process_column{});
+    pipeline.add_column(files::resources_column{});
+    check("files: two heterogeneous columns are type-erased",
+          pipeline.column_count() == 2);
+
+    const auto apply_selected_background =
+        [](void *layer, const sf::rule_context &) {
+            auto &shape = *static_cast<sm::shape_layer *>(layer);
+            for (auto &color : shape.style.colors)
+                color = sm::k_selected_fill;
+            shape.style.border_color = sm::k_selected_border;
+            shape.geometry.radii_px = glm::vec4{sm::k_selected_radius};
+        };
+    const auto apply_direct_fill =
+        [](void *layer, const sf::rule_context &) {
+            auto &shape = *static_cast<sm::shape_layer *>(layer);
+            for (auto &color : shape.style.colors)
+                color = sm::k_direct_fill;
+        };
+    const auto apply_label_color =
+        [](void *layer, const sf::rule_context &) {
+            auto &label = *static_cast<sm::tex_layer *>(layer);
+            label.style.color = files::label_override;
+        };
+    const auto apply_resource_sparkline =
+        [](void *layer, const sf::rule_context &) {
+            auto &path = *static_cast<sm::path_layer *>(layer);
+            path.geometry.width = files::resource_path_width;
+            path.style.color = files::resource_path_override;
+            path.style.color_b = files::resource_path_override;
+        };
+    const auto apply_process_path =
+        [](void *layer, const sf::rule_context &) {
+            auto &path = *static_cast<sm::path_layer *>(layer);
+            path.geometry.width = files::process_path_width;
+            path.style.color = files::process_accent;
+            path.style.color_b = files::process_accent;
+        };
+
+    pipeline.add_rule("files:*:selected:background",
+                      apply_selected_background);
+    pipeline.add_rule("files:process:#4:background",
+                      apply_direct_fill);
+    pipeline.add_rule("files:*:*:la*", apply_label_color);
+    pipeline.add_rule("files:resources:*:spark*",
+                      apply_resource_sparkline);
+    pipeline.add_rule("files:process:*:path", apply_process_path);
+    check("files: five owning selector rules registered, not applied yet",
+          pipeline.rule_count() == 5 && !pipeline.prepared());
+
+    pipeline.prepare();
+    const auto &stats = pipeline.stats();
+    check("files: prepare built four visible rows / eight cells / 32 cache",
+          pipeline.prepared() && stats.visible_rows == 4 &&
+              stats.cells == 8 && stats.cache_entries == 32);
+    check("files: selector engine resolved 20 column-local targets",
+          stats.selector_map_calls == 20 &&
+              stats.id_to_component_calls == 20 &&
+              stats.selector_applied == 20);
+    check("files: rule hits are selected(3), #4(1), label(8), "
+          "resource spark(4), process path(4)",
+          stats.rule_hits ==
+              std::vector<std::size_t>{3, 1, 8, 4, 4});
+
+    const auto batches = pipeline.batches();
+    check("files: cache plan is Shape/TexQuad/PathStroke 8/16/8",
+          pipeline.order().size() == 32 && batches.size() == 3 &&
+              batches[0].batch_key == 0 && batches[0].begin == 0 &&
+              batches[0].count == 8 && batches[1].batch_key == 1 &&
+              batches[1].begin == 8 && batches[1].count == 16 &&
+              batches[2].batch_key == 2 && batches[2].begin == 24 &&
+              batches[2].count == 8);
+
+    command::record_builder unbatched{};
+    sm::begin_record_builder(unbatched);
+    sf::record_builder_layer_sink unbatched_sink{unbatched};
+    for (const sf::cache_entry &entry : pipeline.cache())
+        entry.ops->submit(entry.layer, unbatched_sink);
+    unbatched.active_inter().trySubmit();
+    unbatched.end_rendering();
+    const auto unbatched_scopes = unbatched.scopes_view();
+    std::size_t unbatched_commands = 0;
+    if (unbatched_scopes.size() == 1)
+        unbatched_commands =
+            unbatched.inters[unbatched_scopes[0].inter].commands.size();
+    check("files: unbatched cell-order cache would issue 24 commands",
+          unbatched_scopes.size() == 1 && unbatched_commands == 24);
+
+    command::record_builder planned{};
+    sm::begin_record_builder(planned);
+    pipeline.submit(planned);
+    planned.active_inter().trySubmit();
+    planned.end_rendering();
+    const auto scopes = planned.scopes_view();
+    std::size_t planned_commands = 0;
+    check("files: planned submit has one rendering scope",
+          scopes.size() == 1);
+    if (!scopes.empty())
+    {
+        const auto &rec = planned.inters[scopes[0].inter];
+        planned_commands = rec.commands.size();
+        check("files: plan emits three commands/constants",
+              rec.commands.size() == 3 && rec.constants.size() == 3);
+        if (rec.commands.size() == 3 && rec.constants.size() == 3)
+        {
+            check("files: command batch counts follow plan 8/16/8",
+                  rec.commands[0].instanceCount == 8U &&
+                      rec.commands[1].instanceCount == 16U &&
+                      rec.commands[2].instanceCount == 8U);
+            check("files: program order is Shape, TexQuad, PathStroke",
+                  rec.constants[0].program ==
+                          shader_data::program_value<shader_data::Shape>() &&
+                      rec.constants[1].program ==
+                          shader_data::program_value<
+                              shader_data::TexQuad>() &&
+                      rec.constants[2].program ==
+                          shader_data::program_value<
+                              shader_data::PathStroke>());
+            check("files: heap offsets follow plan batch order",
+                  rec.constants[0].address_offset == 0 &&
+                      rec.constants[1].address_offset ==
+                          8 * sizeof(shader_data::Shape) &&
+                      rec.constants[2].address_offset ==
+                          8 * sizeof(shader_data::Shape) +
+                              16 * sizeof(shader_data::TexQuad));
+            check("files: every indirect command uses the quad mesh",
+                  rec.commands[0].indexCount == kQuadMesh.indexCount &&
+                      rec.commands[1].indexCount == kQuadMesh.indexCount &&
+                      rec.commands[2].indexCount == kQuadMesh.indexCount);
+        }
+        check("files: command data is committed",
+              rec.pendingData.empty() && rec.begin_info.has_value());
+        check("files: one draw item carries three indirect commands",
+              rec.draws.size() == 1 &&
+                  rec.draws[0].data_ranges.draw_count() == 3);
+        if (rec.draws.size() == 1)
+            check("files: fixed draw state is attached",
+                  rec.draws[0].draw_state.valid() &&
+                      rec.draws[0].draw_state.cameraIndex == 1 &&
+                      rec.draws[0].draw_state.dynamic_ui);
+
+        constexpr std::size_t shape_count = 8;
+        constexpr std::size_t tex_count = 16;
+        constexpr std::size_t path_count = 8;
+        constexpr std::size_t shape_bytes =
+            shape_count * sizeof(shader_data::Shape);
+        constexpr std::size_t tex_bytes =
+            tex_count * sizeof(shader_data::TexQuad);
+        constexpr std::size_t path_bytes =
+            path_count * sizeof(shader_data::PathStroke);
+        check("files: heap bytes equal planned cache layer data",
+              planned.heap.size() ==
+                  shape_bytes + tex_bytes + path_bytes);
+
+        if (planned.heap.size() ==
+            shape_bytes + tex_bytes + path_bytes)
+        {
+            const auto read_shape = [&](std::size_t index) {
+                return planned.heap.read<shader_data::Shape>(
+                    index * sizeof(shader_data::Shape));
+            };
+            const auto read_tex = [&](std::size_t index) {
+                return planned.heap.read<shader_data::TexQuad>(
+                    shape_bytes +
+                    index * sizeof(shader_data::TexQuad));
+            };
+            const auto read_path = [&](std::size_t index) {
+                return planned.heap.read<shader_data::PathStroke>(
+                    shape_bytes + tex_bytes +
+                    index * sizeof(shader_data::PathStroke));
+            };
+
+            const auto s0 = read_shape(0);
+            const auto s1 = read_shape(1);
+            const auto s2 = read_shape(2);
+            const auto s5 = read_shape(5);
+            const auto s6 = read_shape(6);
+            check("files: final backgrounds follow selected/direct rules",
+                  s0.colors[0] == files::process_background &&
+                      s1.colors[0] == files::resources_background &&
+                      s2.colors[0] == sm::k_selected_fill &&
+                      s5.colors[0] == sm::k_selected_fill &&
+                      s6.colors[0] == sm::k_direct_fill);
+            check("files: direct rule overrides fill only; radius/border stay "
+                  "selected",
+                  s0.radii_px == glm::vec4{sm::k_base_radius} &&
+                      s0.border_color == sm::k_base_border &&
+                      s2.radii_px == glm::vec4{sm::k_selected_radius} &&
+                      s2.border_color == sm::k_selected_border &&
+                      s6.radii_px == glm::vec4{sm::k_selected_radius} &&
+                      s6.border_color == sm::k_selected_border);
+
+            const sf::cell_rect cell0 = layout.cell(0, 0);
+            const sf::cell_rect cell1 = layout.cell(0, 1);
+            const glm::mat4 model0 = layout.model_for(cell0);
+            const glm::mat4 model1 = layout.model_for(cell1);
+            const auto approx = [](float a, float b) {
+                return std::abs(a - b) <= 1.0e-6F;
+            };
+            check("files: final shape px_size follows table layout",
+                  s0.px_size == glm::vec2{cell0.w, cell0.h} &&
+                      s1.px_size == glm::vec2{cell1.w, cell1.h});
+            check("files: final shape translation follows widget+table layout",
+                  approx(s0.model[3][0], model0[3][0]) &&
+                      approx(s0.model[3][1], model0[3][1]) &&
+                      approx(s1.model[3][0], model1[3][0]) &&
+                      approx(s1.model[3][1], model1[3][1]));
+
+            const auto t0 = read_tex(0);
+            const auto t1 = read_tex(1);
+            const auto t2 = read_tex(2);
+            const auto t3 = read_tex(3);
+            const auto t4 = read_tex(4);
+            check("files: label wildcard changes labels, values stay untouched",
+                  t0.color == files::label_override &&
+                      t2.color == files::label_override &&
+                      t4.color == files::label_override &&
+                      t1.color == files::process_accent &&
+                      t3.color == files::resources_accent);
+            check("files: label textures come from per-column metadata",
+                  t0.textureIndex == files::process_label_texture &&
+                      t2.textureIndex == files::resources_label_texture &&
+                      t1.textureIndex == 0 && t3.textureIndex == 0);
+            const sf::cell_rect label0_rect =
+                files::component_rects_for(cell0, layout).label;
+            const glm::mat4 label0_model = layout.model_for(label0_rect);
+            check("files: final label px_size/model follow table layout",
+                  t0.px_size ==
+                          glm::vec2{label0_rect.w, label0_rect.h} &&
+                      approx(t0.model[3][0], label0_model[3][0]) &&
+                      approx(t0.model[3][1], label0_model[3][1]));
+
+            const auto p0 = read_path(0);
+            const auto p1 = read_path(1);
+            const auto p2 = read_path(2);
+            check("files: final path rules respect column-owned names",
+                  p0.width == files::process_path_width &&
+                      p0.color == files::process_accent &&
+                      p1.width == files::resource_path_width &&
+                      p1.color == files::resource_path_override &&
+                      p2.width == files::process_path_width);
+            constexpr float raw_v = 10.0F / 11.0F;
+            check("files: final path points consume raw row data",
+                  p0.point_count == 3U &&
+                      approx(p0.points[1].y, 1.0F - raw_v));
+            const sf::cell_rect path0_rect =
+                files::component_rects_for(cell0, layout).path;
+            check("files: final path px_size follows table layout",
+                  p0.px_size ==
+                      glm::vec2{path0_rect.w, path0_rect.h});
+        }
+    }
+
+    std::println(
+        "[submit-framework] files: raw=12 view={} columns={} cache={} "
+        "batches={} (8/16/8) | rules={} targets={} | unbatched={} planned={}",
+        pipeline.view_size(), pipeline.column_count(), stats.cache_entries,
+        stats.batches, pipeline.rule_count(), stats.selector_applied,
+        unbatched_commands, planned_commands);
+
+    if (fails != 0)
+        std::println("[selftest] submit framework files: {} failed", fails);
+    else
+        std::println("[selftest] submit framework files: all passed");
+    return fails;
+}
+
+static int submit_downloads_table_selftest()
+{
+    int fails = 0;
+    const auto check = [&](std::string_view what, bool ok) {
+        std::println("  {} {}", ok ? "PASS" : "FAIL", what);
+        if (!ok)
+            ++fails;
+    };
+
+    namespace sf = submit_framework;
+    namespace sm = submit_models;
+    namespace downloads = submit_downloads;
+
+    std::vector<downloads::download_row> rows;
+    rows.reserve(10);
+    for (std::size_t i = 0; i < 10; ++i)
+    {
+        downloads::download_row row{};
+        row.id = static_cast<std::int64_t>(i);
+        row.name = std::format("asset-{:02}", i);
+        row.state = (i % 3 == 0)
+                        ? downloads::download_state::active
+                        : downloads::download_state::queued;
+        row.priority = 100 - static_cast<int>(i) * 10;
+        row.bytes = static_cast<std::int64_t>(i + 1) * 1000;
+        row.total_bytes = 10000;
+        row.owner_id = static_cast<int>(i % 4);
+        rows.push_back(std::move(row));
+    }
+    downloads::download_source source{std::move(rows)};
+    check("downloads: raw RowSource has 10 rows", source.size() == 10);
+
+    const downloads::downloads_view view =
+        downloads::view_rule{}(source);
+    check("downloads: key_view rule filters active, sorts priority, limits 3",
+          view.size() == 3 && view.key(0) == 0 && view.key(1) == 3 &&
+              view.key(2) == 6);
+
+    sm::grid_layout layout{};
+    layout.widget_frame = {60.0F, 20.0F, 560.0F, 430.0F};
+    layout.column_widths = {270.0F, 200.0F};
+    layout.header_h = 34.0F;
+    layout.pad_x = 10.0F;
+    layout.pad_y = 8.0F;
+    layout.row_h = 84.0F;
+    layout.row_gap = 8.0F;
+    layout.column_gap = 10.0F;
+    layout.corner_radius = 10.0F;
+    layout.inset_x = 12.0F;
+
+    using pipeline_type =
+        sf::submit_pipeline<downloads::download_source, sm::grid_layout>;
+    pipeline_type pipeline{std::move(source), layout, "downloads"};
+    pipeline.set_view_rule(downloads::view_rule{});
+    check("downloads: erased view exposes keys {0,3,6}",
+          pipeline.view_size() == 3 && pipeline.view_key(0) == 0 &&
+              pipeline.view_key(1) == 3 && pipeline.view_key(2) == 6);
+
+    pipeline.add_column(downloads::task_column{});
+    pipeline.add_column(downloads::owner_column{});
+    check("downloads: task/owner columns have different cell types",
+          pipeline.column_count() == 2);
+
+    const auto apply_selected_background =
+        [](void *layer, const sf::rule_context &) {
+            auto &shape = *static_cast<sm::shape_layer *>(layer);
+            for (auto &color : shape.style.colors)
+                color = sm::k_selected_fill;
+            shape.style.border_color = sm::k_selected_border;
+            shape.geometry.radii_px = glm::vec4{sm::k_selected_radius};
+        };
+    const auto apply_direct_fill =
+        [](void *layer, const sf::rule_context &) {
+            auto &shape = *static_cast<sm::shape_layer *>(layer);
+            for (auto &color : shape.style.colors)
+                color = sm::k_direct_fill;
+        };
+    const auto apply_title_color =
+        [](void *layer, const sf::rule_context &) {
+            auto &label = *static_cast<sm::tex_layer *>(layer);
+            label.style.color = downloads::title_override;
+        };
+    const auto apply_owner_color =
+        [](void *layer, const sf::rule_context &) {
+            auto &label = *static_cast<sm::tex_layer *>(layer);
+            label.style.color = downloads::owner_override;
+        };
+    const auto apply_progress_style =
+        [](void *layer, const sf::rule_context &) {
+            auto &path = *static_cast<sm::path_layer *>(layer);
+            path.geometry.width = downloads::progress_width;
+            path.style.color = downloads::progress_color;
+            path.style.color_b = downloads::progress_color;
+        };
+
+    pipeline.add_rule("downloads:*:selected:background",
+                      apply_selected_background);
+    pipeline.add_rule("downloads:task:#0:background",
+                      apply_direct_fill);
+    pipeline.add_rule("downloads:task:*:ti*", apply_title_color);
+    pipeline.add_rule("downloads:owner:*:owner", apply_owner_color);
+    pipeline.add_rule("downloads:task:*:pr*", apply_progress_style);
+    check("downloads: five rules target a second row_type/column schema",
+          pipeline.rule_count() == 5 && !pipeline.prepared());
+
+    pipeline.prepare();
+    const auto &stats = pipeline.stats();
+    check("downloads: prepare built three visible rows / six cells / 18 cache",
+          pipeline.prepared() && stats.visible_rows == 3 &&
+              stats.cells == 6 && stats.cache_entries == 18);
+    check("downloads: selector engine resolved 13 column-local targets",
+          stats.selector_map_calls == 13 &&
+              stats.id_to_component_calls == 13 &&
+              stats.selector_applied == 13);
+    check("downloads: rule hits are selected(3), #0(1), title(3), "
+          "owner(3), progress(3)",
+          stats.rule_hits ==
+              std::vector<std::size_t>{3, 1, 3, 3, 3});
+
+    const auto batches = pipeline.batches();
+    check("downloads: plan batches are Shape/TexQuad/PathStroke 6/9/3",
+          pipeline.order().size() == 18 && batches.size() == 3 &&
+              batches[0].batch_key == 0 && batches[0].begin == 0 &&
+              batches[0].count == 6 && batches[1].batch_key == 1 &&
+              batches[1].begin == 6 && batches[1].count == 9 &&
+              batches[2].batch_key == 2 && batches[2].begin == 15 &&
+              batches[2].count == 3);
+
+    command::record_builder unbatched{};
+    sm::begin_record_builder(unbatched);
+    sf::record_builder_layer_sink unbatched_sink{unbatched};
+    for (const sf::cache_entry &entry : pipeline.cache())
+        entry.ops->submit(entry.layer, unbatched_sink);
+    unbatched.active_inter().trySubmit();
+    unbatched.end_rendering();
+    const auto unbatched_scopes = unbatched.scopes_view();
+    std::size_t unbatched_commands = 0;
+    if (unbatched_scopes.size() == 1)
+        unbatched_commands =
+            unbatched.inters[unbatched_scopes[0].inter].commands.size();
+    check("downloads: unbatched cell-order cache would issue 15 commands",
+          unbatched_scopes.size() == 1 && unbatched_commands == 15);
+
+    command::record_builder planned{};
+    sm::begin_record_builder(planned);
+    pipeline.submit(planned);
+    planned.active_inter().trySubmit();
+    planned.end_rendering();
+    const auto scopes = planned.scopes_view();
+    std::size_t planned_commands = 0;
+    check("downloads: planned submit has one rendering scope",
+          scopes.size() == 1);
+    if (!scopes.empty())
+    {
+        const auto &rec = planned.inters[scopes[0].inter];
+        planned_commands = rec.commands.size();
+        check("downloads: plan emits three commands/constants",
+              rec.commands.size() == 3 && rec.constants.size() == 3);
+        if (rec.commands.size() == 3 && rec.constants.size() == 3)
+        {
+            check("downloads: command batch counts follow plan 6/9/3",
+                  rec.commands[0].instanceCount == 6U &&
+                      rec.commands[1].instanceCount == 9U &&
+                      rec.commands[2].instanceCount == 3U);
+            check("downloads: program order is Shape, TexQuad, PathStroke",
+                  rec.constants[0].program ==
+                          shader_data::program_value<shader_data::Shape>() &&
+                      rec.constants[1].program ==
+                          shader_data::program_value<
+                              shader_data::TexQuad>() &&
+                      rec.constants[2].program ==
+                          shader_data::program_value<
+                              shader_data::PathStroke>());
+            check("downloads: heap offsets follow plan batch order",
+                  rec.constants[0].address_offset == 0 &&
+                      rec.constants[1].address_offset ==
+                          6 * sizeof(shader_data::Shape) &&
+                      rec.constants[2].address_offset ==
+                          6 * sizeof(shader_data::Shape) +
+                              9 * sizeof(shader_data::TexQuad));
+        }
+        check("downloads: command data is committed",
+              rec.pendingData.empty() && rec.begin_info.has_value());
+        check("downloads: one draw item carries three indirect commands",
+              rec.draws.size() == 1 &&
+                  rec.draws[0].data_ranges.draw_count() == 3);
+        if (rec.draws.size() == 1)
+            check("downloads: fixed draw state is attached",
+                  rec.draws[0].draw_state.valid() &&
+                      rec.draws[0].draw_state.cameraIndex == 1 &&
+                      rec.draws[0].draw_state.dynamic_ui);
+
+        constexpr std::size_t shape_count = 6;
+        constexpr std::size_t tex_count = 9;
+        constexpr std::size_t path_count = 3;
+        constexpr std::size_t shape_bytes =
+            shape_count * sizeof(shader_data::Shape);
+        constexpr std::size_t tex_bytes =
+            tex_count * sizeof(shader_data::TexQuad);
+        constexpr std::size_t path_bytes =
+            path_count * sizeof(shader_data::PathStroke);
+        check("downloads: heap bytes equal planned cache layer data",
+              planned.heap.size() ==
+                  shape_bytes + tex_bytes + path_bytes);
+
+        if (planned.heap.size() ==
+            shape_bytes + tex_bytes + path_bytes)
+        {
+            const auto read_shape = [&](std::size_t index) {
+                return planned.heap.read<shader_data::Shape>(
+                    index * sizeof(shader_data::Shape));
+            };
+            const auto read_tex = [&](std::size_t index) {
+                return planned.heap.read<shader_data::TexQuad>(
+                    shape_bytes +
+                    index * sizeof(shader_data::TexQuad));
+            };
+            const auto read_path = [&](std::size_t index) {
+                return planned.heap.read<shader_data::PathStroke>(
+                    shape_bytes + tex_bytes +
+                    index * sizeof(shader_data::PathStroke));
+            };
+
+            const auto s0 = read_shape(0);
+            const auto s1 = read_shape(1);
+            const auto s2 = read_shape(2);
+            const auto s3 = read_shape(3);
+            const auto s4 = read_shape(4);
+            const auto s5 = read_shape(5);
+            check("downloads: final shape colors follow selected/direct rules",
+                  s0.colors[0] == sm::k_direct_fill &&
+                      s1.colors[0] == downloads::owner_background &&
+                      s2.colors[0] == downloads::task_background &&
+                      s3.colors[0] == sm::k_selected_fill &&
+                      s4.colors[0] == sm::k_selected_fill &&
+                      s5.colors[0] == downloads::owner_background);
+            check("downloads: direct task #0 keeps selected radius/border",
+                  s0.radii_px == glm::vec4{sm::k_selected_radius} &&
+                      s0.border_color == sm::k_selected_border &&
+                      s2.radii_px == glm::vec4{layout.corner_radius} &&
+                      s2.border_color == sm::k_base_border &&
+                      s3.radii_px == glm::vec4{sm::k_selected_radius} &&
+                      s3.border_color == sm::k_selected_border &&
+                      s4.radii_px == glm::vec4{sm::k_selected_radius});
+
+            const sf::cell_rect task_cell0 = layout.cell(0, 0);
+            const sf::cell_rect owner_cell0 = layout.cell(0, 1);
+            const glm::mat4 task_model0 = layout.model_for(task_cell0);
+            const glm::mat4 owner_model0 = layout.model_for(owner_cell0);
+            const auto approx = [](float a, float b) {
+                return std::abs(a - b) <= 1.0e-6F;
+            };
+            check("downloads: final shape px_size follows different cell widths",
+                  s0.px_size ==
+                          glm::vec2{task_cell0.w, task_cell0.h} &&
+                      s1.px_size ==
+                          glm::vec2{owner_cell0.w, owner_cell0.h});
+            check("downloads: final shape translation follows second layout",
+                  approx(s0.model[3][0], task_model0[3][0]) &&
+                      approx(s0.model[3][1], task_model0[3][1]) &&
+                      approx(s1.model[3][0], owner_model0[3][0]) &&
+                      approx(s1.model[3][1], owner_model0[3][1]));
+
+            const auto t0 = read_tex(0);
+            const auto t1 = read_tex(1);
+            const auto t2 = read_tex(2);
+            const auto t3 = read_tex(3);
+            const auto t4 = read_tex(4);
+            const auto t5 = read_tex(5);
+            check("downloads: title/owner component rules leave count untouched",
+                  t0.color == downloads::title_override &&
+                      t1.color == downloads::owner_override &&
+                      t2.color == sm::k_text_color &&
+                      t3.color == downloads::title_override &&
+                      t4.color == downloads::owner_override &&
+                      t5.color == sm::k_text_color);
+            check("downloads: title/owner/count textures are cell-local",
+                  t0.textureIndex == downloads::title_texture &&
+                      t1.textureIndex ==
+                          downloads::owner_texture_base + 0U &&
+                      t2.textureIndex == downloads::count_texture &&
+                      t3.textureIndex == downloads::title_texture &&
+                      t4.textureIndex ==
+                          downloads::owner_texture_base + 3U &&
+                      t5.textureIndex == downloads::count_texture);
+            const sf::cell_rect title_rect =
+                downloads::task_rects_for(task_cell0, layout).title;
+            const glm::mat4 title_model = layout.model_for(title_rect);
+            check("downloads: final title px_size/model follow table layout",
+                  t0.px_size ==
+                          glm::vec2{title_rect.w, title_rect.h} &&
+                      approx(t0.model[3][0], title_model[3][0]) &&
+                      approx(t0.model[3][1], title_model[3][1]));
+
+            const auto p0 = read_path(0);
+            const auto p1 = read_path(1);
+            const auto p2 = read_path(2);
+            check("downloads: progress rule reaches only task progress layers",
+                  p0.width == downloads::progress_width &&
+                      p0.color == downloads::progress_color &&
+                      p1.width == downloads::progress_width &&
+                      p1.color == downloads::progress_color &&
+                      p2.width == downloads::progress_width &&
+                      p2.color == downloads::progress_color);
+            check("downloads: progress points consume bytes/total_bytes",
+                  p0.point_count == 3U &&
+                      approx(p0.points[1].y, 1.0F - 0.1F));
+            const sf::cell_rect progress_rect =
+                downloads::task_rects_for(task_cell0, layout).progress;
+            check("downloads: final progress px_size follows table layout",
+                  p0.px_size ==
+                      glm::vec2{progress_rect.w, progress_rect.h});
+        }
+    }
+
+    std::println(
+        "[submit-framework] downloads: raw=10 view={} columns={} cache={} "
+        "batches={} (6/9/3) | rules={} targets={} | unbatched={} planned={}",
+        pipeline.view_size(), pipeline.column_count(), stats.cache_entries,
+        stats.batches, pipeline.rule_count(), stats.selector_applied,
+        unbatched_commands, planned_commands);
+
+    if (fails != 0)
+        std::println("[selftest] submit framework downloads: {} failed",
+                     fails);
+    else
+        std::println("[selftest] submit framework downloads: all passed");
+    return fails;
+}
+
+static int submit_badges_table_selftest()
+{
+    int fails = 0;
+    const auto check = [&](std::string_view what, bool ok) {
+        std::println("  {} {}", ok ? "PASS" : "FAIL", what);
+        if (!ok)
+            ++fails;
+    };
+
+    namespace sf = submit_framework;
+    namespace sm = submit_models;
+    namespace badges = submit_badges;
+
+    std::vector<badges::badge_row> rows;
+    rows.push_back({0, 3, "alpha"});
+    rows.push_back({1, 1, "beta"});
+    rows.push_back({2, 2, "gamma"});
+    badges::badge_source source{std::move(rows)};
+    check("badges: raw RowSource has 3 rows", source.size() == 3);
+
+    const badges::badge_view view = badges::view_rule{}(source);
+    check("badges: view filters level>=2, sorts desc, limits 2",
+          view.size() == 2 && view.key(0) == 0 && view.key(1) == 2);
+
+    sm::grid_layout layout{};
+    layout.widget_frame = {80.0F, 40.0F, 360.0F, 260.0F};
+    layout.column_widths = {280.0F};
+    layout.header_h = 28.0F;
+    layout.pad_x = 10.0F;
+    layout.pad_y = 8.0F;
+    layout.row_h = 70.0F;
+    layout.row_gap = 8.0F;
+    layout.column_gap = 6.0F;
+    layout.corner_radius = 8.0F;
+    layout.inset_x = 14.0F;
+
+    using pipeline_type =
+        sf::submit_pipeline<badges::badge_source, sm::grid_layout>;
+    pipeline_type pipeline{std::move(source), layout, "badges"};
+    pipeline.set_view_rule(badges::view_rule{});
+    pipeline.add_column(badges::badge_column{});
+    check("badges: single column / zero rules",
+          pipeline.view_size() == 2 && pipeline.column_count() == 1 &&
+              pipeline.rule_count() == 0);
+
+    pipeline.prepare();
+    const auto &stats = pipeline.stats();
+    check("badges: prepare built 2 rows / 2 cells / 8 cache entries",
+          pipeline.prepared() && stats.visible_rows == 2 &&
+              stats.cells == 2 && stats.cache_entries == 8);
+    check("badges: no rules means no selector traffic",
+          stats.selector_map_calls == 0 &&
+              stats.id_to_component_calls == 0 &&
+              stats.selector_applied == 0 && stats.rule_hits.empty());
+
+    const auto batches = pipeline.batches();
+    check("badges: plan groups duplicate/crossed keys stably as 4/2/2",
+          pipeline.order().size() == 8 && batches.size() == 3 &&
+              batches[0].batch_key == 0 && batches[0].begin == 0 &&
+              batches[0].count == 4 && batches[1].batch_key == 1 &&
+              batches[1].begin == 4 && batches[1].count == 2 &&
+              batches[2].batch_key == 2 && batches[2].begin == 6 &&
+              batches[2].count == 2);
+
+    command::record_builder unbatched{};
+    sm::begin_record_builder(unbatched);
+    sf::record_builder_layer_sink unbatched_sink{unbatched};
+    for (const sf::cache_entry &entry : pipeline.cache())
+        entry.ops->submit(entry.layer, unbatched_sink);
+    unbatched.active_inter().trySubmit();
+    unbatched.end_rendering();
+    const auto unbatched_scopes = unbatched.scopes_view();
+    std::size_t unbatched_commands = 0;
+    if (unbatched_scopes.size() == 1)
+        unbatched_commands =
+            unbatched.inters[unbatched_scopes[0].inter].commands.size();
+    check("badges: cell-order custom keys would issue 8 commands",
+          unbatched_scopes.size() == 1 && unbatched_commands == 8);
+
+    command::record_builder planned{};
+    sm::begin_record_builder(planned);
+    pipeline.submit(planned);
+    planned.active_inter().trySubmit();
+    planned.end_rendering();
+    const auto scopes = planned.scopes_view();
+    std::size_t planned_commands = 0;
+    check("badges: planned submit has one rendering scope",
+          scopes.size() == 1);
+    if (!scopes.empty())
+    {
+        const auto &rec = planned.inters[scopes[0].inter];
+        planned_commands = rec.commands.size();
+        check("badges: plan emits three commands/constants",
+              rec.commands.size() == 3 && rec.constants.size() == 3);
+        if (rec.commands.size() == 3 && rec.constants.size() == 3)
+        {
+            check("badges: batch counts follow custom keys 4/2/2",
+                  rec.commands[0].instanceCount == 4U &&
+                      rec.commands[1].instanceCount == 2U &&
+                      rec.commands[2].instanceCount == 2U);
+            check("badges: program order follows plan keys, not layer type",
+                  rec.constants[0].program ==
+                          shader_data::program_value<
+                              shader_data::TexQuad>() &&
+                      rec.constants[1].program ==
+                          shader_data::program_value<
+                              shader_data::Shape>() &&
+                      rec.constants[2].program ==
+                          shader_data::program_value<
+                              shader_data::PathStroke>());
+            check("badges: heap offsets follow custom plan order",
+                  rec.constants[0].address_offset == 0 &&
+                      rec.constants[1].address_offset ==
+                          4 * sizeof(shader_data::TexQuad) &&
+                      rec.constants[2].address_offset ==
+                          4 * sizeof(shader_data::TexQuad) +
+                              2 * sizeof(shader_data::Shape));
+        }
+        check("badges: command data is committed",
+              rec.pendingData.empty() && rec.begin_info.has_value());
+        check("badges: one draw item carries three indirect commands",
+              rec.draws.size() == 1 &&
+                  rec.draws[0].data_ranges.draw_count() == 3);
+    }
+
+    constexpr std::size_t tex_count = 4;
+    constexpr std::size_t shape_count = 2;
+    constexpr std::size_t path_count = 2;
+    constexpr std::size_t tex_bytes =
+        tex_count * sizeof(shader_data::TexQuad);
+    constexpr std::size_t shape_bytes =
+        shape_count * sizeof(shader_data::Shape);
+    constexpr std::size_t path_bytes =
+        path_count * sizeof(shader_data::PathStroke);
+    check("badges: heap bytes equal custom plan data",
+          planned.heap.size() == tex_bytes + shape_bytes + path_bytes);
+    if (planned.heap.size() == tex_bytes + shape_bytes + path_bytes)
+    {
+        const auto read_tex = [&](std::size_t index) {
+            return planned.heap.read<shader_data::TexQuad>(
+                index * sizeof(shader_data::TexQuad));
+        };
+        const auto read_shape = [&](std::size_t index) {
+            return planned.heap.read<shader_data::Shape>(
+                tex_bytes +
+                index * sizeof(shader_data::Shape));
+        };
+        const auto read_path = [&](std::size_t index) {
+            return planned.heap.read<shader_data::PathStroke>(
+                tex_bytes + shape_bytes +
+                index * sizeof(shader_data::PathStroke));
+        };
+
+        const auto t0 = read_tex(0);
+        const auto t1 = read_tex(1);
+        const auto t2 = read_tex(2);
+        const auto t3 = read_tex(3);
+        const auto s0 = read_shape(0);
+        const auto s1 = read_shape(1);
+        const auto p0 = read_path(0);
+        const auto p1 = read_path(1);
+        check("badges: duplicate-key TexQuad sequence is stable",
+              t0.color == badges::badge_label_a_color &&
+                  t1.color == badges::badge_label_b_color &&
+                  t2.color == badges::badge_label_a_color &&
+                  t3.color == badges::badge_label_b_color);
+        check("badges: row data reaches label textures",
+              t0.textureIndex == 23U && t1.textureIndex == 33U &&
+                  t2.textureIndex == 22U && t3.textureIndex == 32U);
+        const sf::cell_rect cell0 = layout.cell(0, 0);
+        const sf::cell_rect cell1 = layout.cell(1, 0);
+        check("badges: shapes still follow the table layout",
+              s0.px_size == glm::vec2{cell0.w, cell0.h} &&
+                  s1.px_size == glm::vec2{cell1.w, cell1.h});
+        const float inner_w = cell0.w - layout.inset_x * 2.0F;
+        const float half = (inner_w - 8.0F) * 0.5F;
+        const sf::cell_rect label_a_rect{
+            cell0.x + layout.inset_x, cell0.y + 8.0F, half, 18.0F};
+        check("badges: TexQuad geometry still comes from the column",
+              t0.px_size ==
+                  glm::vec2{label_a_rect.w, label_a_rect.h});
+        check("badges: path layer keeps its custom key and row fraction",
+              p0.width == 2.0F && p0.color == badges::badge_path_color &&
+                  p1.width == 2.0F && p0.point_count == 3U);
+        check("badges: path points consume badge_row level",
+              std::abs(p0.points[1].y - 0.4F) <= 1.0e-6F &&
+                  std::abs(p1.points[1].y - 0.6F) <= 1.0e-6F);
+    }
+
+    std::println(
+        "[submit-framework] badges: raw=3 view={} columns={} cache={} "
+        "batches={} (4/2/2) | rules={} targets={} | unbatched={} planned={}",
+        pipeline.view_size(), pipeline.column_count(), stats.cache_entries,
+        stats.batches, pipeline.rule_count(), stats.selector_applied,
+        unbatched_commands, planned_commands);
+
+    if (fails != 0)
+        std::println("[selftest] submit framework badges: {} failed", fails);
+    else
+        std::println("[selftest] submit framework badges: all passed");
+    return fails;
+}
+
+static int submit_framework_contract_selftest()
+{
+    int fails = 0;
+    const auto check = [&](std::string_view what, bool ok) {
+        std::println("  {} {}", ok ? "PASS" : "FAIL", what);
+        if (!ok)
+            ++fails;
+    };
+
+    namespace sf = submit_framework;
+    namespace sm = submit_models;
+    namespace files = submit_files;
+    namespace contract = submit_contract;
+
+    const auto noop = [](void *, const sf::rule_context &) {};
+    const auto expect_throw = [&](std::string_view what, auto &&fn,
+                                  std::string_view needle) {
+        bool threw = false;
+        bool matched = false;
+        try
+        {
+            fn();
+        }
+        catch (const std::exception &error)
+        {
+            threw = true;
+            matched =
+                std::string_view{error.what()}.find(needle) !=
+                std::string_view::npos;
+        }
+        catch (...)
+        {
+            threw = true;
+        }
+        check(what, threw && matched);
+    };
+
+    const sm::grid_layout layout{};
+
+    {
+        contract::test_source source{
+            std::vector<contract::test_row>{contract::test_row{1}}};
+        sf::submit_pipeline<contract::test_source, sm::grid_layout> pipeline{
+            std::move(source), layout, "contract"};
+        sm::key_view<contract::test_row> view;
+        view.keys = {0U};
+        pipeline.set_view(view);
+        pipeline.add_column(contract::missing_column{});
+
+        expect_throw(
+            "contract: malformed selector key rejected at add_rule",
+            [&] {
+                pipeline.add_rule("contract:missing:selected", noop);
+            },
+            "four segments");
+
+        pipeline.add_rule("contract:missing:selected:other", noop);
+        pipeline.add_rule("other:missing:selected:ghost", noop);
+        pipeline.add_rule("contract:nope:selected:ghost", noop);
+        pipeline.prepare();
+        check("contract: unmatched table/column/component targets are inert",
+              pipeline.prepared() &&
+                  pipeline.stats().rule_hits ==
+                      std::vector<std::size_t>{0, 0, 0} &&
+                  pipeline.stats().selector_map_calls == 0);
+
+        pipeline.add_rule("contract:missing:selected:ghost", noop);
+        expect_throw(
+            "contract: selector pointing at a missing component fails prepare",
+            [&] { pipeline.prepare(); }, "id_to_component failed");
+        check("contract: failed prepare restores unprepared state",
+              !pipeline.prepared());
+    }
+
+    {
+        contract::test_source source{
+            std::vector<contract::test_row>{contract::test_row{1}}};
+        sf::submit_pipeline<contract::test_source, sm::grid_layout> pipeline{
+            std::move(source), layout, "duplicate"};
+        sm::key_view<contract::test_row> view;
+        view.keys = {0U};
+        pipeline.set_view(view);
+        pipeline.add_column(contract::duplicate_column{});
+        expect_throw(
+            "contract: duplicate component ids rejected at prepare",
+            [&] { pipeline.prepare(); }, "duplicate component id");
+        check("contract: duplicate-id failure is observable",
+              !pipeline.prepared() && pipeline.cache().empty());
+    }
+
+    {
+        std::vector<files::files_row> rows;
+        rows.reserve(4);
+        for (std::size_t i = 0; i < 4; ++i)
+        {
+            files::files_row row{};
+            row.id = static_cast<std::int64_t>(i);
+            row.name = std::format("row-{}", i);
+            row.status = table_ui::backend_impl::Status::ready;
+            row.size_bytes =
+                static_cast<std::int64_t>(i + 1) * 1000;
+            row.modified_at = "";
+            row.kind = table_ui::backend_impl::Kind::gltf;
+            row.path = std::format("/row/{}", i);
+            rows.push_back(std::move(row));
+        }
+        files::files_source source{std::move(rows)};
+
+        using pipeline_type =
+            sf::submit_pipeline<files::files_source, sm::grid_layout>;
+        pipeline_type pipeline{std::move(source), layout, "files"};
+        sm::key_view<files::files_row> view;
+        view.keys = {0U, 2U};
+        pipeline.set_view(view);
+        pipeline.add_column(files::process_column{});
+        pipeline.add_column(files::resources_column{});
+        pipeline.add_rule("files:*:*:ba*", noop);
+        pipeline.prepare();
+
+        struct pipeline_summary
+        {
+            std::size_t commands{};
+            std::size_t constants{};
+            std::size_t heap_bytes{};
+            bool first_is_shape{};
+            float first_shape_w{};
+            float first_shape_h{};
+        };
+        const auto summarize = [&](auto &target) {
+            pipeline_summary out{};
+            command::record_builder builder{};
+            sm::begin_record_builder(builder);
+            target.submit(builder);
+            builder.active_inter().trySubmit();
+            builder.end_rendering();
+            const auto scopes = builder.scopes_view();
+            if (scopes.size() != 1)
+                return out;
+            const auto &rec = builder.inters[scopes[0].inter];
+            out.commands = rec.commands.size();
+            out.constants = rec.constants.size();
+            out.heap_bytes = builder.heap.size();
+            if (!rec.constants.empty() && !rec.commands.empty())
+            {
+                out.first_is_shape =
+                    rec.constants[0].program ==
+                    shader_data::program_value<shader_data::Shape>();
+            }
+            if (out.first_is_shape)
+            {
+                const auto &shape =
+                    builder.heap.read<shader_data::Shape>(
+                        rec.constants[0].address_offset);
+                out.first_shape_w = shape.px_size.x;
+                out.first_shape_h = shape.px_size.y;
+            }
+            return out;
+        };
+
+        constexpr std::size_t initial_heap_bytes =
+            4 * sizeof(shader_data::Shape) +
+            8 * sizeof(shader_data::TexQuad) +
+            4 * sizeof(shader_data::PathStroke);
+        const auto &initial_stats = pipeline.stats();
+        const std::size_t initial_cache_entries =
+            initial_stats.cache_entries;
+        check("contract: initial lifecycle view builds 2 rows / 4 cells",
+              pipeline.prepared() &&
+                  initial_stats.visible_rows == 2 &&
+                  initial_stats.cells == 4 &&
+                  initial_stats.cache_entries == 16 &&
+                  initial_stats.batches == 3);
+        check("contract: rule matching is recomputed from the visible view",
+              initial_stats.rule_hits ==
+                      std::vector<std::size_t>{4} &&
+                  initial_stats.selector_map_calls == 4 &&
+                  initial_stats.id_to_component_calls == 4 &&
+                  initial_stats.selector_applied == 4);
+        const auto initial_submit = summarize(pipeline);
+        check("contract: initial submit emits planned commands and bits",
+              initial_submit.commands == 3 &&
+                  initial_submit.constants == 3 &&
+                  initial_submit.heap_bytes == initial_heap_bytes &&
+                  initial_submit.first_is_shape);
+
+        pipeline.prepare();
+        const auto &repeated_stats = pipeline.stats();
+        check("contract: repeated prepare resets and rebuilds cache/rules",
+              pipeline.prepared() &&
+                  repeated_stats.visible_rows == 2 &&
+                  repeated_stats.cells == 4 &&
+                  repeated_stats.cache_entries == 16 &&
+                  repeated_stats.batches == 3 &&
+                  repeated_stats.rule_hits ==
+                      std::vector<std::size_t>{4} &&
+                  repeated_stats.selector_map_calls == 4);
+        const auto repeated_submit = summarize(pipeline);
+        check("contract: repeated prepare produces the same submit",
+              repeated_submit.commands == 3 &&
+                  repeated_submit.heap_bytes == initial_heap_bytes &&
+                  repeated_submit.first_shape_w ==
+                      initial_submit.first_shape_w);
+
+        const auto twice_a = summarize(pipeline);
+        const auto twice_b = summarize(pipeline);
+        check("contract: repeated submit does not mutate the planned cache",
+              twice_a.commands == 3 && twice_b.commands == 3 &&
+                  twice_a.heap_bytes == twice_b.heap_bytes);
+
+        auto moved = std::move(pipeline);
+        check("contract: moved prepared pipeline keeps its cache",
+              moved.prepared() &&
+                  moved.cache().size() == initial_cache_entries);
+        const auto moved_submit = summarize(moved);
+        check("contract: type-erased layers remain valid after pipeline move",
+              moved_submit.commands == 3 &&
+                  moved_submit.heap_bytes == initial_heap_bytes);
+
+        moved.set_view(sm::key_view<files::files_row>{});
+        check("contract: changing the view invalidates prepared state",
+              !moved.prepared());
+        moved.prepare();
+        const auto &empty_stats = moved.stats();
+        check("contract: empty view prepares to zero rows/cells/cache/batches",
+              moved.prepared() && empty_stats.visible_rows == 0 &&
+                  empty_stats.cells == 0 &&
+                  empty_stats.cache_entries == 0 &&
+                  empty_stats.batches == 0 &&
+                  empty_stats.rule_hits ==
+                      std::vector<std::size_t>{0} &&
+                  moved.cache().empty() && moved.batches().empty() &&
+                  moved.order().empty());
+        const auto empty_submit = summarize(moved);
+        check("contract: submitting an empty view emits no layers",
+              empty_submit.commands == 0 && empty_submit.heap_bytes == 0);
+
+        sm::key_view<files::files_row> changed;
+        changed.keys = {1U, 3U};
+        moved.set_view(changed);
+        moved.prepare();
+        const auto &changed_stats = moved.stats();
+        check("contract: a new view changes keys, cells and rule hits",
+              moved.view_key(0) == 1 && moved.view_key(1) == 3 &&
+                  changed_stats.visible_rows == 2 &&
+                  changed_stats.cells == 4 &&
+                  changed_stats.cache_entries == 16 &&
+                  changed_stats.rule_hits ==
+                      std::vector<std::size_t>{4});
+        const auto changed_submit = summarize(moved);
+        check("contract: view change re-prepares a complete submit",
+              changed_submit.commands == 3 &&
+                  changed_submit.heap_bytes == initial_heap_bytes);
+
+        sm::grid_layout wider = layout;
+        wider.column_widths = {360.0F, 280.0F};
+        moved.set_layout(wider);
+        check("contract: set_layout invalidates prepared state",
+              !moved.prepared());
+        moved.prepare();
+        const auto wider_submit = summarize(moved);
+        check("contract: layout change is reflected in the next prepare",
+              moved.prepared() &&
+                  wider_submit.heap_bytes == initial_heap_bytes &&
+                  wider_submit.first_is_shape &&
+                  std::abs(wider_submit.first_shape_w -
+                           wider.cell(0, 0).w) <= 1.0e-6F &&
+                  std::abs(wider_submit.first_shape_h -
+                           wider.cell(0, 0).h) <= 1.0e-6F);
+    }
+
+    std::println(
+        "[submit-framework] contract: empty view, invalid keys, missing "
+        "targets/components, duplicate ids, repeated prepare/submit, "
+        "view/layout invalidation, prepared move, layer ownership");
+
+    if (fails != 0)
+        std::println("[selftest] submit framework contract: {} failed",
+                     fails);
+    else
+        std::println("[selftest] submit framework contract: all passed");
+    return fails;
+}
+
+static int submit_bridge_table_selftest()
+{
+    int fails = 0;
+    const auto check = [&](std::string_view what, bool ok) {
+        std::println("  {} {}", ok ? "PASS" : "FAIL", what);
+        if (!ok)
+            ++fails;
+    };
+
+    namespace sf = submit_framework;
+    namespace sm = submit_models;
+    namespace br = table_ui::submit_bridge;
+
+    auto widget = render::asRenderObject(
+        table_ui::make_table_object<br::bridge_backend>(
+            br::make_bridge_backend()));
+    auto &bridge_table = widget->agg;
+
+    auto root = ui_new::Container("submit_bridge_root");
+    root.width(800.0).height(600.0).renderObject(std::move(widget));
+    std::unique_ptr<ui_new::Widget> root_widget =
+        static_cast<std::unique_ptr<ui_new::Widget>>(std::move(root));
+    ui_new::ScreenWidget screen{ui_new::Size{800.0, 600.0},
+                                std::move(root_widget)};
+    screen.layout();
+    ::render_context tick_ctx{
+        .cmdBuilder = nullptr,
+        .input = nullptr,
+        .clock = nullptr,
+        .fontSelect = nullptr,
+        .fb_w = 800.0F,
+        .fb_h = 600.0F,
+    };
+    screen.tick(tick_ctx);
+
+    check("bridge: table tick produced a valid frame",
+          bridge_table.table.frame.valid);
+    const std::size_t visible =
+        bridge_table.table.frame.window.size();
+    check("bridge: table window has visible rows", visible > 0);
+
+    struct capture_sink
+    {
+        std::size_t shapes{};
+        std::size_t tex{};
+        std::size_t paths{};
+        std::size_t meshes{};
+        std::vector<shader_data::TexQuad> tex_samples{};
+        std::vector<shader_data::PathStroke> path_samples{};
+
+        void set_scissor(VkRect2D) {}
+        void set_pipeline(VkPipeline) {}
+        void set_pipeline_layout(VkPipelineLayout) {}
+        void set_descriptor_set(VkDescriptorSet) {}
+        void set_viewport(VkViewport) {}
+        void set_camera_index(std::uint32_t) {}
+        void set_mesh(mesh_data) {}
+        void set_stencil_ref(std::optional<std::uint32_t>) {}
+        void set_dynamic_ui(bool) {}
+        void set_blend_state(
+            std::array<VkBool32, 2>,
+            std::array<VkColorBlendEquationEXT, 2>,
+            std::array<VkColorComponentFlags, 2>)
+        {
+        }
+        void set_alpha_to_coverage(VkBool32) {}
+        void set_stencil_test(VkBool32) {}
+        void set_stencil_op(VkStencilOpState) {}
+
+        void submit(const shader_data::Shape &)
+        {
+            ++shapes;
+        }
+        void submit(const shader_data::TexQuad &instance)
+        {
+            ++tex;
+            if (tex_samples.size() < 4)
+                tex_samples.push_back(instance);
+        }
+        void submit(const shader_data::PathStroke &instance)
+        {
+            ++paths;
+            if (path_samples.size() < 4)
+                path_samples.push_back(instance);
+        }
+        void submit(const shader_data::MeshQuad &)
+        {
+            ++meshes;
+        }
+    };
+
+    capture_sink sink{};
+    table_ui::table_render(bridge_table, &screen, sink);
+
+    const std::size_t cells = visible * 2U;
+    const auto &pipeline = bridge_table.table.impl.pipeline;
+    check("bridge: table backend owns a prepared submit pipeline",
+          pipeline != nullptr && pipeline->prepared());
+    check("bridge: pipeline view mirrors the table window",
+          pipeline != nullptr && pipeline->view_size() == visible);
+    check("bridge: pipeline cache covers every visible table cell",
+          pipeline != nullptr && pipeline->stats().cells == cells);
+    check("bridge: pipeline emits one TexQuad per visible cell",
+          sink.tex == cells);
+    check("bridge: pipeline emits one PathStroke per visible cell",
+          sink.paths == cells);
+    check("bridge: table chrome plus pipeline Shapes are submitted",
+          sink.shapes >= cells + 2U);
+
+    if (visible > 0 && sink.path_samples.size() >= 2 &&
+        sink.tex_samples.size() >= 2)
+    {
+        const sf::row_key first_key = static_cast<sf::row_key>(
+            bridge_table.table.frame.window.key(0));
+        const auto &ids =
+            bridge_table.table.impl.storage->template column<0>();
+        const auto &values =
+            bridge_table.table.impl.storage->template column<1>();
+        const std::int64_t first_id = ids[first_key];
+        const std::int64_t first_value = values[first_key];
+
+        const auto &p0 = sink.path_samples[0];
+        const auto &p1 = sink.path_samples[1];
+        const float id_fraction =
+            static_cast<float>(first_id % 5) / 5.0F;
+        const float value_fraction =
+            static_cast<float>(first_value % 10) / 10.0F;
+        check("bridge: first-row path fractions come from table storage",
+              std::abs(p0.points[1].y - (1.0F - id_fraction)) <=
+                      1.0e-6F &&
+                  std::abs(p1.points[1].y - (1.0F - value_fraction)) <=
+                      1.0e-6F);
+        check("bridge: first-row path colors come from column policies",
+              p0.color == br::id_accent &&
+                  p1.color == br::value_accent);
+
+        const auto &t0 = sink.tex_samples[0];
+        const auto &t1 = sink.tex_samples[1];
+        check("bridge: first-row label textures come from table storage",
+              t0.textureIndex ==
+                      50U + static_cast<std::uint32_t>(first_id % 9) &&
+                  t1.textureIndex ==
+                      70U + static_cast<std::uint32_t>(first_value % 9));
+    }
+
+    // 同一对象根走真正的 render 方法：table_render → command_draw_sink →
+    // record_builder。这里看到 TexQuad/PathStroke 命令，说明新框架确实
+    // 占据了真实表对象的内容提交链，而不是只跑了一个测试专用出口。
+    std::size_t command_tex_count = 0;
+    std::size_t command_path_count = 0;
+    {
+        command::record_builder builder{};
+        sm::begin_record_builder(builder);
+        ::render_context ui_ctx = tick_ctx;
+        ui_ctx.cmdBuilder = &builder;
+        bridge_table.template invoke<"render">(&screen, nullptr, ui_ctx);
+        builder.active_inter().trySubmit();
+        builder.end_rendering();
+        const auto scopes = builder.scopes_view();
+        check("bridge: table render reaches command::record_builder",
+              scopes.size() == 1);
+        if (!scopes.empty())
+        {
+            const auto &rec = builder.inters[scopes[0].inter];
+            bool has_shape = false;
+            bool has_tex = false;
+            bool has_path = false;
+            const std::size_t count =
+                std::min(rec.constants.size(), rec.commands.size());
+            for (std::size_t i = 0; i < count; ++i)
+            {
+                if (rec.constants[i].program ==
+                    shader_data::program_value<shader_data::Shape>())
+                    has_shape = true;
+                else if (rec.constants[i].program ==
+                         shader_data::program_value<
+                             shader_data::TexQuad>())
+                {
+                    has_tex = true;
+                    command_tex_count =
+                        rec.commands[i].instanceCount;
+                }
+                else if (rec.constants[i].program ==
+                         shader_data::program_value<
+                             shader_data::PathStroke>())
+                {
+                    has_path = true;
+                    command_path_count =
+                        rec.commands[i].instanceCount;
+                }
+            }
+            check("bridge: command stream contains Shape/TexQuad/PathStroke",
+                  has_shape && has_tex && has_path);
+            check("bridge: TexQuad command batch equals table cells",
+                  command_tex_count == cells);
+            check("bridge: PathStroke command batch equals table cells",
+                  command_path_count == cells);
+            check("bridge: command data is committed",
+                  rec.pendingData.empty() && rec.begin_info.has_value());
+        }
+    }
+
+    const std::size_t pipeline_cells =
+        pipeline ? pipeline->stats().cells : 0U;
+    std::println(
+        "[submit-bridge] table path: visible={} columns=2 cells={} | "
+        "shapes={} tex={} paths={} | pipeline cells={} prepared={} | "
+        "commands tex/path={}/{}",
+        visible, cells, sink.shapes, sink.tex, sink.paths, pipeline_cells,
+        pipeline != nullptr && pipeline->prepared(), command_tex_count,
+        command_path_count);
+
+    if (fails != 0)
+        std::println("[selftest] submit framework table bridge: {} failed",
+                     fails);
+    else
+        std::println("[selftest] submit framework table bridge: all passed");
+    return fails;
+}
+
+static int submit_framework_selftest()
+{
+    std::println(
+        "[submit-framework] concept checks: ViewRule/Rows/Columns/Cells "
+        "and existing range_window<RowView> satisfied at compile time");
+    int failed = 0;
+    failed += submit_files_table_selftest();
+    failed += submit_downloads_table_selftest();
+    failed += submit_badges_table_selftest();
+    failed += submit_framework_contract_selftest();
+    failed += submit_bridge_table_selftest();
+    if (failed != 0)
+        std::println("[selftest] submit framework: {} failed", failed);
+    else
+        std::println("[selftest] submit framework: all passed");
+    return failed;
+}
+
 int main(int argc, char **argv)
 try
 {
     if (argc > 1 && std::string_view{argv[1]} == "--selftest")
-        return table_ui::selftest() + shader_instance::selftest();
+    {
+        int failed = table_ui::selftest() + shader_instance::selftest();
+        failed += layer_span_selftest();
+        failed += view_plan_selftest();
+        failed += layer_selector_selftest();
+        failed += layer_selector_map_selftest();
+        failed += layer_submit_pipeline_selftest();
+        failed += submit_framework_selftest();
+        return failed;
+    }
 
 #ifdef VERT_SHADER_PATH
     std::cout << "VERT_SHADER_PATH: " << VERT_SHADER_PATH << '\n';
