@@ -16145,164 +16145,27 @@ namespace table_ui
 
     // ── 布局参数和默认主题 ─────────────────────────────────────────────
     // layout_metrics 只管几何；theme 是未命中 selector 前的默认样式；
-
-    // CSS-like selector：按 table:column:cell:component 匹配 layer，
-    // specificity + 注册顺序决定级联顺序。
-    enum class selector_layer_kind : std::uint8_t
+    template <std::size_t selector_count>
+    struct selector_engine_template
     {
-        shape,
-        tex,
-        path,
-    };
+        using selector_fn_t = void (*)(void *, void *);
+        std::array<void *, selector_count> data{};
+        std::array<selector_fn_t, selector_count> fn{};
 
-    struct selector_target
-    {
-        std::string_view column{};
-        std::uint32_t row_key{};
-        std::size_t visible_row{};
-        bool selected{};
-        bool hovered{};
-        std::string_view component{};
-        glm::vec4 accent{};
-        rect_ui slot{};
-        selector_layer_kind kind{};
-    };
-
-    struct selector_rule
-    {
-        std::string key{};
-        std::string column{};
-        std::string cell_selector{};
-        std::string component{};
-        std::optional<std::uint32_t> direct_key{};
-        int specificity{};
-        int order{};
-        void *state{};
-        void (*apply)(void *, void *, const selector_target &){};
-    };
-
-    class selector_engine
-    {
-      public:
-        std::vector<selector_rule> rules{};
-        int next_order{};
-
-        static std::optional<std::array<std::string_view, 4>> parse_key(
-            std::string_view key)
+        void set(auto slot, void *state, selector_fn_t callback) noexcept
         {
-            std::array<std::string_view, 4> parts{};
-            std::size_t count = 0;
-            std::size_t start = 0;
-            for (std::size_t i = 0; i <= key.size(); ++i)
-            {
-                if (i != key.size() && key[i] != ':')
-                    continue;
-                if (count >= parts.size() || i == start)
-                    return std::nullopt;
-                parts[count++] = key.substr(start, i - start);
-                start = i + 1;
-            }
-            if (count != parts.size() || parts[0] != "table")
-                return std::nullopt;
-            return parts;
+            const auto i = static_cast<std::size_t>(slot);
+            data[i] = state;
+            fn[i] = callback;
         }
 
-        static std::optional<std::uint32_t> parse_direct_key(std::string_view text)
+        void apply(auto slot, void *layer) const noexcept
         {
-            if (!text.starts_with('#') || text.size() < 2)
-                return std::nullopt;
-            std::uint32_t value = 0;
-            for (char c : text.substr(1))
-            {
-                if (c < '0' || c > '9')
-                    return std::nullopt;
-                value = value * 10U + static_cast<std::uint32_t>(c - '0');
-            }
-            return value;
-        }
-
-        bool add_rule(std::string_view key, void *state,
-                      void (*apply)(void *, void *, const selector_target &))
-        {
-            if (apply == nullptr)
-                return false;
-            const auto parsed = parse_key(key);
-            if (!parsed)
-                return false;
-
-            const std::string_view cell = (*parsed)[2];
-            std::optional<std::uint32_t> direct{};
-            int specificity = 1;
-            if (cell.starts_with('#'))
-            {
-                direct = parse_direct_key(cell);
-                if (!direct)
-                    return false;
-                specificity = 2;
-            }
-            else if (cell == "all" || cell == "*")
-            {
-                specificity = 0;
-            }
-            else if (cell != "selected" && cell != "hovered" && cell != "odd" &&
-                     cell != "even")
-            {
-                return false;
-            }
-
-            selector_rule rule{
-                .key = std::string{key},
-                .column = std::string{(*parsed)[1]},
-                .cell_selector = std::string{cell},
-                .component = std::string{(*parsed)[3]},
-                .direct_key = direct,
-                .specificity = specificity,
-                .order = next_order++,
-                .state = state,
-                .apply = apply,
-            };
-
-            auto pos = rules.begin();
-            while (pos != rules.end() &&
-                   (pos->specificity < rule.specificity ||
-                    (pos->specificity == rule.specificity && pos->order < rule.order)))
-                ++pos;
-            rules.insert(pos, std::move(rule));
-            return true;
-        }
-
-        std::size_t apply(const selector_target &target, void *layer) const
-        {
-            std::size_t hits = 0;
-            for (const selector_rule &rule : rules)
-            {
-                if (std::string_view{rule.column} != target.column ||
-                    std::string_view{rule.component} != target.component)
-                    continue;
-
-                bool matched = false;
-                if (rule.direct_key)
-                    matched = target.row_key == *rule.direct_key;
-                else if (rule.cell_selector == "all" || rule.cell_selector == "*")
-                    matched = true;
-                else if (rule.cell_selector == "selected")
-                    matched = target.selected;
-                else if (rule.cell_selector == "hovered")
-                    matched = target.hovered;
-                else if (rule.cell_selector == "odd")
-                    matched = (target.visible_row & 1U) != 0U;
-                else if (rule.cell_selector == "even")
-                    matched = (target.visible_row & 1U) == 0U;
-                if (!matched)
-                    continue;
-
-                rule.apply(rule.state, layer, target);
-                ++hits;
-            }
-            return hits;
+            const auto i = static_cast<std::size_t>(slot);
+            if (fn[i] != nullptr)
+                fn[i](data[i], layer);
         }
     };
-
     auto make_table2()
     {
         using input::Trait_click;
@@ -16466,58 +16329,79 @@ namespace table_ui
             end_dot = 8,
         };
 
+        // selector 元数据：使用层定义固定 slot，数组索引对齐；
+        // 引擎只按索引转发 data + fn。
+        enum class selector_layer_kind : std::uint8_t
+        {
+            shape,
+            tex,
+            path,
+        };
+
+        enum class selector_slot : std::size_t
+        {
+            process_all_background = 0,
+            process_hovered_background,
+            process_selected_background,
+            resource_all_background,
+            resource_selected_background,
+            process_all_layout,
+            resource_all_layout,
+            count
+        };
+
+        constexpr std::size_t selector_count =
+            static_cast<std::size_t>(selector_slot::count);
+        using selector_engine = selector_engine_template<selector_count>;
+
         struct selector_color_state
         {
             glm::vec4 color{};
         };
-
-        struct selector_accent_border_state
-        {
-            float alpha{};
-        };
-
-        struct selector_layout_state
-        {
-            ui_dao::view pixels{};
-        };
-
-        static constexpr auto apply_shape_border = [](void *state, void *layer,
-                                                      const selector_target &) {
+        static constexpr auto apply_shape_border = [](void *state, void *layer) {
             auto &s = *static_cast<selector_color_state *>(state);
             auto &shape = *static_cast<shader_instance::ShapeLayers *>(layer);
             shape.style.border_color = s.color;
         };
 
-        static constexpr auto apply_shape_accent_border =
-            [](void *state, void *layer, const selector_target &target) {
-                auto &s = *static_cast<selector_accent_border_state *>(state);
-                auto &shape = *static_cast<shader_instance::ShapeLayers *>(layer);
-                shape.style.border_color = {target.accent.r, target.accent.g,
-                                            target.accent.b, s.alpha};
-            };
+        struct selector_accent_border_state
+        {
+            float alpha{};
+            glm::vec4 accent{};
+        };
+        static constexpr auto apply_shape_accent_border = [](void *state, void *layer) {
+            auto &s = *static_cast<selector_accent_border_state *>(state);
+            auto &shape = *static_cast<shader_instance::ShapeLayers *>(layer);
+            shape.style.border_color = {s.accent.r, s.accent.g, s.accent.b, s.alpha};
+        };
 
-        static constexpr auto apply_layer_layout = [](void *state, void *layer,
-                                                      const selector_target &target) {
+        struct selector_layout_state
+        {
+            ui_dao::view pixels{};
+            rect_ui slot{};
+            selector_layer_kind kind{};
+        };
+        static constexpr auto apply_layer_layout = [](void *state, void *layer) {
             auto &s = *static_cast<selector_layout_state *>(state);
-            const glm::mat4 model = ui_dao::model_for(target.slot, s.pixels);
-            switch (target.kind)
+            const glm::mat4 model = ui_dao::model_for(s.slot, s.pixels);
+            switch (s.kind)
             {
             case selector_layer_kind::shape: {
                 auto &l = *static_cast<shader_instance::ShapeLayers *>(layer);
                 l.mvp.model = model;
-                l.geometry.px_size = {target.slot.w, target.slot.h};
+                l.geometry.px_size = {s.slot.w, s.slot.h};
                 break;
             }
             case selector_layer_kind::tex: {
                 auto &l = *static_cast<shader_instance::TexQuadLayers *>(layer);
                 l.mvp.model = model;
-                l.geometry.px_size = {target.slot.w, target.slot.h};
+                l.geometry.px_size = {s.slot.w, s.slot.h};
                 break;
             }
             case selector_layer_kind::path: {
                 auto &l = *static_cast<shader_instance::PathStrokeLayers *>(layer);
                 l.mvp.model = model;
-                l.geometry.px_size = {target.slot.w, target.slot.h};
+                l.geometry.px_size = {s.slot.w, s.slot.h};
                 break;
             }
             }
@@ -16688,8 +16572,8 @@ namespace table_ui
                     last_view_update = now;
                 }
 
-                // selector 初始化：CSS 规则按 column/cell/component 注入到
-                // layer 生成中；specificity 决定级联顺序。
+                // selector 初始化：使用层按 slot 注册 data + fn，
+                // 调用顺序由使用层决定（all -> hovered/selected）。
                 selector_color_state process_border_base{
                     selector_css_defaults.process_card_border};
                 selector_color_state process_border_hover{
@@ -16702,26 +16586,26 @@ namespace table_ui
                     selector_css_defaults.selected_card_border_alpha};
 
                 selector_engine selector;
-                selector.add_rule("table:process:all:background", &process_border_base,
-                                  apply_shape_border);
-                selector.add_rule("table:process:hovered:background",
-                                  &process_border_hover, apply_shape_border);
-                selector.add_rule("table:process:selected:background",
-                                  &process_border_selected, apply_shape_accent_border);
-                selector.add_rule("table:resource:all:background", &resource_border_base,
-                                  apply_shape_border);
-                selector.add_rule("table:resource:selected:background",
-                                  &resource_border_selected, apply_shape_accent_border);
+                selector.set(selector_slot::process_all_background, &process_border_base,
+                             apply_shape_border);
+                selector.set(selector_slot::process_hovered_background,
+                             &process_border_hover, apply_shape_border);
+                selector.set(selector_slot::process_selected_background,
+                             &process_border_selected, apply_shape_accent_border);
+                selector.set(selector_slot::resource_all_background,
+                             &resource_border_base, apply_shape_border);
+                selector.set(selector_slot::resource_selected_background,
+                             &resource_border_selected, apply_shape_accent_border);
 
                 const auto [selector_sw, selector_sh] = screen->size();
                 const ui_dao::view selector_pixels{static_cast<float>(selector_sw),
                                                    static_cast<float>(selector_sh)};
                 selector_layout_state process_layout_state{selector_pixels};
                 selector_layout_state resource_layout_state{selector_pixels};
-                selector.add_rule("table:process:all:layout", &process_layout_state,
-                                  apply_layer_layout);
-                selector.add_rule("table:resource:all:layout", &resource_layout_state,
-                                  apply_layer_layout);
+                selector.set(selector_slot::process_all_layout, &process_layout_state,
+                             apply_layer_layout);
+                selector.set(selector_slot::resource_all_layout, &resource_layout_state,
+                             apply_layer_layout);
 
                 table_data_context table_data{};
 
@@ -16761,14 +16645,11 @@ namespace table_ui
                     path_layers.reserve(5);
 
                     const auto apply_layout = [&](auto &layer, selector_layer_kind kind,
-                                                  std::size_t visible_row,
-                                                  const glm::vec4 &accent, bool selected,
-                                                  bool hovered, const rect_ui &slot) {
-                        selector.apply(selector_target{"process",
-                                                       rows_view.key(visible_row),
-                                                       visible_row, selected, hovered,
-                                                       "layout", accent, slot, kind},
-                                       &layer);
+                                                  std::size_t, const glm::vec4 &, bool,
+                                                  bool, const rect_ui &slot) {
+                        process_layout_state.slot = slot;
+                        process_layout_state.kind = kind;
+                        selector.apply(selector_slot::process_all_layout, &layer);
                     };
                     const auto cell_hover = [&](std::uint32_t element,
                                                 std::size_t visible_row) {
@@ -16893,11 +16774,16 @@ namespace table_ui
                                 base - glm::vec4{0.015F, 0.018F, 0.020F, 0.0F};
                             l.style.colors[3] = base;
                             l.style.shadow_color = theme.card.shadow;
-                            selector.apply(
-                                selector_target{"process", rows_view.key(index), index,
-                                                row.selected != 0, row.hovered != 0,
-                                                "background", row.accent},
-                                &l);
+                            selector.apply(selector_slot::process_all_background, &l);
+                            if (row.hovered)
+                                selector.apply(selector_slot::process_hovered_background,
+                                               &l);
+                            if (row.selected)
+                            {
+                                process_border_selected.accent = row.accent;
+                                selector.apply(selector_slot::process_selected_background,
+                                               &l);
+                            }
                             apply_layout(l, selector_layer_kind::shape, index, row.accent,
                                          row.selected != 0, row.hovered != 0, cell);
                             l.hit.hover = cell_hover(
@@ -17218,14 +17104,11 @@ namespace table_ui
                     path_layers.reserve(5);
 
                     const auto apply_layout = [&](auto &layer, selector_layer_kind kind,
-                                                  std::size_t visible_row,
-                                                  const glm::vec4 &accent, bool selected,
-                                                  bool hovered, const rect_ui &slot) {
-                        selector.apply(selector_target{"resource",
-                                                       rows_view.key(visible_row),
-                                                       visible_row, selected, hovered,
-                                                       "layout", accent, slot, kind},
-                                       &layer);
+                                                  std::size_t, const glm::vec4 &, bool,
+                                                  bool, const rect_ui &slot) {
+                        resource_layout_state.slot = slot;
+                        resource_layout_state.kind = kind;
+                        selector.apply(selector_slot::resource_all_layout, &layer);
                     };
                     const auto cell_hover = [&](std::uint32_t element,
                                                 std::size_t visible_row) {
@@ -17328,11 +17211,13 @@ namespace table_ui
                                 base - glm::vec4{0.015F, 0.018F, 0.020F, 0.0F};
                             l.style.colors[3] = base;
                             l.style.shadow_color = theme.card.shadow;
-                            selector.apply(selector_target{"resource",
-                                                           rows_view.key(index), index,
-                                                           row.selected != 0, false,
-                                                           "background", row.accent},
-                                           &l);
+                            selector.apply(selector_slot::resource_all_background, &l);
+                            if (row.selected)
+                            {
+                                resource_border_selected.accent = row.accent;
+                                selector.apply(
+                                    selector_slot::resource_selected_background, &l);
+                            }
                             apply_layout(l, selector_layer_kind::shape, index, row.accent,
                                          row.selected != 0, false, cell);
                             l.hit.hover = cell_hover(
