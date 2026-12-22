@@ -16145,25 +16145,29 @@ namespace table_ui
 
     // ── 布局参数和默认主题 ─────────────────────────────────────────────
     // layout_metrics 只管几何；theme 是未命中 selector 前的默认样式；
-    template <std::size_t selector_count>
+    template <std::size_t selector_count, std::size_t lane_count>
     struct selector_engine_template
     {
         using selector_fn_t = void (*)(void *, void *);
-        std::array<void *, selector_count> data{};
-        std::array<selector_fn_t, selector_count> fn{};
+        std::array<std::array<void *, lane_count>, selector_count> data{};
+        std::array<std::array<selector_fn_t, lane_count>, selector_count> fn{};
+        // fn == nullptr 表示该 selector 在此 lane 上为恒等投影。
 
-        void set(auto slot, void *state, selector_fn_t callback) noexcept
+        void set(auto slot, auto lane, void *state,
+                 selector_fn_t callback) noexcept
         {
-            const auto i = static_cast<std::size_t>(slot);
-            data[i] = state;
-            fn[i] = callback;
+            const auto s = static_cast<std::size_t>(slot);
+            const auto l = static_cast<std::size_t>(lane);
+            data[s][l] = state;
+            fn[s][l] = callback;
         }
 
-        void apply(auto slot, void *layer) const noexcept
+        void apply(auto slot, auto lane, void *layer) const noexcept
         {
-            const auto i = static_cast<std::size_t>(slot);
-            if (fn[i] != nullptr)
-                fn[i](data[i], layer);
+            const auto s = static_cast<std::size_t>(slot);
+            const auto l = static_cast<std::size_t>(lane);
+            if (fn[s][l] != nullptr)
+                fn[s][l](data[s][l], layer);
         }
     };
     auto make_table2()
@@ -16329,14 +16333,19 @@ namespace table_ui
             end_dot = 8,
         };
 
-        // selector 元数据：使用层定义固定 slot，数组索引对齐；
-        // 引擎只按索引转发 data + fn。
-        enum class selector_layer_kind : std::uint8_t
+        // selector 元数据：使用层定义固定 slot 和 5 个 lane；
+        // 每个 selector 实现在 5 个 lane 上各有一个 data + fn 投影。
+        enum class layer_lane : std::size_t
         {
-            shape,
-            tex,
+            background = 0,
             path,
+            avatar,
+            overlay,
+            text,
+            count
         };
+        constexpr std::size_t layer_lane_count =
+            static_cast<std::size_t>(layer_lane::count);
 
         enum class selector_slot : std::size_t
         {
@@ -16347,12 +16356,20 @@ namespace table_ui
             resource_selected_background,
             process_all_layout,
             resource_all_layout,
+            process_shape_rule,
+            process_tex_rule,
+            process_path_rule,
+            resource_shape_rule,
+            resource_tex_rule,
+            resource_path_rule,
+            hit_rule,
             count
         };
 
         constexpr std::size_t selector_count =
             static_cast<std::size_t>(selector_slot::count);
-        using selector_engine = selector_engine_template<selector_count>;
+        using selector_engine =
+            selector_engine_template<selector_count, layer_lane_count>;
 
         struct selector_color_state
         {
@@ -16379,32 +16396,24 @@ namespace table_ui
         {
             ui_dao::view pixels{};
             rect_ui slot{};
-            selector_layer_kind kind{};
         };
-        static constexpr auto apply_layer_layout = [](void *state, void *layer) {
+        static constexpr auto apply_shape_layout = [](void *state, void *layer) {
             auto &s = *static_cast<selector_layout_state *>(state);
-            const glm::mat4 model = ui_dao::model_for(s.slot, s.pixels);
-            switch (s.kind)
-            {
-            case selector_layer_kind::shape: {
-                auto &l = *static_cast<shader_instance::ShapeLayers *>(layer);
-                l.mvp.model = model;
-                l.geometry.px_size = {s.slot.w, s.slot.h};
-                break;
-            }
-            case selector_layer_kind::tex: {
-                auto &l = *static_cast<shader_instance::TexQuadLayers *>(layer);
-                l.mvp.model = model;
-                l.geometry.px_size = {s.slot.w, s.slot.h};
-                break;
-            }
-            case selector_layer_kind::path: {
-                auto &l = *static_cast<shader_instance::PathStrokeLayers *>(layer);
-                l.mvp.model = model;
-                l.geometry.px_size = {s.slot.w, s.slot.h};
-                break;
-            }
-            }
+            auto &l = *static_cast<shader_instance::ShapeLayers *>(layer);
+            l.mvp.model = ui_dao::model_for(s.slot, s.pixels);
+            l.geometry.px_size = {s.slot.w, s.slot.h};
+        };
+        static constexpr auto apply_tex_layout = [](void *state, void *layer) {
+            auto &s = *static_cast<selector_layout_state *>(state);
+            auto &l = *static_cast<shader_instance::TexQuadLayers *>(layer);
+            l.mvp.model = ui_dao::model_for(s.slot, s.pixels);
+            l.geometry.px_size = {s.slot.w, s.slot.h};
+        };
+        static constexpr auto apply_path_layout = [](void *state, void *layer) {
+            auto &s = *static_cast<selector_layout_state *>(state);
+            auto &l = *static_cast<shader_instance::PathStrokeLayers *>(layer);
+            l.mvp.model = ui_dao::model_for(s.slot, s.pixels);
+            l.geometry.px_size = {s.slot.w, s.slot.h};
         };
 
         return make_aggregate<"table">(
@@ -16426,32 +16435,422 @@ namespace table_ui
                 using tex_layer = shader_instance::TexQuadLayers;
                 using path_layer = shader_instance::PathStrokeLayers;
 
-                using layer_t = std::variant<shader_instance::ShapeLayers,
-                                             shader_instance::TexQuadLayers,
-                                             shader_instance::PathStrokeLayers>;
-
-                // table 的 layer 缓存：每个阶段一个 vector。
+                // table 的 layer 缓存：5 个 lane，每个 lane 的类型固定。
                 struct table_data_context
                 {
-                    std::vector<layer_t> background_layers;
-                    std::vector<layer_t> avatar_layers;
-                    std::vector<layer_t> overlay_layers;
-                    std::vector<layer_t> text_layers;
-                    std::vector<layer_t> path_layers;
-                };
-
-                struct span_t
-                {
-                    std::span<layer_t> data;
+                    std::vector<shape_layer> background_layers;
+                    std::vector<tex_layer> avatar_layers;
+                    std::vector<tex_layer> overlay_layers;
+                    std::vector<tex_layer> text_layers;
+                    std::vector<path_layer> path_layers;
                 };
 
                 struct column_spans
                 {
-                    span_t background;
-                    span_t avatar;
-                    span_t overlay;
-                    span_t text;
-                    span_t path;
+                    std::span<shape_layer> background;
+                    std::span<tex_layer> avatar;
+                    std::span<tex_layer> overlay;
+                    std::span<tex_layer> text;
+                    std::span<path_layer> path;
+                };
+
+                // 每个 selector rule 只按 component 分发并写 layer；
+                // builder 决定 rule 的调用顺序，提供当前 row 的数据并提交 lane。
+                struct process_shape_data
+                {
+                    process_element element{};
+                    glm::vec4 accent{};
+                    float usage{};
+                    bool selected{};
+                    bool hovered{};
+                    bool panel{};
+                    rect_ui cell{};
+                    rect_ui panel_rect{};
+                    rect_ui rect{};
+                    const table_layout_metrics *layout{};
+                    const process_theme *theme{};
+                };
+                struct process_tex_data
+                {
+                    process_element element{};
+                    glm::vec4 accent{};
+                    rect_ui cell{};
+                    rect_ui rect{};
+                };
+                struct process_path_data
+                {
+                    process_element element{};
+                    bool selected{};
+                    bool hovered{};
+                    rect_ui cell{};
+                    rect_ui rect{};
+                };
+                struct resource_shape_data
+                {
+                    resource_element element{};
+                    glm::vec4 accent{};
+                    bool selected{};
+                    rect_ui cell{};
+                    rect_ui rect{};
+                    const table_layout_metrics *layout{};
+                    const resource_theme *theme{};
+                };
+                struct resource_tex_data
+                {
+                    resource_element element{};
+                    glm::vec4 accent{};
+                    rect_ui cell{};
+                    const std::array<float, 8> *trend{};
+                    rect_ui rect{};
+                };
+                struct resource_path_data
+                {
+                    resource_element element{};
+                    glm::vec4 accent{};
+                    rect_ui cell{};
+                    const std::array<float, 8> *trend{};
+                    rect_ui rect{};
+                };
+                struct selector_hit_state
+                {
+                    shader_data::hover_data hover{};
+                };
+
+                const auto process_shape_rule = [](void *data, void *layer) {
+                    auto &d = *static_cast<process_shape_data *>(data);
+                    auto &l = *static_cast<shape_layer *>(layer);
+                    const auto &layout = *d.layout;
+                    const auto &theme = *d.theme;
+
+                    if (d.panel)
+                    {
+                        d.rect = d.panel_rect;
+                        l.geometry.radii_px = glm::vec4{layout.panel_radius};
+                        l.geometry.border_px = layout.panel_border_width;
+                        l.geometry.border_soft_px = layout.panel_border_softness;
+                        l.effect.effects =
+                            shader_data::FX_FILL | shader_data::FX_BORDER;
+                        for (auto &color : l.style.colors)
+                            color = theme.panel_fill;
+                        l.style.border_color = theme.panel_border;
+                        return;
+                    }
+
+                    const auto &cell = d.cell;
+                    switch (d.element)
+                    {
+                    case process_element::background: {
+                        d.rect = cell;
+                        l.geometry.radii_px = glm::vec4{layout.card_radius};
+                        l.geometry.border_px = layout.card_border_width;
+                        l.geometry.border_soft_px = layout.card_border_softness;
+                        l.effect.effects = shader_data::FX_FILL |
+                                           shader_data::FX_BORDER |
+                                           shader_data::FX_SHADOW;
+                        l.effect.shadow_offset_px = {
+                            0.0F, layout.card_shadow_offset_y};
+                        l.effect.blur_px = layout.card_shadow_blur;
+                        l.effect.spread = layout.card_shadow_spread;
+                        const glm::vec4 base =
+                            d.selected  ? theme.card.selected
+                            : d.hovered ? theme.card.hovered
+                                        : theme.card.base;
+                        l.style.colors[0] =
+                            base + glm::vec4{0.035F, 0.045F, 0.060F, 0.0F};
+                        l.style.colors[1] =
+                            base + glm::vec4{0.010F, 0.012F, 0.018F, 0.0F};
+                        l.style.colors[2] =
+                            base - glm::vec4{0.015F, 0.018F, 0.020F, 0.0F};
+                        l.style.colors[3] = base;
+                        l.style.shadow_color = theme.card.shadow;
+                        break;
+                    }
+                    case process_element::selected_indicator: {
+                        d.rect = rect_ui{cell.x, cell.y + 14.0F, 4.0F, cell.h - 28.0F};
+                        l.geometry.radii_px = glm::vec4{2.0F};
+                        l.effect.effects = shader_data::FX_FILL;
+                        for (auto &color : l.style.colors)
+                            color = d.accent;
+                        break;
+                    }
+                    case process_element::halo: {
+                        constexpr float halo = 60.0F;
+                        d.rect = rect_ui{cell.x + 14.0F,
+                                         cell.y + (cell.h - halo) * 0.5F,
+                                         halo, halo};
+                        l.geometry.radii_px = glm::vec4{halo * 0.5F};
+                        l.effect.effects = shader_data::FX_FILL;
+                        l.style.gradient = {1.0F, halo * 0.5F, halo * 0.5F,
+                                            halo * 0.47F};
+                        const float alpha = d.selected  ? 0.36F
+                                            : d.hovered ? 0.28F
+                                                        : 0.20F;
+                        l.style.colors[0] = {d.accent.r, d.accent.g, d.accent.b,
+                                             alpha};
+                        l.style.colors[1] = {d.accent.r, d.accent.g, d.accent.b,
+                                             0.02F};
+                        break;
+                    }
+                    case process_element::badge: {
+                        constexpr float badge_w = 56.0F;
+                        constexpr float badge_h = 22.0F;
+                        const float badge_x = cell.x + cell.w - 44.0F - badge_w;
+                        d.rect = rect_ui{badge_x, cell.y + 15.0F, badge_w, badge_h};
+                        l.geometry.radii_px = glm::vec4{badge_h * 0.5F};
+                        l.geometry.border_px = 1.0F;
+                        l.geometry.border_soft_px = 0.75F;
+                        l.effect.effects =
+                            shader_data::FX_FILL | shader_data::FX_BORDER;
+                        const float alpha = d.selected ? 0.24F : 0.16F;
+                        for (auto &color : l.style.colors)
+                            color = {d.accent.r, d.accent.g, d.accent.b, alpha};
+                        l.style.border_color = {d.accent.r, d.accent.g,
+                                                d.accent.b, 0.58F};
+                        break;
+                    }
+                    case process_element::track: {
+                        const float track_w =
+                            std::max(40.0F, cell.w - 84.0F - 142.0F);
+                        d.rect =
+                            rect_ui{cell.x + 84.0F, cell.y + 71.0F, track_w, 5.0F};
+                        l.geometry.radii_px = glm::vec4{2.5F};
+                        l.effect.effects = shader_data::FX_FILL;
+                        for (auto &color : l.style.colors)
+                            color = {1.0F, 1.0F, 1.0F, 0.08F};
+                        break;
+                    }
+                    case process_element::fill: {
+                        const float track_w =
+                            std::max(40.0F, cell.w - 84.0F - 142.0F);
+                        const float fill_w = std::max(
+                            2.0F, track_w * std::clamp(d.usage, 0.0F, 1.0F));
+                        d.rect =
+                            rect_ui{cell.x + 84.0F, cell.y + 71.0F, fill_w, 5.0F};
+                        l.geometry.radii_px = glm::vec4{2.5F};
+                        l.effect.effects = shader_data::FX_FILL;
+                        l.style.gradient = {0.0F, 0.0F, 0.0F, 0.0F};
+                        for (auto &color : l.style.colors)
+                            color = {d.accent.r, d.accent.g, d.accent.b, 1.0F};
+                        l.style.colors[0].r =
+                            std::min(1.0F, d.accent.r + 0.10F);
+                        l.style.colors[1].r =
+                            std::min(1.0F, d.accent.r + 0.10F);
+                        break;
+                    }
+                    default:
+                        break;
+                    }
+                };
+
+                const auto process_tex_rule = [](void *data, void *layer) {
+                    auto &d = *static_cast<process_tex_data *>(data);
+                    auto &l = *static_cast<tex_layer *>(layer);
+                    const auto &cell = d.cell;
+                    switch (d.element)
+                    {
+                    case process_element::avatar: {
+                        constexpr float size = 52.0F;
+                        d.rect = rect_ui{cell.x + 18.0F,
+                                         cell.y + (cell.h - size) * 0.5F,
+                                         size, size};
+                        l.geometry.shape = {size * 0.5F, 1.0F};
+                        l.style.color = {1.0F, 1.0F, 1.0F, 1.0F};
+                        l.style.opacity = 1.0F;
+                        l.texture.textureIndex = uiTextures().photo;
+                        l.texture.samplerIndex = uiTextures().sampler;
+                        break;
+                    }
+                    case process_element::status_ring: {
+                        constexpr float ring = 16.0F;
+                        d.rect = rect_ui{cell.x + 54.0F, cell.y + 58.0F, ring, ring};
+                        l.geometry.shape = {ring * 0.5F, 1.0F};
+                        l.style.color = {0.06F, 0.08F, 0.11F, 1.0F};
+                        l.style.opacity = 1.0F;
+                        l.texture.textureIndex = uiTextures().white;
+                        l.texture.samplerIndex = uiTextures().sampler;
+                        break;
+                    }
+                    case process_element::status_dot: {
+                        d.rect = rect_ui{cell.x + 57.0F, cell.y + 61.0F, 10.0F,
+                                         10.0F};
+                        l.geometry.shape = {d.rect.w * 0.5F, 1.0F};
+                        l.style.color = d.accent;
+                        l.style.opacity = 1.0F;
+                        l.texture.textureIndex = uiTextures().white;
+                        l.texture.samplerIndex = uiTextures().sampler;
+                        break;
+                    }
+                    default:
+                        break;
+                    }
+                };
+
+                const auto process_path_rule = [](void *data, void *layer) {
+                    auto &d = *static_cast<process_path_data *>(data);
+                    auto &l = *static_cast<path_layer *>(layer);
+                    if (d.element != process_element::chevron)
+                        return;
+                    d.rect = rect_ui{d.cell.x + d.cell.w - 32.0F,
+                                     d.cell.y + 38.0F, 10.0F, 20.0F};
+                    l.geometry.width = 2.2F;
+                    l.geometry.point_count = 3;
+                    l.geometry.cap = 1;
+                    l.geometry.dash = {0.0F, 0.0F};
+                    l.geometry.curve_count = 0;
+                    l.geometry.points[0] = {0.25F, 0.15F};
+                    l.geometry.points[1] = {0.75F, 0.50F};
+                    l.geometry.points[2] = {0.25F, 0.85F};
+                    l.style.color = {0.72F, 0.78F, 0.88F,
+                                     d.hovered || d.selected ? 0.92F : 0.58F};
+                    l.style.color_b = l.style.color;
+                    l.effect.aa_width = 1.0F;
+                };
+
+                const auto resource_shape_rule = [](void *data, void *layer) {
+                    auto &d = *static_cast<resource_shape_data *>(data);
+                    auto &l = *static_cast<shape_layer *>(layer);
+                    const auto &layout = *d.layout;
+                    const auto &theme = *d.theme;
+                    const auto &cell = d.cell;
+                    switch (d.element)
+                    {
+                    case resource_element::background: {
+                        d.rect = cell;
+                        l.geometry.radii_px = glm::vec4{layout.card_radius};
+                        l.geometry.border_px = layout.card_border_width;
+                        l.geometry.border_soft_px = layout.card_border_softness;
+                        l.effect.effects = shader_data::FX_FILL |
+                                           shader_data::FX_BORDER |
+                                           shader_data::FX_SHADOW;
+                        l.effect.shadow_offset_px = {
+                            0.0F, layout.card_shadow_offset_y};
+                        l.effect.blur_px = layout.card_shadow_blur;
+                        l.effect.spread = layout.card_shadow_spread;
+                        const glm::vec4 base =
+                            d.selected ? theme.card.selected : theme.card.base;
+                        l.style.gradient = {0.0F, 0.0F, 0.0F, 0.0F};
+                        l.style.colors[0] =
+                            base + glm::vec4{0.035F, 0.045F, 0.060F, 0.0F};
+                        l.style.colors[1] =
+                            base + glm::vec4{0.010F, 0.012F, 0.018F, 0.0F};
+                        l.style.colors[2] =
+                            base - glm::vec4{0.015F, 0.018F, 0.020F, 0.0F};
+                        l.style.colors[3] = base;
+                        l.style.shadow_color = theme.card.shadow;
+                        break;
+                    }
+                    case resource_element::icon_ring: {
+                        d.rect = rect_ui{cell.x + 16.0F, cell.y + 16.0F, 28.0F,
+                                         28.0F};
+                        l.geometry.radii_px = glm::vec4{14.0F};
+                        l.geometry.border_px = 1.0F;
+                        l.geometry.border_soft_px = 0.75F;
+                        l.effect.effects =
+                            shader_data::FX_FILL | shader_data::FX_BORDER;
+                        for (auto &color : l.style.colors)
+                            color = {d.accent.r, d.accent.g, d.accent.b, 0.16F};
+                        l.style.border_color = {d.accent.r, d.accent.g,
+                                                d.accent.b, 0.58F};
+                        break;
+                    }
+                    case resource_element::icon_dot: {
+                        d.rect = rect_ui{cell.x + 26.0F, cell.y + 26.0F, 8.0F,
+                                         8.0F};
+                        l.geometry.radii_px = glm::vec4{4.0F};
+                        l.effect.effects = shader_data::FX_FILL;
+                        for (auto &color : l.style.colors)
+                            color = d.accent;
+                        break;
+                    }
+                    case resource_element::baseline: {
+                        const rect_ui spark{cell.x + 56.0F, cell.y + 58.0F,
+                                            cell.w - 72.0F, 26.0F};
+                        d.rect =
+                            rect_ui{spark.x, spark.y + spark.h, spark.w, 1.0F};
+                        l.effect.effects = shader_data::FX_FILL;
+                        for (auto &color : l.style.colors)
+                            color = {1.0F, 1.0F, 1.0F, 0.06F};
+                        break;
+                    }
+                    default:
+                        break;
+                    }
+                };
+
+                const auto resource_tex_rule = [](void *data, void *layer) {
+                    auto &d = *static_cast<resource_tex_data *>(data);
+                    auto &l = *static_cast<tex_layer *>(layer);
+                    if (d.element != resource_element::end_dot)
+                        return;
+                    const auto &trend = *d.trend;
+                    const auto [lo_it, hi_it] =
+                        std::minmax_element(trend.begin(), trend.end());
+                    const float lo = *lo_it;
+                    const float span = std::max(0.001F, *hi_it - lo);
+                    const auto map_y = [](float value, float lo, float span) {
+                        return 1.0F -
+                               (0.15F + ((value - lo) / span) * 0.70F);
+                    };
+                    const rect_ui spark{d.cell.x + 56.0F, d.cell.y + 58.0F,
+                                        d.cell.w - 72.0F, 26.0F};
+                    constexpr float dot = 7.0F;
+                    const float end_y = map_y(trend.back(), lo, span);
+                    d.rect = rect_ui{spark.x + spark.w - dot * 0.5F,
+                                     spark.y + spark.h * end_y - dot * 0.5F,
+                                     dot, dot};
+                    l.geometry.shape = {dot * 0.5F, 1.0F};
+                    l.style.color = d.accent;
+                    l.style.opacity = 1.0F;
+                    l.texture.textureIndex = uiTextures().white;
+                    l.texture.samplerIndex = uiTextures().sampler;
+                };
+
+                const auto resource_path_rule = [](void *data, void *layer) {
+                    auto &d = *static_cast<resource_path_data *>(data);
+                    auto &l = *static_cast<path_layer *>(layer);
+                    if (d.element != resource_element::sparkline)
+                        return;
+                    const auto &trend = *d.trend;
+                    const auto [lo_it, hi_it] =
+                        std::minmax_element(trend.begin(), trend.end());
+                    const float lo = *lo_it;
+                    const float span = std::max(0.001F, *hi_it - lo);
+                    const auto map_y = [](float value, float lo, float span) {
+                        return 1.0F -
+                               (0.15F + ((value - lo) / span) * 0.70F);
+                    };
+                    d.rect = rect_ui{d.cell.x + 56.0F, d.cell.y + 58.0F,
+                                     d.cell.w - 72.0F, 26.0F};
+                    l.geometry.width = 1.8F;
+                    l.geometry.point_count =
+                        static_cast<std::uint32_t>(trend.size());
+                    l.geometry.cap = 1;
+                    l.geometry.dash = {0.0F, 0.0F};
+                    l.geometry.curve_count = 0;
+                    for (std::size_t i = 0; i < trend.size(); ++i)
+                        l.geometry.points[i] = {
+                            static_cast<float>(i) /
+                                static_cast<float>(trend.size() - 1),
+                            map_y(trend[i], lo, span)};
+                    l.style.color = {d.accent.r, d.accent.g, d.accent.b, 0.95F};
+                    l.style.color_b = l.style.color;
+                    l.effect.aa_width = 1.0F;
+                };
+
+                const auto apply_shape_hit = [](void *data, void *layer) {
+                    auto &s = *static_cast<selector_hit_state *>(data);
+                    auto &l = *static_cast<shape_layer *>(layer);
+                    l.hit.hover = s.hover;
+                };
+                const auto apply_tex_hit = [](void *data, void *layer) {
+                    auto &s = *static_cast<selector_hit_state *>(data);
+                    auto &l = *static_cast<tex_layer *>(layer);
+                    l.hit.hover = s.hover;
+                };
+                const auto apply_path_hit = [](void *data, void *layer) {
+                    auto &s = *static_cast<selector_hit_state *>(data);
+                    auto &l = *static_cast<path_layer *>(layer);
+                    l.hit.hover = s.hover;
                 };
 
                 const table_layout_metrics layout{};
@@ -16583,6 +16982,53 @@ namespace table_ui
 
                 // selector 初始化：使用层按 slot 注册 data + fn，
                 // 调用顺序由使用层决定（all -> hovered/selected）。
+                process_shape_data process_shape_ctx{};
+                process_shape_ctx.layout = &layout;
+                process_shape_ctx.theme = &process_colors;
+                process_tex_data process_tex_ctx{};
+                process_path_data process_path_ctx{};
+                resource_shape_data resource_shape_ctx{};
+                resource_shape_ctx.layout = &layout;
+                resource_shape_ctx.theme = &resource_colors;
+                resource_tex_data resource_tex_ctx{};
+                resource_path_data resource_path_ctx{};
+                selector_hit_state hit_state{};
+
+                struct text_build_context
+                {
+                    ui_dao::view view{};
+                    selector_engine *selector{};
+                    selector_layout_state *layout_state{};
+                    selector_hit_state *hit_state{};
+                    std::uint32_t object_id{};
+                    std::uint32_t column{};
+                    selector_slot layout_slot{};
+                };
+                struct process_build_data
+                {
+                    ui_new::ScreenWidget *screen{};
+                    ui_new::Widget *owner{};
+                    std::uint32_t object_id{};
+                    selector_layout_state *layout_state{};
+                    selector_hit_state *hit_state{};
+                    selector_accent_border_state *selected_border{};
+                    process_shape_data *shape{};
+                    process_tex_data *tex{};
+                    process_path_data *path{};
+                };
+                struct resource_build_data
+                {
+                    ui_new::ScreenWidget *screen{};
+                    ui_new::Widget *owner{};
+                    std::uint32_t object_id{};
+                    selector_layout_state *layout_state{};
+                    selector_hit_state *hit_state{};
+                    selector_accent_border_state *selected_border{};
+                    resource_shape_data *shape{};
+                    resource_tex_data *tex{};
+                    resource_path_data *path{};
+                };
+
                 selector_color_state process_border_base{
                     selector_css_defaults.process_card_border};
                 selector_color_state process_border_hover{
@@ -16594,38 +17040,120 @@ namespace table_ui
                 selector_accent_border_state resource_border_selected{
                     selector_css_defaults.selected_card_border_alpha};
 
+                // style selector 只在 background lane 有非恒等投影。
                 selector_engine selector;
-                selector.set(selector_slot::process_all_background, &process_border_base,
+                selector.set(selector_slot::process_all_background,
+                             layer_lane::background, &process_border_base,
                              apply_shape_border);
                 selector.set(selector_slot::process_hovered_background,
-                             &process_border_hover, apply_shape_border);
+                             layer_lane::background, &process_border_hover,
+                             apply_shape_border);
                 selector.set(selector_slot::process_selected_background,
-                             &process_border_selected, apply_shape_accent_border);
+                             layer_lane::background, &process_border_selected,
+                             apply_shape_accent_border);
                 selector.set(selector_slot::resource_all_background,
-                             &resource_border_base, apply_shape_border);
+                             layer_lane::background, &resource_border_base,
+                             apply_shape_border);
                 selector.set(selector_slot::resource_selected_background,
-                             &resource_border_selected, apply_shape_accent_border);
+                             layer_lane::background, &resource_border_selected,
+                             apply_shape_accent_border);
 
                 const auto [selector_sw, selector_sh] = screen->size();
                 const ui_dao::view selector_pixels{static_cast<float>(selector_sw),
                                                    static_cast<float>(selector_sh)};
                 selector_layout_state process_layout_state{selector_pixels};
                 selector_layout_state resource_layout_state{selector_pixels};
-                selector.set(selector_slot::process_all_layout, &process_layout_state,
-                             apply_layer_layout);
-                selector.set(selector_slot::resource_all_layout, &resource_layout_state,
-                             apply_layer_layout);
+                // layout 是 5 分量向量：5 个 lane 各有一个投影。
+                const auto register_layout = [](selector_engine &selector,
+                                                selector_slot slot,
+                                                selector_layout_state &state) {
+                    selector.set(slot, layer_lane::background, &state,
+                                 apply_shape_layout);
+                    selector.set(slot, layer_lane::path, &state,
+                                 apply_path_layout);
+                    selector.set(slot, layer_lane::avatar, &state,
+                                 apply_tex_layout);
+                    selector.set(slot, layer_lane::overlay, &state,
+                                 apply_tex_layout);
+                    selector.set(slot, layer_lane::text, &state,
+                                 apply_tex_layout);
+                };
+                register_layout(selector, selector_slot::process_all_layout,
+                                process_layout_state);
+                register_layout(selector, selector_slot::resource_all_layout,
+                                resource_layout_state);
+
+                selector.set(selector_slot::process_shape_rule,
+                             layer_lane::background, &process_shape_ctx,
+                             process_shape_rule);
+                selector.set(selector_slot::process_tex_rule,
+                             layer_lane::avatar, &process_tex_ctx,
+                             process_tex_rule);
+                selector.set(selector_slot::process_tex_rule,
+                             layer_lane::overlay, &process_tex_ctx,
+                             process_tex_rule);
+                selector.set(selector_slot::process_path_rule,
+                             layer_lane::path, &process_path_ctx,
+                             process_path_rule);
+                selector.set(selector_slot::resource_shape_rule,
+                             layer_lane::background, &resource_shape_ctx,
+                             resource_shape_rule);
+                selector.set(selector_slot::resource_tex_rule,
+                             layer_lane::overlay, &resource_tex_ctx,
+                             resource_tex_rule);
+                selector.set(selector_slot::resource_path_rule,
+                             layer_lane::path, &resource_path_ctx,
+                             resource_path_rule);
+                selector.set(selector_slot::hit_rule, layer_lane::background,
+                             &hit_state, apply_shape_hit);
+                selector.set(selector_slot::hit_rule, layer_lane::path,
+                             &hit_state, apply_path_hit);
+                selector.set(selector_slot::hit_rule, layer_lane::avatar,
+                             &hit_state, apply_tex_hit);
+                selector.set(selector_slot::hit_rule, layer_lane::overlay,
+                             &hit_state, apply_tex_hit);
+                selector.set(selector_slot::hit_rule, layer_lane::text,
+                             &hit_state, apply_tex_hit);
 
                 table_data_context table_data{};
+                process_build_data process_build{
+                    screen,
+                    owner,
+                    object_id,
+                    &process_layout_state,
+                    &hit_state,
+                    &process_border_selected,
+                    &process_shape_ctx,
+                    &process_tex_ctx,
+                    &process_path_ctx,
+                };
+                resource_build_data resource_build{
+                    screen,
+                    owner,
+                    object_id,
+                    &resource_layout_state,
+                    &hit_state,
+                    &resource_border_selected,
+                    &resource_shape_ctx,
+                    &resource_tex_ctx,
+                    &resource_path_ctx,
+                };
 
                 // 写死测试数据：ability22 的 process 列 5 行。
                 // 各阶段 vector 落入 table_data_context；column_spans 是
                 // 指向这些 vector 的层视图。cell 上下间距作为布局参数保留。
-                auto process_spans = [&](table_data_context &cache,
-                                         process_backend::views_type &rows_view,
-                                         selector_engine &selector,
-                                         const table_layout_metrics &layout,
-                                         const process_theme &theme) {
+                auto process_spans = [](table_data_context &cache,
+                                        process_backend::views_type &rows_view,
+                                        selector_engine &selector,
+                                        const table_layout_metrics &layout,
+                                        const process_theme &theme,
+                                        process_build_data &build) {
+                    auto *screen = build.screen;
+                    auto *owner = build.owner;
+                    auto &process_shape_ctx = *build.shape;
+                    auto &process_tex_ctx = *build.tex;
+                    auto &process_path_ctx = *build.path;
+                    auto &process_border_selected = *build.selected_border;
                     const auto [sw, sh] = screen->size();
                     const ui_dao::view view{static_cast<float>(sw),
                                             static_cast<float>(sh)};
@@ -16638,9 +17166,6 @@ namespace table_ui
 
                     const auto &title_color = theme.title;
                     const auto &detail_color = theme.detail;
-                    const auto &card_base = theme.card.base;
-                    const auto &card_hovered = theme.card.hovered;
-                    const auto &card_selected = theme.card.selected;
 
                     auto &background_layers = cache.background_layers;
                     auto &avatar_layers = cache.avatar_layers;
@@ -16653,38 +17178,59 @@ namespace table_ui
                     text_layers.reserve(136);
                     path_layers.reserve(5);
 
-                    const auto apply_layout = [&](auto &layer, selector_layer_kind kind,
-                                                  std::size_t, const glm::vec4 &, bool,
-                                                  bool, const rect_ui &slot) {
-                        process_layout_state.slot = slot;
-                        process_layout_state.kind = kind;
-                        selector.apply(selector_slot::process_all_layout, &layer);
+                    const auto apply_layout = [](process_build_data &build,
+                                                 selector_engine &selector,
+                                                 layer_lane lane,
+                                                 const rect_ui &slot,
+                                                 void *layer) {
+                        build.layout_state->slot = slot;
+                        selector.apply(selector_slot::process_all_layout, lane,
+                                       layer);
                     };
-                    const auto cell_hover = [&](std::uint32_t element,
-                                                std::size_t visible_row) {
+                    const auto apply_hit = [](process_build_data &build,
+                                              selector_engine &selector,
+                                              layer_lane lane,
+                                              const shader_data::hover_data &hover,
+                                              void *layer) {
+                        build.hit_state->hover = hover;
+                        selector.apply(selector_slot::hit_rule, lane, layer);
+                    };
+                    const auto cell_hover = [](process_build_data &build,
+                                               std::uint32_t element,
+                                               std::size_t visible_row) {
                         return table_protocol::make_hover(
                             element, static_cast<std::uint32_t>(visible_row), 0U,
-                            object_id);
+                            build.object_id);
+                    };
+                    text_build_context text_ctx{
+                        view,
+                        &selector,
+                        build.layout_state,
+                        build.hit_state,
+                        build.object_id,
+                        0U,
+                        selector_slot::process_all_layout,
                     };
 
                     // 面板背景，作为 background 阶段的第一层。
                     {
                         shape_layer l{};
-                        const rect_ui r{static_cast<float>(owner->offset.x),
-                                        static_cast<float>(owner->offset.y),
-                                        static_cast<float>(owner->size.width),
-                                        static_cast<float>(owner->size.height)};
-                        l.geometry.radii_px = glm::vec4{layout.panel_radius};
-                        l.geometry.border_px = layout.panel_border_width;
-                        l.geometry.border_soft_px = layout.panel_border_softness;
-                        l.effect.effects = shader_data::FX_FILL | shader_data::FX_BORDER;
-                        for (auto &color : l.style.colors)
-                            color = theme.panel_fill;
-                        l.style.border_color = theme.panel_border;
-                        apply_layout(l, selector_layer_kind::shape, 0, glm::vec4{}, false,
-                                     false, r);
-                        l.hit.hover = table_protocol::make_hover(
-                            hover_no_index, hover_no_index, hover_no_index, object_id);
+                        process_shape_ctx.panel = true;
+                        process_shape_ctx.panel_rect = {
+                            static_cast<float>(owner->offset.x),
+                            static_cast<float>(owner->offset.y),
+                            static_cast<float>(owner->size.width),
+                            static_cast<float>(owner->size.height)};
+                        selector.apply(selector_slot::process_shape_rule,
+                                       layer_lane::background, &l);
+                        process_shape_ctx.panel = false;
+                        apply_layout(build, selector, layer_lane::background,
+                                     process_shape_ctx.rect, &l);
+                        apply_hit(build, selector, layer_lane::background,
+                                  table_protocol::make_hover(
+                                      hover_no_index, hover_no_index,
+                                      hover_no_index, build.object_id),
+                                  &l);
                         background_layers.emplace_back(std::move(l));
                     }
 
@@ -16705,13 +17251,13 @@ namespace table_ui
                         }
                         return total;
                     };
-                    const auto append_text = [&](std::vector<layer_t> &out,
-                                                 std::string_view text, float x0,
-                                                 float baseline, float px,
-                                                 const glm::vec4 &color,
-                                                 std::size_t visible_row,
-                                                 const glm::vec4 &accent, bool selected,
-                                                 bool hovered, std::uint32_t element) {
+                    const auto append_text = [](text_build_context &ctx,
+                                                std::vector<tex_layer> &out,
+                                                std::string_view text, float x0,
+                                                float baseline, float px,
+                                                const glm::vec4 &color,
+                                                std::size_t visible_row,
+                                                std::uint32_t element) {
                         const auto &glyphs = uiAsciiGlyphs();
                         float pen = x0;
                         for (char ch : text)
@@ -16738,12 +17284,19 @@ namespace table_ui
                                 const rect_ui glyph_rect{left, top, right - left,
                                                          bottom - top};
                                 const auto quad = ui_dao::glyph_quad(
-                                    glyph_rect, view, g.tex, g.samp, g.shaderFont,
+                                    glyph_rect, ctx.view, g.tex, g.samp,
+                                    g.shaderFont,
                                     g.pxRange, color, uv, shader_data::hover_none);
                                 auto layer = shader_instance::split(quad);
-                                apply_layout(layer, selector_layer_kind::tex, visible_row,
-                                             accent, selected, hovered, glyph_rect);
-                                layer.hit.hover = cell_hover(element, visible_row);
+                                ctx.layout_state->slot = glyph_rect;
+                                ctx.selector->apply(ctx.layout_slot,
+                                                    layer_lane::text, &layer);
+                                ctx.hit_state->hover = table_protocol::make_hover(
+                                    element,
+                                    static_cast<std::uint32_t>(visible_row),
+                                    ctx.column, ctx.object_id);
+                                ctx.selector->apply(selector_slot::hit_rule,
+                                                    layer_lane::text, &layer);
                                 out.emplace_back(std::move(layer));
                             }
                             pen += g.advance * px;
@@ -16757,249 +17310,222 @@ namespace table_ui
                                            origin_y + static_cast<float>(index) *
                                                           (row_h + layout.cell_gap),
                                            card_w, row_h};
-                        const glm::vec4 base = row.selected  ? card_selected
-                                               : row.hovered ? card_hovered
-                                                             : card_base;
+                        process_shape_ctx.cell = cell;
+                        process_shape_ctx.selected = row.selected != 0;
+                        process_shape_ctx.hovered = row.hovered != 0;
+                        process_shape_ctx.accent = row.accent;
+                        process_shape_ctx.usage = row.usage;
+                        process_tex_ctx.cell = cell;
+                        process_tex_ctx.accent = row.accent;
+                        process_path_ctx.cell = cell;
+                        process_path_ctx.selected = row.selected != 0;
+                        process_path_ctx.hovered = row.hovered != 0;
 
                         // background 阶段：card / selected indicator / halo /
                         // badge background / track / fill
                         {
                             shape_layer l{};
-                            l.geometry.radii_px = glm::vec4{layout.card_radius};
-                            l.geometry.border_px = layout.card_border_width;
-                            l.geometry.border_soft_px = layout.card_border_softness;
-                            l.effect.effects = shader_data::FX_FILL |
-                                               shader_data::FX_BORDER |
-                                               shader_data::FX_SHADOW;
-                            l.effect.shadow_offset_px = {0.0F,
-                                                         layout.card_shadow_offset_y};
-                            l.effect.blur_px = layout.card_shadow_blur;
-                            l.effect.spread = layout.card_shadow_spread;
-                            l.style.colors[0] =
-                                base + glm::vec4{0.035F, 0.045F, 0.060F, 0.0F};
-                            l.style.colors[1] =
-                                base + glm::vec4{0.010F, 0.012F, 0.018F, 0.0F};
-                            l.style.colors[2] =
-                                base - glm::vec4{0.015F, 0.018F, 0.020F, 0.0F};
-                            l.style.colors[3] = base;
-                            l.style.shadow_color = theme.card.shadow;
-                            selector.apply(selector_slot::process_all_background, &l);
+                            process_shape_ctx.element =
+                                process_element::background;
+                            selector.apply(selector_slot::process_shape_rule,
+                                           layer_lane::background, &l);
+                            selector.apply(selector_slot::process_all_background,
+                                           layer_lane::background, &l);
                             if (row.hovered)
                                 selector.apply(selector_slot::process_hovered_background,
-                                               &l);
+                                               layer_lane::background, &l);
                             if (row.selected)
                             {
                                 process_border_selected.accent = row.accent;
                                 selector.apply(selector_slot::process_selected_background,
-                                               &l);
+                                               layer_lane::background, &l);
                             }
-                            apply_layout(l, selector_layer_kind::shape, index, row.accent,
-                                         row.selected != 0, row.hovered != 0, cell);
-                            l.hit.hover = cell_hover(
-                                static_cast<std::uint32_t>(process_element::background),
-                                index);
+                            apply_layout(build, selector, layer_lane::background,
+                                         process_shape_ctx.rect, &l);
+                            apply_hit(
+                                build, selector, layer_lane::background,
+                                cell_hover(build, static_cast<std::uint32_t>(
+                                                       process_element::background),
+                                           index),
+                                &l);
                             background_layers.emplace_back(std::move(l));
                         }
                         if (row.selected)
                         {
                             shape_layer l{};
-                            const rect_ui r{cell.x, cell.y + 14.0F, 4.0F, cell.h - 28.0F};
-                            l.geometry.radii_px = glm::vec4{2.0F};
-                            l.effect.effects = shader_data::FX_FILL;
-                            for (auto &color : l.style.colors)
-                                color = row.accent;
-                            apply_layout(l, selector_layer_kind::shape, index, row.accent,
-                                         row.selected != 0, row.hovered != 0, r);
-                            l.hit.hover =
-                                cell_hover(static_cast<std::uint32_t>(
+                            process_shape_ctx.element =
+                                process_element::selected_indicator;
+                            selector.apply(selector_slot::process_shape_rule,
+                                           layer_lane::background, &l);
+                            apply_layout(build, selector, layer_lane::background,
+                                         process_shape_ctx.rect, &l);
+                            apply_hit(
+                                build, selector, layer_lane::background,
+                                cell_hover(build, static_cast<std::uint32_t>(
                                                process_element::selected_indicator),
-                                           index);
+                                           index),
+                                &l);
                             background_layers.emplace_back(std::move(l));
                         }
                         {
                             shape_layer l{};
-                            constexpr float halo = 60.0F;
-                            const rect_ui r{cell.x + 14.0F,
-                                            cell.y + (cell.h - halo) * 0.5F, halo, halo};
-                            l.geometry.radii_px = glm::vec4{halo * 0.5F};
-                            l.effect.effects = shader_data::FX_FILL;
-                            l.style.gradient = {1.0F, halo * 0.5F, halo * 0.5F,
-                                                halo * 0.47F};
-                            const float alpha = row.selected  ? 0.36F
-                                                : row.hovered ? 0.28F
-                                                              : 0.20F;
-                            l.style.colors[0] = {row.accent.r, row.accent.g, row.accent.b,
-                                                 alpha};
-                            l.style.colors[1] = {row.accent.r, row.accent.g, row.accent.b,
-                                                 0.02F};
-                            apply_layout(l, selector_layer_kind::shape, index, row.accent,
-                                         row.selected != 0, row.hovered != 0, r);
-                            l.hit.hover = cell_hover(
-                                static_cast<std::uint32_t>(process_element::halo), index);
+                            process_shape_ctx.element = process_element::halo;
+                            selector.apply(selector_slot::process_shape_rule,
+                                           layer_lane::background, &l);
+                            apply_layout(build, selector, layer_lane::background,
+                                         process_shape_ctx.rect, &l);
+                            apply_hit(
+                                build, selector, layer_lane::background,
+                                cell_hover(build, static_cast<std::uint32_t>(
+                                               process_element::halo),
+                                           index),
+                                &l);
                             background_layers.emplace_back(std::move(l));
                         }
                         constexpr float badge_w = 56.0F;
-                        constexpr float badge_h = 22.0F;
                         const float badge_x = cell.x + cell.w - 44.0F - badge_w;
                         {
                             shape_layer l{};
-                            const rect_ui r{badge_x, cell.y + 15.0F, badge_w, badge_h};
-                            l.geometry.radii_px = glm::vec4{badge_h * 0.5F};
-                            l.geometry.border_px = 1.0F;
-                            l.geometry.border_soft_px = 0.75F;
-                            l.effect.effects =
-                                shader_data::FX_FILL | shader_data::FX_BORDER;
-                            const float alpha = row.selected ? 0.24F : 0.16F;
-                            for (auto &color : l.style.colors)
-                                color = {row.accent.r, row.accent.g, row.accent.b, alpha};
-                            l.style.border_color = {row.accent.r, row.accent.g,
-                                                    row.accent.b, 0.58F};
-                            apply_layout(l, selector_layer_kind::shape, index, row.accent,
-                                         row.selected != 0, row.hovered != 0, r);
-                            l.hit.hover = cell_hover(
-                                static_cast<std::uint32_t>(process_element::badge),
-                                index);
+                            process_shape_ctx.element = process_element::badge;
+                            selector.apply(selector_slot::process_shape_rule,
+                                           layer_lane::background, &l);
+                            apply_layout(build, selector, layer_lane::background,
+                                         process_shape_ctx.rect, &l);
+                            apply_hit(
+                                build, selector, layer_lane::background,
+                                cell_hover(build, static_cast<std::uint32_t>(
+                                               process_element::badge),
+                                           index),
+                                &l);
                             background_layers.emplace_back(std::move(l));
                         }
                         const float track_w = std::max(40.0F, cell.w - 84.0F - 142.0F);
                         {
                             shape_layer l{};
-                            const rect_ui r{cell.x + 84.0F, cell.y + 71.0F, track_w,
-                                            5.0F};
-                            l.geometry.radii_px = glm::vec4{2.5F};
-                            l.effect.effects = shader_data::FX_FILL;
-                            for (auto &color : l.style.colors)
-                                color = {1.0F, 1.0F, 1.0F, 0.08F};
-                            apply_layout(l, selector_layer_kind::shape, index, row.accent,
-                                         row.selected != 0, row.hovered != 0, r);
-                            l.hit.hover = cell_hover(
-                                static_cast<std::uint32_t>(process_element::track),
-                                index);
+                            process_shape_ctx.element = process_element::track;
+                            selector.apply(selector_slot::process_shape_rule,
+                                           layer_lane::background, &l);
+                            apply_layout(build, selector, layer_lane::background,
+                                         process_shape_ctx.rect, &l);
+                            apply_hit(
+                                build, selector, layer_lane::background,
+                                cell_hover(build, static_cast<std::uint32_t>(
+                                               process_element::track),
+                                           index),
+                                &l);
                             background_layers.emplace_back(std::move(l));
                         }
                         {
                             shape_layer l{};
-                            const float fill_w = std::max(
-                                2.0F, track_w * std::clamp(row.usage, 0.0F, 1.0F));
-                            const rect_ui r{cell.x + 84.0F, cell.y + 71.0F, fill_w, 5.0F};
-                            l.geometry.radii_px = glm::vec4{2.5F};
-                            l.effect.effects = shader_data::FX_FILL;
-                            l.style.gradient = {0.0F, 0.0F, 0.0F, 0.0F};
-                            for (auto &color : l.style.colors)
-                                color = {row.accent.r, row.accent.g, row.accent.b, 1.0F};
-                            l.style.colors[0].r = std::min(1.0F, row.accent.r + 0.10F);
-                            l.style.colors[1].r = std::min(1.0F, row.accent.r + 0.10F);
-                            apply_layout(l, selector_layer_kind::shape, index, row.accent,
-                                         row.selected != 0, row.hovered != 0, r);
-                            l.hit.hover = cell_hover(
-                                static_cast<std::uint32_t>(process_element::fill), index);
+                            process_shape_ctx.element = process_element::fill;
+                            selector.apply(selector_slot::process_shape_rule,
+                                           layer_lane::background, &l);
+                            apply_layout(build, selector, layer_lane::background,
+                                         process_shape_ctx.rect, &l);
+                            apply_hit(
+                                build, selector, layer_lane::background,
+                                cell_hover(build, static_cast<std::uint32_t>(
+                                               process_element::fill),
+                                           index),
+                                &l);
                             background_layers.emplace_back(std::move(l));
                         }
 
                         // avatar 阶段
                         {
                             tex_layer l{};
-                            constexpr float size = 52.0F;
-                            const rect_ui r{cell.x + 18.0F,
-                                            cell.y + (cell.h - size) * 0.5F, size, size};
-                            l.geometry.shape = {size * 0.5F, 1.0F};
-                            l.style.color = {1.0F, 1.0F, 1.0F, 1.0F};
-                            l.style.opacity = 1.0F;
-                            l.texture.textureIndex = uiTextures().photo;
-                            l.texture.samplerIndex = uiTextures().sampler;
-                            apply_layout(l, selector_layer_kind::tex, index, row.accent,
-                                         row.selected != 0, row.hovered != 0, r);
-                            l.hit.hover = cell_hover(
-                                static_cast<std::uint32_t>(process_element::avatar),
-                                index);
+                            process_tex_ctx.element = process_element::avatar;
+                            selector.apply(selector_slot::process_tex_rule,
+                                           layer_lane::avatar, &l);
+                            apply_layout(build, selector, layer_lane::avatar,
+                                         process_tex_ctx.rect, &l);
+                            apply_hit(
+                                build, selector, layer_lane::avatar,
+                                cell_hover(build, static_cast<std::uint32_t>(
+                                               process_element::avatar),
+                                           index),
+                                &l);
                             avatar_layers.emplace_back(std::move(l));
                         }
 
                         // overlay 阶段：头像状态环 + 状态点
                         {
                             tex_layer l{};
-                            constexpr float ring = 16.0F;
-                            const rect_ui r{cell.x + 54.0F, cell.y + 58.0F, ring, ring};
-                            l.geometry.shape = {ring * 0.5F, 1.0F};
-                            l.style.color = {0.06F, 0.08F, 0.11F, 1.0F};
-                            l.style.opacity = 1.0F;
-                            l.texture.textureIndex = uiTextures().white;
-                            l.texture.samplerIndex = uiTextures().sampler;
-                            apply_layout(l, selector_layer_kind::tex, index, row.accent,
-                                         row.selected != 0, row.hovered != 0, r);
-                            l.hit.hover = cell_hover(
-                                static_cast<std::uint32_t>(process_element::status_ring),
-                                index);
+                            process_tex_ctx.element =
+                                process_element::status_ring;
+                            selector.apply(selector_slot::process_tex_rule,
+                                           layer_lane::overlay, &l);
+                            apply_layout(build, selector, layer_lane::overlay,
+                                         process_tex_ctx.rect, &l);
+                            apply_hit(
+                                build, selector, layer_lane::overlay,
+                                cell_hover(build, static_cast<std::uint32_t>(
+                                               process_element::status_ring),
+                                           index),
+                                &l);
                             overlay_layers.emplace_back(std::move(l));
                         }
                         {
                             tex_layer l{};
-                            const rect_ui r{cell.x + 57.0F, cell.y + 61.0F, 10.0F, 10.0F};
-                            l.geometry.shape = {r.w * 0.5F, 1.0F};
-                            l.style.color = row.accent;
-                            l.style.opacity = 1.0F;
-                            l.texture.textureIndex = uiTextures().white;
-                            l.texture.samplerIndex = uiTextures().sampler;
-                            apply_layout(l, selector_layer_kind::tex, index, row.accent,
-                                         row.selected != 0, row.hovered != 0, r);
-                            l.hit.hover = cell_hover(
-                                static_cast<std::uint32_t>(process_element::status_dot),
-                                index);
+                            process_tex_ctx.element =
+                                process_element::status_dot;
+                            selector.apply(selector_slot::process_tex_rule,
+                                           layer_lane::overlay, &l);
+                            apply_layout(build, selector, layer_lane::overlay,
+                                         process_tex_ctx.rect, &l);
+                            apply_hit(
+                                build, selector, layer_lane::overlay,
+                                cell_hover(build, static_cast<std::uint32_t>(
+                                               process_element::status_dot),
+                                           index),
+                                &l);
                             overlay_layers.emplace_back(std::move(l));
                         }
 
                         // text 阶段
-                        append_text(text_layers, row.name, cell.x + 84.0F, cell.y + 34.0F,
-                                    theme.title_px, title_color, index, row.accent,
-                                    row.selected != 0, row.hovered != 0,
+                        append_text(text_ctx, text_layers, row.name,
+                                    cell.x + 84.0F, cell.y + 34.0F,
+                                    theme.title_px, title_color, index,
                                     static_cast<std::uint32_t>(process_element::title));
-                        append_text(text_layers, row.detail, cell.x + 84.0F,
-                                    cell.y + 53.0F, theme.detail_px, detail_color, index,
-                                    row.accent, row.selected != 0, row.hovered != 0,
+                        append_text(text_ctx, text_layers, row.detail,
+                                    cell.x + 84.0F, cell.y + 53.0F,
+                                    theme.detail_px, detail_color, index,
                                     static_cast<std::uint32_t>(process_element::detail));
                         {
                             const float text_w =
                                 measure_text(row.badge, theme.badge_text_px);
                             append_text(
-                                text_layers, row.badge,
+                                text_ctx, text_layers, row.badge,
                                 badge_x + (badge_w - text_w) * 0.5F, cell.y + 30.0F,
                                 theme.badge_text_px,
                                 {row.accent.r, row.accent.g, row.accent.b, 0.96F}, index,
-                                row.accent, row.selected != 0, row.hovered != 0,
                                 static_cast<std::uint32_t>(process_element::badge_text));
                         }
                         const std::string usage_text =
                             std::format("{:.0f}%", row.usage * 100.0F);
-                        append_text(text_layers, std::string_view{usage_text},
+                        append_text(text_ctx, text_layers,
+                                    std::string_view{usage_text},
                                     cell.x + 84.0F + track_w + 10.0F, cell.y + 78.0F,
                                     theme.usage_px,
                                     {row.accent.r, row.accent.g, row.accent.b, 0.95F},
-                                    index, row.accent, row.selected != 0,
-                                    row.hovered != 0,
+                                    index,
                                     static_cast<std::uint32_t>(process_element::usage));
 
                         // path 阶段
                         {
                             path_layer l{};
-                            const rect_ui r{cell.x + cell.w - 32.0F, cell.y + 38.0F,
-                                            10.0F, 20.0F};
-                            l.geometry.width = 2.2F;
-                            l.geometry.point_count = 3;
-                            l.geometry.cap = 1;
-                            l.geometry.dash = {0.0F, 0.0F};
-                            l.geometry.curve_count = 0;
-                            l.geometry.points[0] = {0.25F, 0.15F};
-                            l.geometry.points[1] = {0.75F, 0.50F};
-                            l.geometry.points[2] = {0.25F, 0.85F};
-                            l.style.color = {0.72F, 0.78F, 0.88F,
-                                             row.hovered || row.selected ? 0.92F : 0.58F};
-                            l.style.color_b = l.style.color;
-                            l.effect.aa_width = 1.0F;
-                            apply_layout(l, selector_layer_kind::path, index, row.accent,
-                                         row.selected != 0, row.hovered != 0, r);
-                            l.hit.hover = cell_hover(
-                                static_cast<std::uint32_t>(process_element::chevron),
-                                index);
+                            process_path_ctx.element =
+                                process_element::chevron;
+                            selector.apply(selector_slot::process_path_rule,
+                                           layer_lane::path, &l);
+                            apply_layout(build, selector, layer_lane::path,
+                                         process_path_ctx.rect, &l);
+                            apply_hit(
+                                build, selector, layer_lane::path,
+                                cell_hover(build, static_cast<std::uint32_t>(
+                                               process_element::chevron),
+                                           index),
+                                &l);
                             path_layers.emplace_back(std::move(l));
                         }
                     }
@@ -17011,65 +17537,51 @@ namespace table_ui
                     assert(path_layers.size() == 5);
 
                     return column_spans{
-                        span_t{std::span<layer_t>{cache.background_layers}},
-                        span_t{std::span<layer_t>{cache.avatar_layers}},
-                        span_t{std::span<layer_t>{cache.overlay_layers}},
-                        span_t{std::span<layer_t>{cache.text_layers}},
-                        span_t{std::span<layer_t>{cache.path_layers}},
+                        std::span<shape_layer>{cache.background_layers},
+                        std::span<tex_layer>{cache.avatar_layers},
+                        std::span<tex_layer>{cache.overlay_layers},
+                        std::span<tex_layer>{cache.text_layers},
+                        std::span<path_layer>{cache.path_layers},
                     };
-                }(table_data, process_view, selector, layout, process_colors);
+                }(table_data, process_view, selector, layout, process_colors,
+                  process_build);
 
                 // 这一列（process）自己的 render_function。
                 // 每一列可以有自己的 painter 步骤和调用顺序。
                 static constexpr auto render_function = make_aggregate<
                     "render_function", "background", "avatar", "overlay", "text", "path">(
-                    [](auto &&, command::record_builder &builder, const span_t &span) {
-                        for (const layer_t &layer : span.data)
-                        {
-                            assert(std::holds_alternative<shape_layer>(layer));
-                            builder.addInsteance(
-                                shader_instance::assemble(std::get<shape_layer>(layer)));
-                        }
+                    [](auto &&, command::record_builder &builder,
+                       const std::span<shape_layer> &span) {
+                        for (const shape_layer &layer : span)
+                            builder.addInsteance(shader_instance::assemble(layer));
                     },
-                    [](auto &&, command::record_builder &builder, const span_t &span) {
-                        for (const layer_t &layer : span.data)
-                        {
-                            assert(std::holds_alternative<tex_layer>(layer));
-                            builder.addInsteance(
-                                shader_instance::assemble(std::get<tex_layer>(layer)));
-                        }
+                    [](auto &&, command::record_builder &builder,
+                       const std::span<tex_layer> &span) {
+                        for (const tex_layer &layer : span)
+                            builder.addInsteance(shader_instance::assemble(layer));
                     },
-                    [](auto &&, command::record_builder &builder, const span_t &span) {
-                        for (const layer_t &layer : span.data)
-                        {
-                            assert(std::holds_alternative<tex_layer>(layer));
-                            builder.addInsteance(
-                                shader_instance::assemble(std::get<tex_layer>(layer)));
-                        }
+                    [](auto &&, command::record_builder &builder,
+                       const std::span<tex_layer> &span) {
+                        for (const tex_layer &layer : span)
+                            builder.addInsteance(shader_instance::assemble(layer));
                     },
-                    [](auto &&, command::record_builder &builder, const span_t &span) {
-                        for (const layer_t &layer : span.data)
-                        {
-                            assert(std::holds_alternative<tex_layer>(layer));
-                            builder.addInsteance(
-                                shader_instance::assemble(std::get<tex_layer>(layer)));
-                        }
+                    [](auto &&, command::record_builder &builder,
+                       const std::span<tex_layer> &span) {
+                        for (const tex_layer &layer : span)
+                            builder.addInsteance(shader_instance::assemble(layer));
                     },
-                    [](auto &&, command::record_builder &builder, const span_t &span) {
-                        for (const layer_t &layer : span.data)
-                        {
-                            assert(std::holds_alternative<path_layer>(layer));
-                            builder.addInsteance(
-                                shader_instance::assemble(std::get<path_layer>(layer)));
-                        }
+                    [](auto &&, command::record_builder &builder,
+                       const std::span<path_layer> &span) {
+                        for (const path_layer &layer : span)
+                            builder.addInsteance(shader_instance::assemble(layer));
                     });
 
                 // plan = render_function + 这一列如何使用它。
                 // 本列顺序：background -> path -> avatar -> overlay -> text；
                 // 最后三个调用连续产生 TexQuad，底层 addInsteance 自动合并，
                 // 实际批量为 Shape(27) / PathStroke(5) / TexQuad(151)。
-                const auto plan = [&](command::record_builder &builder,
-                                      const column_spans &spans) {
+                const auto plan = [](command::record_builder &builder,
+                                     const column_spans &spans) {
                     render_function.template invoke<"background">(
                         builder, spans.background);
                     render_function.template invoke<"path">(builder, spans.path);
@@ -17080,11 +17592,18 @@ namespace table_ui
                 plan(*ctx.cmdBuilder, process_spans);
 
                 table_data_context resource_table_data{};
-                auto resource_spans = [&](table_data_context &cache,
-                                          resource_backend::views_type &rows_view,
-                                          selector_engine &selector,
-                                          const table_layout_metrics &layout,
-                                          const resource_theme &theme) {
+                auto resource_spans = [](table_data_context &cache,
+                                         resource_backend::views_type &rows_view,
+                                         selector_engine &selector,
+                                         const table_layout_metrics &layout,
+                                         const resource_theme &theme,
+                                         resource_build_data &build) {
+                    auto *screen = build.screen;
+                    auto *owner = build.owner;
+                    auto &resource_shape_ctx = *build.shape;
+                    auto &resource_tex_ctx = *build.tex;
+                    auto &resource_path_ctx = *build.path;
+                    auto &resource_border_selected = *build.selected_border;
                     const auto [sw, sh] = screen->size();
                     const ui_dao::view view{static_cast<float>(sw),
                                             static_cast<float>(sh)};
@@ -17099,8 +17618,6 @@ namespace table_ui
                     const auto &label_color = theme.label;
                     const auto &value_color = theme.value;
                     const auto &delta_color = theme.delta;
-                    const auto &card_base = theme.card.base;
-                    const auto &card_selected = theme.card.selected;
 
                     auto &background_layers = cache.background_layers;
                     auto &avatar_layers = cache.avatar_layers;
@@ -17113,18 +17630,38 @@ namespace table_ui
                     text_layers.reserve(49);
                     path_layers.reserve(5);
 
-                    const auto apply_layout = [&](auto &layer, selector_layer_kind kind,
-                                                  std::size_t, const glm::vec4 &, bool,
-                                                  bool, const rect_ui &slot) {
-                        resource_layout_state.slot = slot;
-                        resource_layout_state.kind = kind;
-                        selector.apply(selector_slot::resource_all_layout, &layer);
+                    const auto apply_layout = [](resource_build_data &build,
+                                                 selector_engine &selector,
+                                                 layer_lane lane,
+                                                 const rect_ui &slot,
+                                                 void *layer) {
+                        build.layout_state->slot = slot;
+                        selector.apply(selector_slot::resource_all_layout, lane,
+                                       layer);
                     };
-                    const auto cell_hover = [&](std::uint32_t element,
-                                                std::size_t visible_row) {
+                    const auto apply_hit = [](resource_build_data &build,
+                                              selector_engine &selector,
+                                              layer_lane lane,
+                                              const shader_data::hover_data &hover,
+                                              void *layer) {
+                        build.hit_state->hover = hover;
+                        selector.apply(selector_slot::hit_rule, lane, layer);
+                    };
+                    const auto cell_hover = [](resource_build_data &build,
+                                               std::uint32_t element,
+                                               std::size_t visible_row) {
                         return table_protocol::make_hover(
                             element, static_cast<std::uint32_t>(visible_row), 1U,
-                            object_id);
+                            build.object_id);
+                    };
+                    text_build_context text_ctx{
+                        view,
+                        &selector,
+                        build.layout_state,
+                        build.hit_state,
+                        build.object_id,
+                        1U,
+                        selector_slot::resource_all_layout,
                     };
 
                     const auto measure_text = [](std::string_view text, float px) {
@@ -17144,13 +17681,13 @@ namespace table_ui
                         }
                         return total;
                     };
-                    const auto append_text = [&](std::vector<layer_t> &out,
-                                                 std::string_view text, float x0,
-                                                 float baseline, float px,
-                                                 const glm::vec4 &color,
-                                                 std::size_t visible_row,
-                                                 const glm::vec4 &accent, bool selected,
-                                                 bool hovered, std::uint32_t element) {
+                    const auto append_text = [](text_build_context &ctx,
+                                                std::vector<tex_layer> &out,
+                                                std::string_view text, float x0,
+                                                float baseline, float px,
+                                                const glm::vec4 &color,
+                                                std::size_t visible_row,
+                                                std::uint32_t element) {
                         const auto &glyphs = uiAsciiGlyphs();
                         float pen = x0;
                         for (char ch : text)
@@ -17177,12 +17714,19 @@ namespace table_ui
                                 const rect_ui glyph_rect{left, top, right - left,
                                                          bottom - top};
                                 const auto quad = ui_dao::glyph_quad(
-                                    glyph_rect, view, g.tex, g.samp, g.shaderFont,
+                                    glyph_rect, ctx.view, g.tex, g.samp,
+                                    g.shaderFont,
                                     g.pxRange, color, uv, shader_data::hover_none);
                                 auto layer = shader_instance::split(quad);
-                                apply_layout(layer, selector_layer_kind::tex, visible_row,
-                                             accent, selected, hovered, glyph_rect);
-                                layer.hit.hover = cell_hover(element, visible_row);
+                                ctx.layout_state->slot = glyph_rect;
+                                ctx.selector->apply(ctx.layout_slot,
+                                                    layer_lane::text, &layer);
+                                ctx.hit_state->hover = table_protocol::make_hover(
+                                    element,
+                                    static_cast<std::uint32_t>(visible_row),
+                                    ctx.column, ctx.object_id);
+                                ctx.selector->apply(selector_slot::hit_rule,
+                                                    layer_lane::text, &layer);
                                 out.emplace_back(std::move(layer));
                             }
                             pen += g.advance * px;
@@ -17196,174 +17740,152 @@ namespace table_ui
                                            origin_y + static_cast<float>(index) *
                                                           (row_h + layout.cell_gap),
                                            card_w, row_h};
+                        resource_shape_ctx.cell = cell;
+                        resource_shape_ctx.selected = row.selected != 0;
+                        resource_shape_ctx.accent = row.accent;
+                        resource_path_ctx.cell = cell;
+                        resource_path_ctx.accent = row.accent;
+                        resource_path_ctx.trend = &row.trend;
+                        resource_tex_ctx.cell = cell;
+                        resource_tex_ctx.accent = row.accent;
+                        resource_tex_ctx.trend = &row.trend;
 
                         // card
                         {
                             shape_layer l{};
-                            l.geometry.radii_px = glm::vec4{layout.card_radius};
-                            l.geometry.border_px = layout.card_border_width;
-                            l.geometry.border_soft_px = layout.card_border_softness;
-                            l.effect.effects = shader_data::FX_FILL |
-                                               shader_data::FX_BORDER |
-                                               shader_data::FX_SHADOW;
-                            l.effect.shadow_offset_px = {0.0F,
-                                                         layout.card_shadow_offset_y};
-                            l.effect.blur_px = layout.card_shadow_blur;
-                            l.effect.spread = layout.card_shadow_spread;
-                            const glm::vec4 base =
-                                row.selected ? card_selected : card_base;
-                            l.style.gradient = {0.0F, 0.0F, 0.0F, 0.0F};
-                            l.style.colors[0] =
-                                base + glm::vec4{0.035F, 0.045F, 0.060F, 0.0F};
-                            l.style.colors[1] =
-                                base + glm::vec4{0.010F, 0.012F, 0.018F, 0.0F};
-                            l.style.colors[2] =
-                                base - glm::vec4{0.015F, 0.018F, 0.020F, 0.0F};
-                            l.style.colors[3] = base;
-                            l.style.shadow_color = theme.card.shadow;
-                            selector.apply(selector_slot::resource_all_background, &l);
+                            resource_shape_ctx.element =
+                                resource_element::background;
+                            selector.apply(selector_slot::resource_shape_rule,
+                                           layer_lane::background, &l);
+                            selector.apply(selector_slot::resource_all_background,
+                                           layer_lane::background, &l);
                             if (row.selected)
                             {
                                 resource_border_selected.accent = row.accent;
                                 selector.apply(
-                                    selector_slot::resource_selected_background, &l);
+                                    selector_slot::resource_selected_background,
+                                    layer_lane::background, &l);
                             }
-                            apply_layout(l, selector_layer_kind::shape, index, row.accent,
-                                         row.selected != 0, false, cell);
-                            l.hit.hover = cell_hover(
-                                static_cast<std::uint32_t>(resource_element::background),
-                                index);
+                            apply_layout(build, selector, layer_lane::background,
+                                         resource_shape_ctx.rect, &l);
+                            apply_hit(
+                                build, selector, layer_lane::background,
+                                cell_hover(build, static_cast<std::uint32_t>(
+                                               resource_element::background),
+                                           index),
+                                &l);
                             background_layers.emplace_back(std::move(l));
                         }
 
                         // icon ring
                         {
                             shape_layer l{};
-                            const rect_ui r{cell.x + 16.0F, cell.y + 16.0F, 28.0F, 28.0F};
-                            l.geometry.radii_px = glm::vec4{14.0F};
-                            l.geometry.border_px = 1.0F;
-                            l.geometry.border_soft_px = 0.75F;
-                            l.effect.effects =
-                                shader_data::FX_FILL | shader_data::FX_BORDER;
-                            for (auto &color : l.style.colors)
-                                color = {row.accent.r, row.accent.g, row.accent.b, 0.16F};
-                            l.style.border_color = {row.accent.r, row.accent.g,
-                                                    row.accent.b, 0.58F};
-                            apply_layout(l, selector_layer_kind::shape, index, row.accent,
-                                         row.selected != 0, false, r);
-                            l.hit.hover = cell_hover(
-                                static_cast<std::uint32_t>(resource_element::icon_ring),
-                                index);
+                            resource_shape_ctx.element =
+                                resource_element::icon_ring;
+                            selector.apply(selector_slot::resource_shape_rule,
+                                           layer_lane::background, &l);
+                            apply_layout(build, selector, layer_lane::background,
+                                         resource_shape_ctx.rect, &l);
+                            apply_hit(
+                                build, selector, layer_lane::background,
+                                cell_hover(build, static_cast<std::uint32_t>(
+                                               resource_element::icon_ring),
+                                           index),
+                                &l);
                             background_layers.emplace_back(std::move(l));
                         }
 
                         // icon center dot
                         {
                             shape_layer l{};
-                            const rect_ui r{cell.x + 26.0F, cell.y + 26.0F, 8.0F, 8.0F};
-                            l.geometry.radii_px = glm::vec4{4.0F};
-                            l.effect.effects = shader_data::FX_FILL;
-                            for (auto &color : l.style.colors)
-                                color = row.accent;
-                            apply_layout(l, selector_layer_kind::shape, index, row.accent,
-                                         row.selected != 0, false, r);
-                            l.hit.hover = cell_hover(
-                                static_cast<std::uint32_t>(resource_element::icon_dot),
-                                index);
+                            resource_shape_ctx.element =
+                                resource_element::icon_dot;
+                            selector.apply(selector_slot::resource_shape_rule,
+                                           layer_lane::background, &l);
+                            apply_layout(build, selector, layer_lane::background,
+                                         resource_shape_ctx.rect, &l);
+                            apply_hit(
+                                build, selector, layer_lane::background,
+                                cell_hover(build, static_cast<std::uint32_t>(
+                                               resource_element::icon_dot),
+                                           index),
+                                &l);
                             background_layers.emplace_back(std::move(l));
                         }
 
                         const std::string value_text =
                             std::format("{:.0f}%", row.value * 100.0F);
-                        const auto [lo_it, hi_it] =
-                            std::minmax_element(row.trend.begin(), row.trend.end());
-                        const float lo = *lo_it;
-                        const float span = std::max(0.001F, *hi_it - lo);
-                        const auto map_y = [&](float value) {
-                            return 1.0F - (0.15F + ((value - lo) / span) * 0.70F);
-                        };
-                        const rect_ui spark{cell.x + 56.0F, cell.y + 58.0F,
-                                            cell.w - 72.0F, 26.0F};
 
                         // sparkline baseline
                         {
                             shape_layer l{};
-                            const rect_ui r{spark.x, spark.y + spark.h, spark.w, 1.0F};
-                            l.effect.effects = shader_data::FX_FILL;
-                            for (auto &color : l.style.colors)
-                                color = {1.0F, 1.0F, 1.0F, 0.06F};
-                            apply_layout(l, selector_layer_kind::shape, index, row.accent,
-                                         row.selected != 0, false, r);
-                            l.hit.hover = cell_hover(
-                                static_cast<std::uint32_t>(resource_element::baseline),
-                                index);
+                            resource_shape_ctx.element =
+                                resource_element::baseline;
+                            selector.apply(selector_slot::resource_shape_rule,
+                                           layer_lane::background, &l);
+                            apply_layout(build, selector, layer_lane::background,
+                                         resource_shape_ctx.rect, &l);
+                            apply_hit(
+                                build, selector, layer_lane::background,
+                                cell_hover(build, static_cast<std::uint32_t>(
+                                               resource_element::baseline),
+                                           index),
+                                &l);
                             background_layers.emplace_back(std::move(l));
                         }
 
                         // text
-                        append_text(text_layers, row.label, cell.x + 56.0F,
-                                    cell.y + 31.0F, theme.label_px, label_color, index,
-                                    row.accent, row.selected != 0, false,
+                        append_text(text_ctx, text_layers, row.label,
+                                    cell.x + 56.0F, cell.y + 31.0F, theme.label_px,
+                                    label_color, index,
                                     static_cast<std::uint32_t>(resource_element::label));
                         {
                             const float value_w =
                                 measure_text(value_text, theme.value_px);
                             append_text(
-                                text_layers, std::string_view{value_text},
+                                text_ctx, text_layers, std::string_view{value_text},
                                 cell.x + cell.w - 16.0F - value_w, cell.y + 36.0F,
-                                theme.value_px, value_color, index, row.accent,
-                                row.selected != 0, false,
+                                theme.value_px, value_color, index,
                                 static_cast<std::uint32_t>(resource_element::value));
                         }
-                        append_text(text_layers, row.delta, cell.x + 56.0F,
-                                    cell.y + 51.0F, theme.delta_px, delta_color, index,
-                                    row.accent, row.selected != 0, false,
+                        append_text(text_ctx, text_layers, row.delta,
+                                    cell.x + 56.0F, cell.y + 51.0F,
+                                    theme.delta_px, delta_color, index,
                                     static_cast<std::uint32_t>(resource_element::delta));
 
                         // sparkline path
                         {
                             path_layer l{};
-                            l.geometry.width = 1.8F;
-                            l.geometry.point_count =
-                                static_cast<std::uint32_t>(row.trend.size());
-                            l.geometry.cap = 1;
-                            l.geometry.dash = {0.0F, 0.0F};
-                            l.geometry.curve_count = 0;
-                            for (std::size_t i = 0; i < row.trend.size(); ++i)
-                                l.geometry.points[i] = {
-                                    static_cast<float>(i) /
-                                        static_cast<float>(row.trend.size() - 1),
-                                    map_y(row.trend[i])};
-                            l.style.color = {row.accent.r, row.accent.g, row.accent.b,
-                                             0.95F};
-                            l.style.color_b = l.style.color;
-                            l.effect.aa_width = 1.0F;
-                            apply_layout(l, selector_layer_kind::path, index, row.accent,
-                                         row.selected != 0, false, spark);
-                            l.hit.hover = cell_hover(
-                                static_cast<std::uint32_t>(resource_element::sparkline),
-                                index);
+                            resource_path_ctx.element =
+                                resource_element::sparkline;
+                            selector.apply(selector_slot::resource_path_rule,
+                                           layer_lane::path, &l);
+                            apply_layout(build, selector, layer_lane::path,
+                                         resource_path_ctx.rect, &l);
+                            apply_hit(
+                                build, selector, layer_lane::path,
+                                cell_hover(build, static_cast<std::uint32_t>(
+                                               resource_element::sparkline),
+                                           index),
+                                &l);
                             path_layers.emplace_back(std::move(l));
                         }
 
                         // sparkline end dot
                         {
                             tex_layer l{};
-                            constexpr float dot = 7.0F;
-                            const float end_y = map_y(row.trend.back());
-                            const rect_ui r{spark.x + spark.w - dot * 0.5F,
-                                            spark.y + spark.h * end_y - dot * 0.5F, dot,
-                                            dot};
-                            l.geometry.shape = {dot * 0.5F, 1.0F};
-                            l.style.color = row.accent;
-                            l.style.opacity = 1.0F;
-                            l.texture.textureIndex = uiTextures().white;
-                            l.texture.samplerIndex = uiTextures().sampler;
-                            apply_layout(l, selector_layer_kind::tex, index, row.accent,
-                                         row.selected != 0, false, r);
-                            l.hit.hover = cell_hover(
-                                static_cast<std::uint32_t>(resource_element::end_dot),
-                                index);
+                            resource_tex_ctx.element =
+                                resource_element::end_dot;
+                            selector.apply(selector_slot::resource_tex_rule,
+                                           layer_lane::overlay, &l);
+                            apply_layout(build, selector, layer_lane::overlay,
+                                         resource_tex_ctx.rect, &l);
+                            apply_hit(
+                                build, selector, layer_lane::overlay,
+                                cell_hover(build, static_cast<std::uint32_t>(
+                                               resource_element::end_dot),
+                                           index),
+                                &l);
                             overlay_layers.emplace_back(std::move(l));
                         }
                     }
@@ -17375,51 +17897,40 @@ namespace table_ui
                     assert(path_layers.size() == 5);
 
                     return column_spans{
-                        span_t{std::span<layer_t>{cache.background_layers}},
-                        span_t{std::span<layer_t>{cache.avatar_layers}},
-                        span_t{std::span<layer_t>{cache.overlay_layers}},
-                        span_t{std::span<layer_t>{cache.text_layers}},
-                        span_t{std::span<layer_t>{cache.path_layers}},
+                        std::span<shape_layer>{cache.background_layers},
+                        std::span<tex_layer>{cache.avatar_layers},
+                        std::span<tex_layer>{cache.overlay_layers},
+                        std::span<tex_layer>{cache.text_layers},
+                        std::span<path_layer>{cache.path_layers},
                     };
-                }(resource_table_data, resource_view, selector, layout, resource_colors);
+                }(resource_table_data, resource_view, selector, layout,
+                  resource_colors, resource_build);
 
                 static constexpr auto resource_render_function = make_aggregate<
                     "render_function", "background", "overlay", "text", "path">(
-                    [](auto &&, command::record_builder &builder, const span_t &span) {
-                        for (const layer_t &layer : span.data)
-                        {
-                            assert(std::holds_alternative<shape_layer>(layer));
-                            builder.addInsteance(
-                                shader_instance::assemble(std::get<shape_layer>(layer)));
-                        }
+                    [](auto &&, command::record_builder &builder,
+                       const std::span<shape_layer> &span) {
+                        for (const shape_layer &layer : span)
+                            builder.addInsteance(shader_instance::assemble(layer));
                     },
-                    [](auto &&, command::record_builder &builder, const span_t &span) {
-                        for (const layer_t &layer : span.data)
-                        {
-                            assert(std::holds_alternative<tex_layer>(layer));
-                            builder.addInsteance(
-                                shader_instance::assemble(std::get<tex_layer>(layer)));
-                        }
+                    [](auto &&, command::record_builder &builder,
+                       const std::span<tex_layer> &span) {
+                        for (const tex_layer &layer : span)
+                            builder.addInsteance(shader_instance::assemble(layer));
                     },
-                    [](auto &&, command::record_builder &builder, const span_t &span) {
-                        for (const layer_t &layer : span.data)
-                        {
-                            assert(std::holds_alternative<tex_layer>(layer));
-                            builder.addInsteance(
-                                shader_instance::assemble(std::get<tex_layer>(layer)));
-                        }
+                    [](auto &&, command::record_builder &builder,
+                       const std::span<tex_layer> &span) {
+                        for (const tex_layer &layer : span)
+                            builder.addInsteance(shader_instance::assemble(layer));
                     },
-                    [](auto &&, command::record_builder &builder, const span_t &span) {
-                        for (const layer_t &layer : span.data)
-                        {
-                            assert(std::holds_alternative<path_layer>(layer));
-                            builder.addInsteance(
-                                shader_instance::assemble(std::get<path_layer>(layer)));
-                        }
+                    [](auto &&, command::record_builder &builder,
+                       const std::span<path_layer> &span) {
+                        for (const path_layer &layer : span)
+                            builder.addInsteance(shader_instance::assemble(layer));
                     });
 
-                const auto resource_plan = [&](command::record_builder &builder,
-                                               const column_spans &spans) {
+                const auto resource_plan = [](command::record_builder &builder,
+                                              const column_spans &spans) {
                     resource_render_function.template invoke<"background">(builder,
                                                                            spans.background);
                     resource_render_function.template invoke<"path">(builder,
