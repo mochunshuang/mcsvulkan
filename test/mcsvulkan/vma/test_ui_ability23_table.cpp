@@ -1,4 +1,4 @@
-﻿#include <any>
+#include <any>
 #include <array>
 #include <algorithm>
 #include <bit>
@@ -16445,6 +16445,15 @@ namespace table_ui
                     std::span<layer_t> data;
                 };
 
+                struct column_spans
+                {
+                    span_t background;
+                    span_t avatar;
+                    span_t overlay;
+                    span_t text;
+                    span_t path;
+                };
+
                 const table_layout_metrics layout{};
                 const process_theme process_colors{};
                 const resource_theme resource_colors{};
@@ -16610,13 +16619,13 @@ namespace table_ui
                 table_data_context table_data{};
 
                 // 写死测试数据：ability22 的 process 列 5 行。
-                // 各阶段 vector 落入 table_data_context；span_vector 是
+                // 各阶段 vector 落入 table_data_context；column_spans 是
                 // 指向这些 vector 的层视图。cell 上下间距作为布局参数保留。
-                auto span_vector = [&](table_data_context &cache,
-                                       process_backend::views_type &rows_view,
-                                       selector_engine &selector,
-                                       const table_layout_metrics &layout,
-                                       const process_theme &theme) {
+                auto process_spans = [&](table_data_context &cache,
+                                         process_backend::views_type &rows_view,
+                                         selector_engine &selector,
+                                         const table_layout_metrics &layout,
+                                         const process_theme &theme) {
                     const auto [sw, sh] = screen->size();
                     const ui_dao::view view{static_cast<float>(sw),
                                             static_cast<float>(sh)};
@@ -17001,7 +17010,7 @@ namespace table_ui
                     assert(text_layers.size() == 136);
                     assert(path_layers.size() == 5);
 
-                    return std::vector<span_t>{
+                    return column_spans{
                         span_t{std::span<layer_t>{cache.background_layers}},
                         span_t{std::span<layer_t>{cache.avatar_layers}},
                         span_t{std::span<layer_t>{cache.overlay_layers}},
@@ -17060,21 +17069,22 @@ namespace table_ui
                 // 最后三个调用连续产生 TexQuad，底层 addInsteance 自动合并，
                 // 实际批量为 Shape(27) / PathStroke(5) / TexQuad(151)。
                 const auto plan = [&](command::record_builder &builder,
-                                      std::span<const span_t> spans) {
-                    render_function.template invoke<"background">(builder, spans[0]);
-                    render_function.template invoke<"path">(builder, spans[4]);
-                    render_function.template invoke<"avatar">(builder, spans[1]);
-                    render_function.template invoke<"overlay">(builder, spans[2]);
-                    render_function.template invoke<"text">(builder, spans[3]);
+                                      const column_spans &spans) {
+                    render_function.template invoke<"background">(
+                        builder, spans.background);
+                    render_function.template invoke<"path">(builder, spans.path);
+                    render_function.template invoke<"avatar">(builder, spans.avatar);
+                    render_function.template invoke<"overlay">(builder, spans.overlay);
+                    render_function.template invoke<"text">(builder, spans.text);
                 };
-                plan(*ctx.cmdBuilder, span_vector);
+                plan(*ctx.cmdBuilder, process_spans);
 
                 table_data_context resource_table_data{};
-                auto resource_span_vector = [&](table_data_context &cache,
-                                                resource_backend::views_type &rows_view,
-                                                selector_engine &selector,
-                                                const table_layout_metrics &layout,
-                                                const resource_theme &theme) {
+                auto resource_spans = [&](table_data_context &cache,
+                                          resource_backend::views_type &rows_view,
+                                          selector_engine &selector,
+                                          const table_layout_metrics &layout,
+                                          const resource_theme &theme) {
                     const auto [sw, sh] = screen->size();
                     const ui_dao::view view{static_cast<float>(sw),
                                             static_cast<float>(sh)};
@@ -17364,7 +17374,7 @@ namespace table_ui
                     assert(text_layers.size() == 49);
                     assert(path_layers.size() == 5);
 
-                    return std::vector<span_t>{
+                    return column_spans{
                         span_t{std::span<layer_t>{cache.background_layers}},
                         span_t{std::span<layer_t>{cache.avatar_layers}},
                         span_t{std::span<layer_t>{cache.overlay_layers}},
@@ -17409,15 +17419,17 @@ namespace table_ui
                     });
 
                 const auto resource_plan = [&](command::record_builder &builder,
-                                               std::span<const span_t> spans) {
+                                               const column_spans &spans) {
                     resource_render_function.template invoke<"background">(builder,
-                                                                           spans[0]);
-                    resource_render_function.template invoke<"path">(builder, spans[4]);
+                                                                           spans.background);
+                    resource_render_function.template invoke<"path">(builder,
+                                                                     spans.path);
                     resource_render_function.template invoke<"overlay">(builder,
-                                                                        spans[2]);
-                    resource_render_function.template invoke<"text">(builder, spans[3]);
+                                                                        spans.overlay);
+                    resource_render_function.template invoke<"text">(builder,
+                                                                    spans.text);
                 };
-                resource_plan(*ctx.cmdBuilder, resource_span_vector);
+                resource_plan(*ctx.cmdBuilder, resource_spans);
             }),
             method<"tick">([](auto &&self, ui_new::ScreenWidget *screen,
                               ui_new::Widget *owner, render_context &ctx) {
