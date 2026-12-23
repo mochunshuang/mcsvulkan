@@ -18010,6 +18010,451 @@ namespace table_ui
                                     static_cast<std::unique_ptr<ui_new::Widget>>(row)};
     }
 
+    // ═══════════════════════════════════════════════════════════════════════
+    // table2_dataflow_experiment
+    //   table 横向盒子模型的自有布局算法（不套通用 ui_new::FlexWidget 树）。
+    //
+    //   ui_new 只提供盒子语义：BoxConstraints / Size / Offset。
+    //   table 自己做专门的水平列分配：
+    //     - 固定列：直接使用 column 自己报告的盒子宽度
+    //     - 弹性列：按 flex 权重分配剩余宽度
+    //     - 间距：按列数直接扣除
+    //     - 列盒直接从 column 的状态算出；不创建 Widget/Row/Flex 树
+    //     - 定长数组输出，布局路径不做堆分配
+    //     - 相同约束/列盒/顺序重复布局时直接命中缓存
+    //
+    //   selector 只改 column 自己的盒子状态；table 不持有 selector 状态，
+    //   也不通过 measure/build/plan 或 layer 与 column 发生额外关系。
+    //   单 column 如何渲染、列内布局、layer/plan 不在这个实验里。
+    // ═══════════════════════════════════════════════════════════════════════
+    inline int table2_dataflow_experiment()
+    {
+        int fails = 0;
+        const auto check = [&](std::string_view what, bool ok) {
+            std::println("  {} {}", ok ? "PASS" : "FAIL", what);
+            if (!ok)
+                ++fails;
+        };
+        const auto check_labeled = [&](std::string_view label, std::string_view what,
+                                       bool ok) {
+            std::println("  {} [{}] {}", ok ? "PASS" : "FAIL", label, what);
+            if (!ok)
+                ++fails;
+        };
+
+        std::println("[table2 custom horizontal box experiment]");
+
+        constexpr double eps = 0.01;
+        constexpr double column_gap = 8.0;
+        constexpr double box_height = 64.0; // 占位高度；这里只看横向。
+
+        struct column_impl
+        {
+            std::string_view key{};
+            double width{};
+            int flex{};
+            double selected_extra{};
+            bool selected{};
+
+            [[nodiscard]] double layout_width() const noexcept
+            {
+                return width + (selected ? selected_extra : 0.0);
+            }
+
+            // cell selector 改变自己的盒子；column 自己处理，table 不知道。
+            void apply_selected_cell_box(bool value) noexcept
+            {
+                selected = value;
+            }
+        };
+        struct column_box
+        {
+            std::size_t column{};
+            ui_new::Offset offset{};
+            ui_new::Size size{};
+        };
+        struct column_view
+        {
+            std::array<std::size_t, 8> columns{};
+            std::size_t count{};
+
+            [[nodiscard]] std::span<const std::size_t> span() const noexcept
+            {
+                return {columns.data(), count};
+            }
+        };
+        struct table_box
+        {
+            std::array<column_box, 8> boxes{};
+            std::size_t box_count{};
+            ui_new::Size size{};
+
+            // 这里只验证布局性能特性：无堆分配、重复布局可缓存。
+            std::size_t compute_count{};
+            std::size_t cache_hit_count{};
+
+            // 上一次布局的输入快照。
+            bool cache_valid{};
+            ui_new::BoxConstraints cached_constraints{};
+            double cached_gap{};
+            std::size_t cached_count{};
+            std::array<std::size_t, 8> cached_order{};
+            std::array<double, 8> cached_widths{};
+            std::array<int, 8> cached_flex{};
+
+            [[nodiscard]] bool layout(std::span<const column_impl> columns,
+                                      std::span<const std::size_t> order,
+                                      const ui_new::BoxConstraints &constraints,
+                                      double gap) noexcept
+            {
+                const std::size_t count = order.size();
+                if (count > 8 || !constraints.hasBoundedWidth())
+                    return false;
+
+                bool hit = cache_valid && cached_constraints == constraints &&
+                           cached_gap == gap && cached_count == count;
+                if (hit)
+                {
+                    for (std::size_t i = 0; i < count; ++i)
+                    {
+                        const column_impl &column = columns[order[i]];
+                        if (cached_order[i] != order[i] ||
+                            cached_widths[i] != column.layout_width() ||
+                            cached_flex[i] != column.flex)
+                        {
+                            hit = false;
+                            break;
+                        }
+                    }
+                }
+                if (hit)
+                {
+                    ++cache_hit_count;
+                    return true;
+                }
+
+                double fixed_sum = 0.0;
+                int total_flex = 0;
+                for (std::size_t ci : order)
+                {
+                    if (columns[ci].flex > 0)
+                        total_flex += columns[ci].flex;
+                    else
+                        fixed_sum += columns[ci].layout_width();
+                }
+
+                const double available = constraints.maxWidth();
+                const double height =
+                    constraints.hasBoundedHeight() ? constraints.maxHeight() : 0.0;
+                const double gap_total =
+                    gap * static_cast<double>(count > 0 ? count - 1 : 0);
+                const double flex_space =
+                    std::max(0.0, available - fixed_sum - gap_total);
+
+                std::array<column_box, 8> next_boxes{};
+                double cursor = 0.0;
+                int flex_remaining = total_flex;
+                double flex_space_remaining = flex_space;
+                for (std::size_t i = 0; i < count; ++i)
+                {
+                    const std::size_t ci = order[i];
+                    const column_impl &column = columns[ci];
+                    double width = 0.0;
+                    if (column.flex > 0)
+                    {
+                        width = flex_space_remaining * static_cast<double>(column.flex) /
+                                static_cast<double>(flex_remaining);
+                        flex_space_remaining -= width;
+                        flex_remaining -= column.flex;
+                    }
+                    else
+                    {
+                        width = column.layout_width();
+                    }
+                    next_boxes[i] = column_box{ci, ui_new::Offset{cursor, 0.0},
+                                               ui_new::Size{width, height}};
+                    cursor += width;
+                    if (i + 1 < count)
+                        cursor += gap;
+                }
+
+                boxes = next_boxes;
+                box_count = count;
+                size = constraints.constrain(ui_new::Size{available, height});
+                ++compute_count;
+
+                cache_valid = true;
+                cached_constraints = constraints;
+                cached_gap = gap;
+                cached_count = count;
+                for (std::size_t i = 0; i < count; ++i)
+                {
+                    const std::size_t ci = order[i];
+                    cached_order[i] = ci;
+                    cached_widths[i] = columns[ci].layout_width();
+                    cached_flex[i] = columns[ci].flex;
+                }
+                return true;
+            }
+        };
+        struct scenario
+        {
+            std::string_view label{};
+            double table_width{};
+            bool compact{};
+            std::array<column_impl, 8> columns{};
+            column_view view{};
+            ui_new::BoxConstraints constraints{};
+            table_box layout{};
+            bool layout_ok{};
+        };
+
+        // column 自己的盒子状态；layout spec 不包含 selector/layer/plan。
+        const std::array<column_impl, 8> source_columns{{
+            {"id", 64.0, 0, 0.0, false},
+            {"name", 0.0, 2, 0.0, false},
+            {"state", 88.0, 0, 0.0, false},
+            {"size", 96.0, 0, 64.0, false},
+            {"modified", 136.0, 0, 0.0, false},
+            {"kind", 0.0, 1, 0.0, false},
+            {"path", 0.0, 3, 0.0, false},
+            {"debug", 200.0, 0, 0.0, false},
+        }};
+        static constexpr std::array<std::size_t, 7> domain_columns{
+            0, 1, 2, 3, 4, 5, 6,
+        };
+
+        check("source columns: debug exists outside the table column view",
+              source_columns[7].key == "debug" &&
+                  std::find(domain_columns.begin(), domain_columns.end(), 7) ==
+                      domain_columns.end());
+
+        // table 层策略：决定列顺序和可见性。列 impl 只提供自己的盒子。
+        const auto make_column_view = [&](const std::array<column_impl, 8> &columns,
+                                          bool compact) {
+            column_view view{};
+            std::array<std::size_t, 8> rest{};
+            std::size_t rest_count = 0;
+            for (std::size_t ci : domain_columns)
+            {
+                const column_impl &column = columns[ci];
+                if (compact && column.key == "path")
+                    continue;
+                if (column.key == "kind")
+                    view.columns[view.count++] = ci;
+                else
+                    rest[rest_count++] = ci;
+            }
+            for (std::size_t i = 0; i < rest_count; ++i)
+                view.columns[view.count++] = rest[i];
+            return view;
+        };
+
+        const auto index_of_key = [&](std::string_view key) -> std::size_t {
+            for (std::size_t ci = 0; ci < source_columns.size(); ++ci)
+                if (source_columns[ci].key == key)
+                    return ci;
+            return source_columns.size();
+        };
+        const auto box_of = [&](const table_box &layout,
+                                std::size_t column) -> const column_box * {
+            for (std::size_t i = 0; i < layout.box_count; ++i)
+                if (layout.boxes[i].column == column)
+                    return &layout.boxes[i];
+            return nullptr;
+        };
+        const auto width_of = [&](const table_box &layout, std::size_t column) {
+            const column_box *box = box_of(layout, column);
+            return box == nullptr ? 0.0 : box->size.width;
+        };
+
+        const auto make_scenario = [&](std::string_view label, double table_width,
+                                       bool compact, bool select_size_box) {
+            scenario item{};
+            item.label = label;
+            item.table_width = table_width;
+            item.compact = compact;
+            item.columns = source_columns;
+            const std::size_t size_index = index_of_key("size");
+            if (select_size_box && size_index < item.columns.size())
+                item.columns[size_index].apply_selected_cell_box(true);
+            item.view = make_column_view(item.columns, compact);
+            item.constraints =
+                ui_new::BoxConstraints{table_width, table_width, box_height, box_height};
+            item.layout_ok = item.layout.layout(item.columns, item.view.span(),
+                                                item.constraints, column_gap);
+            return item;
+        };
+
+        scenario wide = make_scenario("wide", 920.0, false, false);
+        scenario compact = make_scenario("compact", 920.0, true, false);
+        scenario narrow = make_scenario("narrow", 520.0, true, false);
+        scenario wide_selected = make_scenario("wide+selected_size", 920.0, false, true);
+
+        // 相同输入直接命中缓存；selector 改变自身盒子后必须重新计算。
+        const std::size_t wide_compute_before = wide.layout.compute_count;
+        const std::size_t wide_hit_before = wide.layout.cache_hit_count;
+        const bool cache_reused = wide.layout.layout(wide.columns, wide.view.span(),
+                                                     wide.constraints, column_gap);
+        check("layout cache: unchanged inputs reuse the previous column boxes",
+              cache_reused && wide.layout.compute_count == wide_compute_before &&
+                  wide.layout.cache_hit_count == wide_hit_before + 1);
+
+        scenario probe = wide;
+        const std::size_t size_index = index_of_key("size");
+        probe.columns[size_index].apply_selected_cell_box(true);
+        const std::size_t probe_compute_before = probe.layout.compute_count;
+        const bool cache_miss = probe.layout.layout(probe.columns, probe.view.span(),
+                                                    probe.constraints, column_gap);
+        check("layout cache: selector-changed column box invalidates only layout",
+              cache_miss && probe.layout.compute_count == probe_compute_before + 1);
+
+        for (const scenario &item : {wide, compact, narrow, wide_selected})
+        {
+            std::string order_text;
+            for (std::size_t pos = 0; pos < item.view.count; ++pos)
+            {
+                if (!order_text.empty())
+                    order_text += ',';
+                order_text += item.columns[item.view.columns[pos]].key;
+            }
+            std::string boxes_text;
+            for (std::size_t i = 0; i < item.layout.box_count; ++i)
+            {
+                const column_box &box = item.layout.boxes[i];
+                if (!boxes_text.empty())
+                    boxes_text += ' ';
+                boxes_text +=
+                    std::format("{}:{:.2f}@{:.2f}", item.columns[box.column].key,
+                                box.size.width, box.offset.x);
+            }
+            std::println("[table2 box layout] {}: table={:.1f}x{:.1f} columns={} "
+                         "order={} boxes={}",
+                         item.label, item.layout.size.width, item.layout.size.height,
+                         item.layout.box_count, order_text, boxes_text);
+        }
+
+        const auto validate = [&](const scenario &item) {
+            const auto label = item.label;
+            const std::size_t visible = item.view.count;
+            const auto expected_order = make_column_view(item.columns, item.compact);
+
+            check_labeled(label, "column view policy: kind first, path hidden in compact",
+                          expected_order.count == visible &&
+                              std::equal(expected_order.columns.begin(),
+                                         expected_order.columns.begin() + visible,
+                                         item.view.columns.begin()) &&
+                              visible > 0 &&
+                              item.columns[expected_order.columns[0]].key == "kind");
+
+            check_labeled(label, "table box comes from BoxConstraints and fills width",
+                          item.layout_ok && item.layout.box_count == visible &&
+                              std::fabs(item.layout.size.width - item.table_width) <
+                                  eps &&
+                              std::fabs(item.layout.size.height - box_height) < eps &&
+                              std::fabs(item.layout.cached_gap - column_gap) < eps);
+            check_labeled(label, "one box per visible column",
+                          item.layout.box_count == visible);
+
+            double fixed_sum = 0.0;
+            int total_flex = 0;
+            for (std::size_t pos = 0; pos < visible; ++pos)
+            {
+                const std::size_t ci = item.view.columns[pos];
+                if (item.columns[ci].flex > 0)
+                    total_flex += item.columns[ci].flex;
+                else
+                    fixed_sum += item.columns[ci].layout_width();
+            }
+            const double available_for_flex =
+                item.table_width - fixed_sum -
+                column_gap * static_cast<double>(visible > 0 ? visible - 1 : 0);
+
+            bool width_ok = total_flex > 0 && available_for_flex > eps;
+            bool offset_ok = true;
+            bool height_ok = true;
+            double cursor = 0.0;
+            for (std::size_t pos = 0; pos < visible; ++pos)
+            {
+                const std::size_t ci = item.view.columns[pos];
+                const column_impl &column = item.columns[ci];
+                const column_box *box = box_of(item.layout, ci);
+                if (box == nullptr)
+                {
+                    width_ok &= false;
+                    offset_ok &= false;
+                    continue;
+                }
+                const double expected_width = column.flex > 0
+                                                  ? available_for_flex *
+                                                        static_cast<double>(column.flex) /
+                                                        static_cast<double>(total_flex)
+                                                  : column.layout_width();
+                width_ok &= std::fabs(box->size.width - expected_width) < eps;
+                offset_ok &= std::fabs(box->offset.x - cursor) < eps;
+                height_ok &= std::fabs(box->offset.y) < eps &&
+                             std::fabs(box->size.height - box_height) < eps;
+                cursor += expected_width;
+                if (pos + 1 < visible)
+                    cursor += column_gap;
+            }
+            check_labeled(label, "table-specific solver resolves fixed/flex widths/gaps",
+                          width_ok && offset_ok && height_ok &&
+                              std::fabs(cursor - item.table_width) < eps);
+
+            const std::size_t path_index = index_of_key("path");
+            const bool path_box = box_of(item.layout, path_index) != nullptr;
+            if (item.compact)
+                check_labeled(label, "table column policy hides path from boxes",
+                              !path_box);
+            else
+                check_labeled(label, "table column policy exposes visible path",
+                              path_box);
+        };
+
+        validate(wide);
+        validate(compact);
+        validate(narrow);
+        validate(wide_selected);
+
+        const std::size_t name_index = index_of_key("name");
+        const std::size_t kind_index = index_of_key("kind");
+        const std::size_t id_index = index_of_key("id");
+        const std::size_t path_index = index_of_key("path");
+
+        check("hiding path redistributes flex through the table solver",
+              width_of(wide.layout, name_index) + eps <
+                      width_of(compact.layout, name_index) &&
+                  width_of(wide.layout, kind_index) + eps <
+                      width_of(compact.layout, kind_index) &&
+                  std::fabs(width_of(wide.layout, id_index) -
+                            width_of(compact.layout, id_index)) < eps);
+        check("narrow table receives its width from BoxConstraints",
+              std::fabs(narrow.layout.size.width - 520.0) < eps &&
+                  std::fabs(compact.layout.size.width - 920.0) < eps);
+        check("flex factors remain proportional inside the table solver",
+              std::fabs(width_of(wide.layout, name_index) -
+                        2.0 * width_of(wide.layout, kind_index)) < eps &&
+                  std::fabs(width_of(wide.layout, path_index) -
+                            3.0 * width_of(wide.layout, kind_index)) < eps);
+        check("selector changes only its own column box",
+              std::fabs(width_of(wide_selected.layout, size_index) -
+                        (width_of(wide.layout, size_index) + 64.0)) < eps);
+        check("selector box change propagates to siblings through the solver",
+              width_of(wide_selected.layout, name_index) + eps <
+                      width_of(wide.layout, name_index) &&
+                  width_of(wide_selected.layout, kind_index) + eps <
+                      width_of(wide.layout, kind_index) &&
+                  width_of(wide_selected.layout, path_index) + eps <
+                      width_of(wide.layout, path_index) &&
+                  std::fabs(width_of(wide_selected.layout, id_index) -
+                            width_of(wide.layout, id_index)) < eps &&
+                  std::fabs(wide_selected.layout.size.width - 920.0) < eps);
+
+        std::println("[table2 custom horizontal box experiment] {} failed", fails);
+        return fails;
+    }
+
 } // namespace table_ui
 
 int main(int argc, char **argv)
@@ -18017,7 +18462,9 @@ try
 {
     if (argc > 1 && std::string_view{argv[1]} == "--selftest")
     {
-        int failed = table_ui::selftest() + shader_instance::selftest();
+        int failed = table_ui::selftest();
+        failed += table_ui::table2_dataflow_experiment();
+        failed += shader_instance::selftest();
         return failed;
     }
 
