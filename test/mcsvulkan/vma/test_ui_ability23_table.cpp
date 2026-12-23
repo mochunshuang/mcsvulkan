@@ -16235,23 +16235,23 @@ namespace table_ui
             static constexpr std::size_t lane_count =
                 static_cast<std::size_t>(layer_lane::count);
             static constexpr table_layout_metrics layout{};
-            static constexpr table_card_theme card{};
+            static constexpr table_card_theme card_theme{};
         };
 
         // 表级运行配置，不属于列元数据。
         struct table_flow_config
         {
-            static constexpr table_update_config update{};
+            static constexpr table_update_config update_config{};
         };
 
         // 表级 backdrop 元数据：只服务表背景，不进入任何列。
         struct table_surface_meta
         {
             static constexpr table_panel_metrics metrics{};
-            static constexpr table_panel_theme theme{};
+            static constexpr table_panel_theme panel_theme{};
         };
 
-        struct table_data_context
+        struct table_layer_cache
         {
             std::vector<shape_layer> background_layers;
             std::vector<tex_layer> avatar_layers;
@@ -16297,26 +16297,26 @@ namespace table_ui
 
         struct selector_layout_state
         {
-            ui_dao::view pixels{};
-            rect_ui slot{};
+            ui_dao::view viewport{};
+            rect_ui target_rect{};
         };
         inline constexpr auto apply_shape_layout = [](void *state, void *layer) {
             auto &s = *static_cast<selector_layout_state *>(state);
             auto &l = *static_cast<shader_instance::ShapeLayers *>(layer);
-            l.mvp.model = ui_dao::model_for(s.slot, s.pixels);
-            l.geometry.px_size = {s.slot.w, s.slot.h};
+            l.mvp.model = ui_dao::model_for(s.target_rect, s.viewport);
+            l.geometry.px_size = {s.target_rect.w, s.target_rect.h};
         };
         inline constexpr auto apply_tex_layout = [](void *state, void *layer) {
             auto &s = *static_cast<selector_layout_state *>(state);
             auto &l = *static_cast<shader_instance::TexQuadLayers *>(layer);
-            l.mvp.model = ui_dao::model_for(s.slot, s.pixels);
-            l.geometry.px_size = {s.slot.w, s.slot.h};
+            l.mvp.model = ui_dao::model_for(s.target_rect, s.viewport);
+            l.geometry.px_size = {s.target_rect.w, s.target_rect.h};
         };
         inline constexpr auto apply_path_layout = [](void *state, void *layer) {
             auto &s = *static_cast<selector_layout_state *>(state);
             auto &l = *static_cast<shader_instance::PathStrokeLayers *>(layer);
-            l.mvp.model = ui_dao::model_for(s.slot, s.pixels);
-            l.geometry.px_size = {s.slot.w, s.slot.h};
+            l.mvp.model = ui_dao::model_for(s.target_rect, s.viewport);
+            l.geometry.px_size = {s.target_rect.w, s.target_rect.h};
         };
 
         inline constexpr auto apply_shape_hit = [](void *data, void *layer) {
@@ -16359,10 +16359,10 @@ namespace table_ui
 
         template <class BuildData, class SelectorEngine>
         inline void apply_layout(BuildData &build, SelectorEngine &selector,
-                                 layer_lane lane, const rect_ui &slot,
+                                 layer_lane lane, const rect_ui &target_rect,
                                  void *layer) noexcept
         {
-            build.layout_state->slot = slot;
+            build.layout_state->target_rect = target_rect;
             selector.apply(BuildData::layout_slot, lane, layer);
         }
 
@@ -16374,17 +16374,17 @@ namespace table_ui
             selector.apply(BuildData::hit_slot, lane, layer);
         }
 
-        template <class SelectorEngine, class LayoutSlot>
+        template <class SelectorEngine, class SelectorSlot>
         struct text_build_context_type
         {
-            ui_dao::view view{};
+            ui_dao::view viewport{};
             SelectorEngine *selector{};
             selector_layout_state *layout_state{};
             selector_hit_state *hit_state{};
             std::uint32_t object_id{};
-            std::uint32_t column{};
-            LayoutSlot layout_slot{};
-            LayoutSlot hit_slot{};
+            std::uint32_t column_index{};
+            SelectorSlot layout_slot{};
+            SelectorSlot hit_slot{};
         };
 
         inline float measure_text(std::string_view text, float px)
@@ -16406,12 +16406,12 @@ namespace table_ui
             return total;
         }
 
-        template <class SelectorEngine, class LayoutSlot>
-        inline void append_text(text_build_context_type<SelectorEngine, LayoutSlot> &ctx,
-                                std::vector<tex_layer> &out, std::string_view text,
-                                float x0, float baseline, float px,
-                                const glm::vec4 &color, std::size_t visible_row,
-                                std::uint32_t element)
+        template <class SelectorEngine, class SelectorSlot>
+        inline void append_text(
+            text_build_context_type<SelectorEngine, SelectorSlot> &ctx,
+            std::vector<tex_layer> &out, std::string_view text, float x0, float baseline,
+            float px, const glm::vec4 &color, std::size_t visible_row,
+            std::uint32_t element)
         {
             const auto &glyphs = uiAsciiGlyphs();
             float pen = x0;
@@ -16438,14 +16438,14 @@ namespace table_ui
                     uv.offset = {g.uv.x, g.uv.y};
                     const rect_ui glyph_rect{left, top, right - left, bottom - top};
                     const auto quad = ui_dao::glyph_quad(
-                        glyph_rect, ctx.view, g.tex, g.samp, g.shaderFont, g.pxRange,
+                        glyph_rect, ctx.viewport, g.tex, g.samp, g.shaderFont, g.pxRange,
                         color, uv, shader_data::hover_none);
                     auto layer = shader_instance::split(quad);
-                    ctx.layout_state->slot = glyph_rect;
+                    ctx.layout_state->target_rect = glyph_rect;
                     ctx.selector->apply(ctx.layout_slot, layer_lane::text, &layer);
                     ctx.hit_state->hover = table_protocol::make_hover(
-                        element, static_cast<std::uint32_t>(visible_row), ctx.column,
-                        ctx.object_id);
+                        element, static_cast<std::uint32_t>(visible_row),
+                        ctx.column_index, ctx.object_id);
                     ctx.selector->apply(ctx.hit_slot, layer_lane::text, &layer);
                     out.emplace_back(std::move(layer));
                 }
@@ -16465,10 +16465,10 @@ namespace table_ui
             ui_new::Widget *owner{};
             std::uint32_t object_id{};
             command::record_builder *cmd_builder{};
-            ui_dao::view pixels{};
+            ui_dao::view viewport{};
             std::uint32_t column_index{};
-            float column_x{};
-            float column_y{};
+            float column_origin_x{};
+            float column_origin_y{};
         };
 
         inline column_render_env make_render_env(ui_new::ScreenWidget *screen,
@@ -16481,7 +16481,7 @@ namespace table_ui
             env.owner = owner;
             env.object_id = object_id;
             env.cmd_builder = cmd_builder;
-            env.pixels = ui_dao::view{static_cast<float>(sw), static_cast<float>(sh)};
+            env.viewport = ui_dao::view{static_cast<float>(sw), static_cast<float>(sh)};
             return env;
         }
 
@@ -16489,10 +16489,11 @@ namespace table_ui
         {
             const auto &layout = table_meta::layout;
             env.column_index = index;
-            env.column_x =
+            env.column_origin_x =
                 static_cast<float>(env.owner->offset.x) + layout.margin_x +
                 static_cast<float>(index) * (layout.card_width + layout.column_gap);
-            env.column_y = static_cast<float>(env.owner->offset.y) + layout.margin_y;
+            env.column_origin_y =
+                static_cast<float>(env.owner->offset.y) + layout.margin_y;
         }
 
         inline shader_data::hover_data make_cell_hover(const column_render_env &env,
@@ -16508,7 +16509,7 @@ namespace table_ui
         inline void render_backdrop(column_render_env &env)
         {
             const auto &metrics = table_surface_meta::metrics;
-            const auto &theme = table_surface_meta::theme;
+            const auto &theme = table_surface_meta::panel_theme;
 
             shape_layer layer{};
             layer.geometry.radii_px = glm::vec4{metrics.radius};
@@ -16519,11 +16520,11 @@ namespace table_ui
                 color = theme.fill;
             layer.style.border_color = theme.border;
 
-            selector_layout_state layout_state{env.pixels};
-            layout_state.slot = {static_cast<float>(env.owner->offset.x),
-                                 static_cast<float>(env.owner->offset.y),
-                                 static_cast<float>(env.owner->size.width),
-                                 static_cast<float>(env.owner->size.height)};
+            selector_layout_state layout_state{env.viewport};
+            layout_state.target_rect = {static_cast<float>(env.owner->offset.x),
+                                        static_cast<float>(env.owner->offset.y),
+                                        static_cast<float>(env.owner->size.width),
+                                        static_cast<float>(env.owner->size.height)};
             apply_shape_layout(&layout_state, &layer);
             layer.hit.hover = table_protocol::make_hover(hover_no_index, hover_no_index,
                                                          hover_no_index, env.object_id);
@@ -16684,9 +16685,10 @@ namespace table_ui
                         l.effect.shadow_offset_px = {0.0F, layout.card_shadow_offset_y};
                         l.effect.blur_px = layout.card_shadow_blur;
                         l.effect.spread = layout.card_shadow_spread;
-                        const glm::vec4 base = d.selected  ? table_meta::card.selected
-                                               : d.hovered ? table_meta::card.hovered
-                                                           : table_meta::card.base;
+                        const glm::vec4 base =
+                            d.selected  ? table_meta::card_theme.selected
+                            : d.hovered ? table_meta::card_theme.hovered
+                                        : table_meta::card_theme.base;
                         l.style.colors[0] =
                             base + glm::vec4{0.035F, 0.045F, 0.060F, 0.0F};
                         l.style.colors[1] =
@@ -16694,7 +16696,7 @@ namespace table_ui
                         l.style.colors[2] =
                             base - glm::vec4{0.015F, 0.018F, 0.020F, 0.0F};
                         l.style.colors[3] = base;
-                        l.style.shadow_color = table_meta::card.shadow;
+                        l.style.shadow_color = table_meta::card_theme.shadow;
                         break;
                     }
                     case process_element::selected_indicator: {
@@ -16824,21 +16826,21 @@ namespace table_ui
                     l.style.color_b = l.style.color;
                     l.effect.aa_width = 1.0F;
                 };
-                static constexpr auto build_spans = [](const column_render_env &env,
-                                                       table_data_context &cache,
-                                                       process_backend::views_type
-                                                           &rows_view,
-                                                       selector_engine &selector,
-                                                       const process_theme &theme,
-                                                       process_build_data &build) {
+                static constexpr auto build_layers = [](const column_render_env &env,
+                                                        table_layer_cache &cache,
+                                                        process_backend::views_type
+                                                            &rows_view,
+                                                        selector_engine &selector,
+                                                        const process_theme &theme,
+                                                        process_build_data &build) {
                     auto &process_shape_ctx = *build.shape;
                     auto &process_tex_ctx = *build.tex;
                     auto &process_path_ctx = *build.path;
                     auto &process_border_selected = *build.selected_border;
                     const auto &layout = table_meta::layout;
-                    const auto &view = env.pixels;
-                    const float origin_x = env.column_x;
-                    const float origin_y = env.column_y;
+                    const auto &viewport = env.viewport;
+                    const float origin_x = env.column_origin_x;
+                    const float origin_y = env.column_origin_y;
                     const float card_w = layout.card_width;
                     const float row_h = layout.row_height;
 
@@ -16857,7 +16859,7 @@ namespace table_ui
                     path_layers.reserve(5);
 
                     text_build_context text_ctx{
-                        env.pixels,
+                        env.viewport,
                         &selector,
                         build.layout_state,
                         build.hit_state,
@@ -17222,7 +17224,7 @@ namespace table_ui
                 selector_color_state border_hover{selector_css.card_border_hover};
                 selector_accent_border_state border_selected{
                     selector_css.selected_border_alpha};
-                selector_layout_state layout_state{env.pixels};
+                selector_layout_state layout_state{env.viewport};
 
                 selector_engine selector;
                 selector.set(selector_slot::all_background, layer_lane::background,
@@ -17247,9 +17249,9 @@ namespace table_ui
                     &shape_ctx,    &tex_ctx,   &path_ctx,
                 };
 
-                table_data_context table_data{};
-                auto spans = build_spans(env, table_data, process_view(), selector,
-                                         process_colors, build);
+                table_layer_cache layer_cache{};
+                auto spans = build_layers(env, layer_cache, process_view(), selector,
+                                          process_colors, build);
                 plan(*env.cmd_builder, spans);
             }
         } // namespace process_column
@@ -17392,8 +17394,9 @@ namespace table_ui
                         l.effect.shadow_offset_px = {0.0F, layout.card_shadow_offset_y};
                         l.effect.blur_px = layout.card_shadow_blur;
                         l.effect.spread = layout.card_shadow_spread;
-                        const glm::vec4 base = d.selected ? table_meta::card.selected
-                                                          : table_meta::card.base;
+                        const glm::vec4 base = d.selected
+                                                   ? table_meta::card_theme.selected
+                                                   : table_meta::card_theme.base;
                         l.style.gradient = {0.0F, 0.0F, 0.0F, 0.0F};
                         l.style.colors[0] =
                             base + glm::vec4{0.035F, 0.045F, 0.060F, 0.0F};
@@ -17402,7 +17405,7 @@ namespace table_ui
                         l.style.colors[2] =
                             base - glm::vec4{0.015F, 0.018F, 0.020F, 0.0F};
                         l.style.colors[3] = base;
-                        l.style.shadow_color = table_meta::card.shadow;
+                        l.style.shadow_color = table_meta::card_theme.shadow;
                         break;
                     }
                     case resource_element::icon_ring: {
@@ -17493,21 +17496,21 @@ namespace table_ui
                     l.style.color_b = l.style.color;
                     l.effect.aa_width = 1.0F;
                 };
-                static constexpr auto build_spans = [](const column_render_env &env,
-                                                       table_data_context &cache,
-                                                       resource_backend::views_type
-                                                           &rows_view,
-                                                       selector_engine &selector,
-                                                       const resource_theme &theme,
-                                                       resource_build_data &build) {
+                static constexpr auto build_layers = [](const column_render_env &env,
+                                                        table_layer_cache &cache,
+                                                        resource_backend::views_type
+                                                            &rows_view,
+                                                        selector_engine &selector,
+                                                        const resource_theme &theme,
+                                                        resource_build_data &build) {
                     auto &resource_shape_ctx = *build.shape;
                     auto &resource_tex_ctx = *build.tex;
                     auto &resource_path_ctx = *build.path;
                     auto &resource_border_selected = *build.selected_border;
                     const auto &layout = table_meta::layout;
-                    const auto &view = env.pixels;
-                    const float origin_x = env.column_x;
-                    const float origin_y = env.column_y;
+                    const auto &viewport = env.viewport;
+                    const float origin_x = env.column_origin_x;
+                    const float origin_y = env.column_origin_y;
                     const float card_w = layout.card_width;
                     const float row_h = layout.row_height;
 
@@ -17527,7 +17530,7 @@ namespace table_ui
                     path_layers.reserve(5);
 
                     text_build_context text_ctx{
-                        env.pixels,
+                        env.viewport,
                         &selector,
                         build.layout_state,
                         build.hit_state,
@@ -17813,7 +17816,7 @@ namespace table_ui
                 selector_color_state border_base{selector_css.card_border};
                 selector_accent_border_state border_selected{
                     selector_css.selected_border_alpha};
-                selector_layout_state layout_state{env.pixels};
+                selector_layout_state layout_state{env.viewport};
 
                 selector_engine selector;
                 selector.set(selector_slot::all_background, layer_lane::background,
@@ -17834,16 +17837,16 @@ namespace table_ui
                     &shape_ctx,    &tex_ctx,   &path_ctx,
                 };
 
-                table_data_context table_data{};
-                auto spans = build_spans(env, table_data, resource_view(), selector,
-                                         resource_colors, build);
+                table_layer_cache layer_cache{};
+                auto spans = build_layers(env, layer_cache, resource_view(), selector,
+                                          resource_colors, build);
                 plan(*env.cmd_builder, spans);
             }
         } // namespace resource_column
 
         // 列顺序只由这个 tuple 决定；各列的 selector slot 编号在列内私有。
         using column_types = std::tuple<process_column::impl, resource_column::impl>;
-        inline constexpr column_types columns{};
+        inline constexpr column_types column_order{};
 
         template <class Column>
         concept ColumnImpl = requires(column_render_env &env) {
@@ -17899,13 +17902,14 @@ namespace table_ui
         {
             static auto last_view_update = std::chrono::steady_clock::now();
             const auto now = std::chrono::steady_clock::now();
-            if (now - last_view_update >= table_flow_config::update.view_refresh_interval)
+            if (now - last_view_update >=
+                table_flow_config::update_config.view_refresh_interval)
             {
-                refresh_columns(env, columns);
+                refresh_columns(env, column_order);
                 last_view_update = now;
             }
             render_backdrop(env);
-            render_columns(env, columns);
+            render_columns(env, column_order);
         }
     } // namespace table2
 
