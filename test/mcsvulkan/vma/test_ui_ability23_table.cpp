@@ -16171,7 +16171,8 @@ namespace table_ui
         }
     };
     // 表级共享：5-lane 协议、所有列共用的 selector/text/坐标机制和 table flow。
-    // 列私有元数据收在各自 impl 的 private 区；列顺序只由下面的 tuple 决定。
+    // 列私有元数据收在各自 impl 的 private 区；table2 的列顺序、可见性和
+    // 布局因子由 table 层持有。
     namespace table2
     {
         using shape_layer = shader_instance::ShapeLayers;
@@ -16195,12 +16196,114 @@ namespace table_ui
             glm::vec4 shadow{0.0F, 0.0F, 0.0F, 0.38F};
         };
 
+        // 列的水平布局因子：fixed 宽度或 flex 权重。由 table 持有并在
+        // table_layout 之前解析成最终 factor。列容量由 make_table2 通过
+        // 模板参数下传给 table2，不在内部写死全局最大值。
+
+        struct column_layout_factor
+        {
+            float width{};
+            float flex{};
+
+            static constexpr column_layout_factor fixed(float value) noexcept
+            {
+                return {value > 0.0F ? value : 0.0F, 0.0F};
+            }
+            static constexpr column_layout_factor flexible(float weight) noexcept
+            {
+                return {0.0F, weight > 0.0F ? weight : 0.0F};
+            }
+            [[nodiscard]] constexpr bool is_flexible() const noexcept
+            {
+                return flex > 0.0F;
+            }
+        };
+
+        // 列的布局 selector 策略：base 是默认因子，selected 在列内存在选中
+        // 行时覆盖 base。生产策略保持两者同为 fixed 448，只建立真实通路；
+        // 是否启用宽度变化或 flex 是对策略数据的修改，不改变布局架构。
+        struct column_layout_policy
+        {
+            column_layout_factor base{};
+            column_layout_factor selected{};
+        };
+
+        struct column_layout_selector_state
+        {
+            column_layout_factor factor{};
+        };
+
+        inline constexpr auto apply_layout_factor_selector = [](void *state,
+                                                                void *layer) {
+            const auto &s = *static_cast<column_layout_selector_state *>(state);
+            auto &factor = *static_cast<column_layout_factor *>(layer);
+            factor = s.factor;
+        };
+
+        enum class column_layout_selector_slot : std::size_t
+        {
+            base = 0,
+            selected,
+            count
+        };
+
+        using column_layout_selector_engine = selector_engine_template<2, 1>;
+
+        // 列内布局 selector：先应用 base，再按列内状态应用 selected。该结果
+        // 在 table layout 之前由 table 读取并写入 table 持有的 factor。
+        inline column_layout_factor resolve_column_layout_factor(
+            const column_layout_policy &policy, bool any_selected) noexcept
+        {
+            column_layout_selector_state base{policy.base};
+            column_layout_selector_state selected{policy.selected};
+            column_layout_selector_engine selector;
+            selector.set(column_layout_selector_slot::base, 0, &base,
+                         apply_layout_factor_selector);
+            selector.set(column_layout_selector_slot::selected, 0, &selected,
+                         apply_layout_factor_selector);
+
+            column_layout_factor factor{};
+            selector.apply(column_layout_selector_slot::base, 0, &factor);
+            if (any_selected)
+                selector.apply(column_layout_selector_slot::selected, 0, &factor);
+            return factor;
+        }
+
+        struct column_box
+        {
+            std::size_t column{};
+            rect_ui rect{};
+        };
+
+        // table 每个布局阶段只生成一次；生成后只允许以 const 读取。
+        template <std::size_t MaxColumns>
+        struct table_layout
+        {
+            rect_ui box{};
+            std::array<column_box, MaxColumns> boxes{};
+            std::size_t count{};
+        };
+
+        struct table_column_spec
+        {
+            std::size_t column{};
+            column_layout_factor factor{};
+            bool visible{true};
+        };
+
+        // table 层直接管理列顺序、可见性和布局因子。
+        template <std::size_t MaxColumns>
+        struct table_column_view
+        {
+            std::array<table_column_spec, MaxColumns> columns{};
+            std::size_t count{};
+        };
+
         struct table_layout_metrics
         {
             float margin_x = 16.0F;
             float margin_y = 16.0F;
             float column_gap = 20.0F;
-            float card_width = 448.0F;
             float row_height = 96.0F;
             float cell_gap = 10.0F;
             float card_radius = 16.0F;
@@ -16210,6 +16313,71 @@ namespace table_ui
             float card_shadow_blur = 12.0F;
             float card_shadow_spread = 0.97F;
         };
+
+        // 唯一的列盒生产者：输入 table 盒、table 持有的列视图和 margin/gap，
+        // 输出有序 column boxes。隐藏列不占盒也不占 gap；flex 按权重分配
+        // 剩余宽度。列自身不参与列盒计算。
+        template <std::size_t MaxColumns>
+        inline table_layout<MaxColumns> layout_table_columns(
+            const rect_ui &table_box, const table_column_view<MaxColumns> &view,
+            const table_layout_metrics &metrics) noexcept
+        {
+            table_layout<MaxColumns> layout{};
+            if (view.count > MaxColumns)
+                return layout;
+            layout.box = table_box;
+
+            float fixed_width = 0.0F;
+            float flex_weight = 0.0F;
+            std::size_t visible_count = 0;
+            for (std::size_t i = 0; i < view.count; ++i)
+            {
+                const table_column_spec &spec = view.columns[i];
+                if (!spec.visible)
+                    continue;
+                ++visible_count;
+                if (spec.factor.is_flexible())
+                    flex_weight += spec.factor.flex;
+                else
+                    fixed_width += spec.factor.width;
+            }
+
+            const float inner_width =
+                std::max(0.0F, table_box.w - 2.0F * metrics.margin_x);
+            const float inner_height =
+                std::max(0.0F, table_box.h - 2.0F * metrics.margin_y);
+            const float gap_total =
+                metrics.column_gap *
+                static_cast<float>(visible_count > 0 ? visible_count - 1 : 0);
+            const float flex_space =
+                std::max(0.0F, inner_width - fixed_width - gap_total);
+
+            float cursor = 0.0F;
+            float flex_remaining = flex_weight;
+            float flex_space_remaining = flex_space;
+            for (std::size_t i = 0; i < view.count; ++i)
+            {
+                const table_column_spec &spec = view.columns[i];
+                if (!spec.visible)
+                    continue;
+                float width = spec.factor.width;
+                if (spec.factor.is_flexible() && flex_remaining > 0.0F)
+                {
+                    width = flex_space_remaining * spec.factor.flex / flex_remaining;
+                    flex_space_remaining -= width;
+                    flex_remaining -= spec.factor.flex;
+                }
+                column_box &box = layout.boxes[layout.count];
+                box.column = spec.column;
+                box.rect = {table_box.x + metrics.margin_x + cursor,
+                            table_box.y + metrics.margin_y, width, inner_height};
+                ++layout.count;
+                cursor += width;
+                if (layout.count < visible_count)
+                    cursor += metrics.column_gap;
+            }
+            return layout;
+        }
 
         struct table_panel_metrics
         {
@@ -16466,9 +16634,15 @@ namespace table_ui
             std::uint32_t object_id{};
             command::record_builder *cmd_builder{};
             ui_dao::view viewport{};
+            rect_ui table_box{};
             std::uint32_t column_index{};
-            float column_origin_x{};
-            float column_origin_y{};
+            // 列的 origin、宽高和裁剪范围全部来自 table 生成的 box；列只读。
+            rect_ui column_box{};
+
+            [[nodiscard]] constexpr rect_ui clip_rect() const noexcept
+            {
+                return column_box;
+            }
         };
 
         inline column_render_env make_render_env(ui_new::ScreenWidget *screen,
@@ -16482,18 +16656,11 @@ namespace table_ui
             env.object_id = object_id;
             env.cmd_builder = cmd_builder;
             env.viewport = ui_dao::view{static_cast<float>(sw), static_cast<float>(sh)};
+            env.table_box = {static_cast<float>(owner->offset.x),
+                             static_cast<float>(owner->offset.y),
+                             static_cast<float>(owner->size.width),
+                             static_cast<float>(owner->size.height)};
             return env;
-        }
-
-        inline void position_column(column_render_env &env, std::uint32_t index) noexcept
-        {
-            const auto &layout = table_meta::layout;
-            env.column_index = index;
-            env.column_origin_x =
-                static_cast<float>(env.owner->offset.x) + layout.margin_x +
-                static_cast<float>(index) * (layout.card_width + layout.column_gap);
-            env.column_origin_y =
-                static_cast<float>(env.owner->offset.y) + layout.margin_y;
         }
 
         inline shader_data::hover_data make_cell_hover(const column_render_env &env,
@@ -16543,9 +16710,22 @@ namespace table_ui
             struct impl
             {
               public:
-                // 表流程只使用这两个入口；列内元数据全部在 private 区。
+                // 表流程只使用 refresh/render 和 layout factor；
+                // 列内 selector/layer/plan 元数据全部在 private 区。
                 static void refresh(column_render_env &env);
                 static void render(column_render_env &env);
+                static constexpr column_layout_policy default_layout_policy() noexcept
+                {
+                    return {column_layout_factor::fixed(448.0F),
+                            column_layout_factor::fixed(448.0F)};
+                }
+                static constexpr column_layout_factor default_layout_factor() noexcept
+                {
+                    return default_layout_policy().base;
+                }
+                static column_layout_factor resolve_layout_factor() noexcept;
+                static column_layout_factor resolve_layout_factor(
+                    const column_layout_policy &policy) noexcept;
 
               private:
                 struct process_backend
@@ -16839,9 +17019,10 @@ namespace table_ui
                     auto &process_border_selected = *build.selected_border;
                     const auto &layout = table_meta::layout;
                     const auto &viewport = env.viewport;
-                    const float origin_x = env.column_origin_x;
-                    const float origin_y = env.column_origin_y;
-                    const float card_w = layout.card_width;
+                    const rect_ui &column_box = env.column_box;
+                    const float origin_x = column_box.x;
+                    const float origin_y = column_box.y;
+                    const float card_w = column_box.w;
                     const float row_h = layout.row_height;
 
                     const auto &title_color = theme.title;
@@ -17212,6 +17393,25 @@ namespace table_ui
                 run_views(view, by_usage);
             }
 
+            inline column_layout_factor impl::resolve_layout_factor() noexcept
+            {
+                return resolve_layout_factor(default_layout_policy());
+            }
+
+            inline column_layout_factor impl::resolve_layout_factor(
+                const column_layout_policy &policy) noexcept
+            {
+                auto &view = process_view();
+                bool any_selected = false;
+                for (std::size_t i = 0; i < view.size(); ++i)
+                    if (view[i].selected != 0)
+                    {
+                        any_selected = true;
+                        break;
+                    }
+                return resolve_column_layout_factor(policy, any_selected);
+            }
+
             inline void impl::render(column_render_env &env)
             {
                 process_shape_data shape_ctx{};
@@ -17262,9 +17462,22 @@ namespace table_ui
             struct impl
             {
               public:
-                // 表流程只使用这两个入口；列内元数据全部在 private 区。
+                // 表流程只使用 refresh/render 和 layout factor；
+                // 列内 selector/layer/plan 元数据全部在 private 区。
                 static void refresh(column_render_env &env);
                 static void render(column_render_env &env);
+                static constexpr column_layout_policy default_layout_policy() noexcept
+                {
+                    return {column_layout_factor::fixed(448.0F),
+                            column_layout_factor::fixed(448.0F)};
+                }
+                static constexpr column_layout_factor default_layout_factor() noexcept
+                {
+                    return default_layout_policy().base;
+                }
+                static column_layout_factor resolve_layout_factor() noexcept;
+                static column_layout_factor resolve_layout_factor(
+                    const column_layout_policy &policy) noexcept;
 
               private:
                 struct resource_backend
@@ -17509,9 +17722,10 @@ namespace table_ui
                     auto &resource_border_selected = *build.selected_border;
                     const auto &layout = table_meta::layout;
                     const auto &viewport = env.viewport;
-                    const float origin_x = env.column_origin_x;
-                    const float origin_y = env.column_origin_y;
-                    const float card_w = layout.card_width;
+                    const rect_ui &column_box = env.column_box;
+                    const float origin_x = column_box.x;
+                    const float origin_y = column_box.y;
+                    const float card_w = column_box.w;
                     const float row_h = layout.row_height;
 
                     const auto &label_color = theme.label;
@@ -17805,6 +18019,25 @@ namespace table_ui
                 run_views(view, by_value);
             }
 
+            inline column_layout_factor impl::resolve_layout_factor() noexcept
+            {
+                return resolve_layout_factor(default_layout_policy());
+            }
+
+            inline column_layout_factor impl::resolve_layout_factor(
+                const column_layout_policy &policy) noexcept
+            {
+                auto &view = resource_view();
+                bool any_selected = false;
+                for (std::size_t i = 0; i < view.size(); ++i)
+                    if (view[i].selected != 0)
+                    {
+                        any_selected = true;
+                        break;
+                    }
+                return resolve_column_layout_factor(policy, any_selected);
+            }
+
             inline void impl::render(column_render_env &env)
             {
                 resource_shape_data shape_ctx{};
@@ -17844,77 +18077,392 @@ namespace table_ui
             }
         } // namespace resource_column
 
-        // 列顺序只由这个 tuple 决定；各列的 selector slot 编号在列内私有。
-        using column_types = std::tuple<process_column::impl, resource_column::impl>;
-        inline constexpr column_types column_order{};
+        // 具体列类型与 table_columns 由外层 make_table2 决定并作为模板参数下传；
+        // 列内部只暴露 refresh/render 和 layout factor。
 
         template <class Column>
         concept ColumnImpl = requires(column_render_env &env) {
             { Column::refresh(env) } -> std::same_as<void>;
             { Column::render(env) } -> std::same_as<void>;
+            { Column::default_layout_factor() } -> std::same_as<column_layout_factor>;
+            { Column::resolve_layout_factor() } -> std::same_as<column_layout_factor>;
         };
 
-        template <std::size_t Index, class Column>
-        inline void refresh_column_at(column_render_env &env)
+        template <class Column>
+        inline void refresh_column_handle(column_render_env &env)
         {
-            position_column(env, static_cast<std::uint32_t>(Index));
             Column::refresh(env);
         }
 
-        template <std::size_t Index, class Column>
-        inline void render_column_at(column_render_env &env)
+        template <class Column>
+        inline void render_column_handle(column_render_env &env)
         {
-            position_column(env, static_cast<std::uint32_t>(Index));
             Column::render(env);
         }
 
-        template <class... Columns, std::size_t... I>
-        inline void refresh_columns_at(column_render_env &env, std::tuple<Columns...>,
-                                       std::index_sequence<I...>)
+        struct table_column_handle
         {
-            (refresh_column_at<I, Columns>(env), ...);
+            void (*refresh)(column_render_env &){};
+            void (*render)(column_render_env &){};
+            column_layout_factor (*resolve_layout_factor)(){};
+        };
+
+        template <std::size_t MaxColumns>
+        struct table_column_model
+        {
+            table_column_view<MaxColumns> view{};
+            std::array<table_column_handle, MaxColumns> handles{};
+            std::size_t handle_count{};
+        };
+
+        template <std::size_t MaxColumns, class... Columns, std::size_t... I>
+        inline constexpr table_column_model<MaxColumns> make_table_column_model(
+            std::tuple<Columns...>, std::index_sequence<I...>)
+        {
+            static_assert((ColumnImpl<Columns> && ...));
+            static_assert(sizeof...(Columns) <= MaxColumns);
+            table_column_model<MaxColumns> model{};
+            model.view.count = sizeof...(Columns);
+            model.handle_count = sizeof...(Columns);
+            ((model.view.columns[I] =
+                  table_column_spec{I, Columns::default_layout_factor(), true},
+              model.handles[I] = table_column_handle{&refresh_column_handle<Columns>,
+                                                     &render_column_handle<Columns>,
+                                                     &Columns::resolve_layout_factor}),
+             ...);
+            return model;
         }
 
-        template <class... Columns, std::size_t... I>
-        inline void render_columns_at(column_render_env &env, std::tuple<Columns...>,
-                                      std::index_sequence<I...>)
+        template <std::size_t MaxColumns, class... Columns>
+        inline constexpr table_column_model<MaxColumns> make_table_columns(
+            std::tuple<Columns...>)
         {
-            (render_column_at<I, Columns>(env), ...);
+            return make_table_column_model<MaxColumns>(
+                std::tuple<Columns...>{}, std::index_sequence_for<Columns...>{});
         }
 
-        // 编译期遍历 tuple；refresh 与 render 是两遍，所有列走同一接口。
-        template <class... Columns>
-            requires(ColumnImpl<Columns> && ...)
-        inline void refresh_columns(column_render_env &env, std::tuple<Columns...> tuple)
+        // 布局因子阶段：在 table layout 之前向每个列 handle 取当前布局因子，
+        // 写入 table 持有的列视图。列内布局 selector 的结果在这里进入 factor；
+        // render 阶段的样式 selector 不参与列盒。
+        template <std::size_t MaxColumns>
+        inline table_column_view<MaxColumns> resolve_layout_factors(
+            const table_column_model<MaxColumns> &model) noexcept
         {
-            refresh_columns_at(env, tuple, std::index_sequence_for<Columns...>{});
+            table_column_view<MaxColumns> view = model.view;
+            for (std::size_t i = 0; i < view.count; ++i)
+            {
+                table_column_spec &spec = view.columns[i];
+                if (spec.column >= model.handle_count)
+                    continue;
+                const auto resolve = model.handles[spec.column].resolve_layout_factor;
+                if (resolve != nullptr)
+                    spec.factor = resolve();
+            }
+            return view;
         }
 
-        template <class... Columns>
-            requires(ColumnImpl<Columns> && ...)
-        inline void render_columns(column_render_env &env, std::tuple<Columns...> tuple)
+        template <std::size_t MaxColumns>
+        inline const column_box *find_column_box(const table_layout<MaxColumns> &layout,
+                                                 std::size_t column) noexcept
         {
-            render_columns_at(env, tuple, std::index_sequence_for<Columns...>{});
+            for (std::size_t i = 0; i < layout.count; ++i)
+                if (layout.boxes[i].column == column)
+                    return &layout.boxes[i];
+            return nullptr;
         }
 
-        // 表入口：定时刷新 -> 表背板 -> 列 tuple。
+        template <std::size_t MaxColumns>
+        inline void assign_column_box(column_render_env &env,
+                                      const table_layout<MaxColumns> &layout,
+                                      std::size_t column)
+        {
+            env.column_index = static_cast<std::uint32_t>(column);
+            const column_box *box = find_column_box(layout, column);
+            env.column_box = box != nullptr ? box->rect : rect_ui{};
+        }
+
+        template <std::size_t MaxColumns>
+        inline void refresh_columns(const table_column_model<MaxColumns> &model,
+                                    const table_column_view<MaxColumns> &view,
+                                    column_render_env &env)
+        {
+            for (std::size_t i = 0; i < view.count; ++i)
+            {
+                const table_column_spec &spec = view.columns[i];
+                if (!spec.visible || spec.column >= model.handle_count)
+                    continue;
+                // refresh 是状态阶段，发生在 layout 之前；此时不消费列盒。
+                env.column_index = static_cast<std::uint32_t>(spec.column);
+                env.column_box = {};
+                if (model.handles[spec.column].refresh != nullptr)
+                    model.handles[spec.column].refresh(env);
+            }
+        }
+
+        template <std::size_t MaxColumns>
+        inline void render_columns(const table_column_model<MaxColumns> &model,
+                                   const table_column_view<MaxColumns> &view,
+                                   const table_layout<MaxColumns> &layout,
+                                   column_render_env &env)
+        {
+            for (std::size_t i = 0; i < view.count; ++i)
+            {
+                const table_column_spec &spec = view.columns[i];
+                if (!spec.visible || spec.column >= model.handle_count)
+                    continue;
+                assign_column_box(env, layout, spec.column);
+                if (model.handles[spec.column].render != nullptr)
+                    model.handles[spec.column].render(env);
+            }
+        }
+
+        // 表入口：refresh/state -> 布局因子 -> 唯一 table_layout -> 表背板 -> 列。
+        template <class ColumnTypes, auto TableColumns>
         inline void render_table(column_render_env &env)
         {
+            static_assert(std::tuple_size_v<ColumnTypes> == TableColumns.handle_count);
             static auto last_view_update = std::chrono::steady_clock::now();
             const auto now = std::chrono::steady_clock::now();
             if (now - last_view_update >=
                 table_flow_config::update_config.view_refresh_interval)
             {
-                refresh_columns(env, column_order);
+                refresh_columns(TableColumns, TableColumns.view, env);
                 last_view_update = now;
             }
+
+            const auto view = resolve_layout_factors(TableColumns);
+            const auto layout =
+                layout_table_columns(env.table_box, view, table_meta::layout);
+
             render_backdrop(env);
-            render_columns(env, column_order);
+            render_columns(TableColumns, view, layout, env);
+        }
+
+        // selftest 用列：证明 table 布局因子阶段确实通过 handle 读取列内 selector。
+        struct layout_probe_column
+        {
+            static void refresh(column_render_env &) {}
+            static void render(column_render_env &) {}
+            static constexpr column_layout_factor default_layout_factor() noexcept
+            {
+                return column_layout_factor::fixed(100.0F);
+            }
+            static column_layout_factor resolve_layout_factor() noexcept
+            {
+                return column_layout_factor::flexible(2.0F);
+            }
+        };
+
+        inline int selftest()
+        {
+            int fails = 0;
+            const auto check = [&](std::string_view what, bool ok) {
+                std::println("  {} [table2 layout] {}", ok ? "PASS" : "FAIL", what);
+                if (!ok)
+                    ++fails;
+            };
+            constexpr float eps = 0.01F;
+            const auto nearly = [&](float a, float b) {
+                return std::fabs(a - b) <= eps;
+            };
+            const auto box_of = [](const auto &layout,
+                                   std::size_t column) -> const column_box * {
+                for (std::size_t i = 0; i < layout.count; ++i)
+                    if (layout.boxes[i].column == column)
+                        return &layout.boxes[i];
+                return nullptr;
+            };
+
+            using selftest_column_types =
+                std::tuple<process_column::impl, resource_column::impl>;
+            constexpr std::size_t max_columns = std::tuple_size_v<selftest_column_types>;
+            constexpr auto table_columns =
+                make_table_columns<max_columns>(selftest_column_types{});
+            const auto &default_view = table_columns.view;
+            const auto &metrics = table_meta::layout;
+            const rect_ui table_box{10.0F, 20.0F, 1000.0F, 600.0F};
+            const auto base = layout_table_columns(table_box, default_view, metrics);
+            const column_box *process = box_of(base, 0);
+            const column_box *resource = box_of(base, 1);
+
+            check("default view: two visible fixed 448 columns",
+                  default_view.count == 2 && default_view.columns[0].visible &&
+                      default_view.columns[1].visible &&
+                      !default_view.columns[0].factor.is_flexible() &&
+                      !default_view.columns[1].factor.is_flexible() &&
+                      nearly(default_view.columns[0].factor.width, 448.0F) &&
+                      nearly(default_view.columns[1].factor.width, 448.0F));
+            check("default layout: fixed widths exact, margin/gap correct",
+                  base.count == 2 && nearly(base.box.w, table_box.w) &&
+                      nearly(base.box.h, table_box.h) && process != nullptr &&
+                      resource != nullptr &&
+                      nearly(process->rect.x, table_box.x + metrics.margin_x) &&
+                      nearly(process->rect.y, table_box.y + metrics.margin_y) &&
+                      nearly(process->rect.w, 448.0F) &&
+                      nearly(process->rect.h, table_box.h - 2.0F * metrics.margin_y) &&
+                      nearly(resource->rect.x, table_box.x + metrics.margin_x + 448.0F +
+                                                   metrics.column_gap) &&
+                      nearly(resource->rect.w, 448.0F));
+
+            // 布局 selector 阶段：列内 selector 结果进入 factor，再进入列盒。
+            {
+                const column_layout_policy selector_policy{
+                    column_layout_factor::fixed(300.0F),
+                    column_layout_factor::fixed(360.0F)};
+                check("layout selector: base factor when condition is false",
+                      nearly(resolve_column_layout_factor(selector_policy, false).width,
+                             300.0F));
+                check("layout selector: selected state overrides base factor",
+                      nearly(resolve_column_layout_factor(selector_policy, true).width,
+                             360.0F));
+
+                const column_layout_factor process_factor =
+                    process_column::impl::resolve_layout_factor(selector_policy);
+                const column_layout_factor resource_factor =
+                    resource_column::impl::resolve_layout_factor(selector_policy);
+                check("column layout selector reads selected rows from column state",
+                      nearly(process_factor.width, 360.0F) &&
+                          nearly(resource_factor.width, 360.0F));
+
+                const column_layout_policy flex_policy{
+                    column_layout_factor::fixed(100.0F),
+                    column_layout_factor::flexible(1.0F)};
+                const column_layout_factor selected_flex =
+                    process_column::impl::resolve_layout_factor(flex_policy);
+                const rect_ui selector_box{0.0F, 0.0F, 600.0F, 400.0F};
+                auto selector_view = default_view;
+                selector_view.columns[0].factor = selected_flex;
+                selector_view.columns[1].factor = column_layout_factor::fixed(100.0F);
+                const auto selector_layout =
+                    layout_table_columns(selector_box, selector_view, metrics);
+                const column_box *selector_flex_box = box_of(selector_layout, 0);
+                check("selector-produced flex factor enters table layout",
+                      selected_flex.is_flexible() && nearly(selected_flex.flex, 1.0F) &&
+                          selector_flex_box != nullptr &&
+                          nearly(selector_flex_box->rect.w,
+                                 selector_box.w - 2.0F * metrics.margin_x - 100.0F -
+                                     metrics.column_gap));
+            }
+            {
+                const auto probe = make_table_column_model<1>(
+                    std::tuple<layout_probe_column>{}, std::index_sequence<0>{});
+                const auto resolved = resolve_layout_factors(probe);
+                check("table factor phase calls column selector handle",
+                      resolved.count == 1 && resolved.columns[0].factor.is_flexible() &&
+                          nearly(resolved.columns[0].factor.flex, 2.0F));
+            }
+            {
+                const auto resolved = resolve_layout_factors(table_columns);
+                check("production layout selector policy keeps fixed 448 factors",
+                      resolved.count == 2 && !resolved.columns[0].factor.is_flexible() &&
+                          !resolved.columns[1].factor.is_flexible() &&
+                          nearly(resolved.columns[0].factor.width, 448.0F) &&
+                          nearly(resolved.columns[1].factor.width, 448.0F));
+            }
+
+            const rect_ui moved_box{50.0F, 70.0F, 900.0F, 500.0F};
+            const auto moved = layout_table_columns(moved_box, default_view, metrics);
+            const column_box *moved_process = box_of(moved, 0);
+            check(
+                "table box change moves and resizes column boxes",
+                moved_process != nullptr &&
+                    nearly(moved_process->rect.x, moved_box.x + metrics.margin_x) &&
+                    nearly(moved_process->rect.y, moved_box.y + metrics.margin_y) &&
+                    nearly(moved_process->rect.h, moved_box.h - 2.0F * metrics.margin_y));
+
+            auto hidden = default_view;
+            hidden.columns[0].visible = false;
+            const auto hidden_layout = layout_table_columns(table_box, hidden, metrics);
+            const column_box *hidden_resource = box_of(hidden_layout, 1);
+            check("hidden column leaves no box and no gap",
+                  hidden_layout.count == 1 && box_of(hidden_layout, 0) == nullptr &&
+                      hidden_resource != nullptr &&
+                      nearly(hidden_resource->rect.x, table_box.x + metrics.margin_x) &&
+                      nearly(hidden_resource->rect.w, 448.0F));
+
+            auto reordered = default_view;
+            std::swap(reordered.columns[0], reordered.columns[1]);
+            const auto reordered_layout =
+                layout_table_columns(table_box, reordered, metrics);
+            check(
+                "table view reorders column boxes",
+                reordered_layout.count == 2 && reordered_layout.boxes[0].column == 1 &&
+                    reordered_layout.boxes[1].column == 0 &&
+                    nearly(reordered_layout.boxes[0].rect.x,
+                           table_box.x + metrics.margin_x) &&
+                    nearly(reordered_layout.boxes[1].rect.x,
+                           table_box.x + metrics.margin_x + 448.0F + metrics.column_gap));
+
+            auto flex_view = default_view;
+            flex_view.columns[0].factor = column_layout_factor::fixed(100.0F);
+            flex_view.columns[1].factor = column_layout_factor::flexible(1.0F);
+            const rect_ui flex_box{0.0F, 0.0F, 600.0F, 400.0F};
+            const auto flex_layout = layout_table_columns(flex_box, flex_view, metrics);
+            const column_box *flex_fixed = box_of(flex_layout, 0);
+            const column_box *flex_auto = box_of(flex_layout, 1);
+            const float flex_expected =
+                flex_box.w - 2.0F * metrics.margin_x - 100.0F - metrics.column_gap;
+            check("flex column receives remaining width after fixed/gaps",
+                  flex_fixed != nullptr && flex_auto != nullptr &&
+                      nearly(flex_fixed->rect.w, 100.0F) &&
+                      nearly(flex_auto->rect.w, flex_expected) &&
+                      nearly(flex_auto->rect.x, flex_box.x + metrics.margin_x + 100.0F +
+                                                    metrics.column_gap));
+
+            auto flex_changed = flex_view;
+            flex_changed.columns[0].factor = column_layout_factor::fixed(140.0F);
+            const auto flex_changed_layout =
+                layout_table_columns(flex_box, flex_changed, metrics);
+            const column_box *flex_changed_auto = box_of(flex_changed_layout, 1);
+            check("fixed factor change redistributes the flex sibling",
+                  flex_changed_auto != nullptr && flex_auto != nullptr &&
+                      nearly(flex_changed_layout.boxes[0].rect.w, 140.0F) &&
+                      nearly(flex_changed_auto->rect.w, flex_auto->rect.w - 40.0F));
+
+            table_column_view<3> weighted{};
+            weighted.count = 3;
+            weighted.columns[0] =
+                table_column_spec{0, column_layout_factor::fixed(100.0F), true};
+            weighted.columns[1] =
+                table_column_spec{1, column_layout_factor::flexible(1.0F), true};
+            weighted.columns[2] =
+                table_column_spec{2, column_layout_factor::flexible(3.0F), true};
+            const rect_ui weighted_box{0.0F, 0.0F, 700.0F, 400.0F};
+            const auto weighted_layout =
+                layout_table_columns(weighted_box, weighted, metrics);
+            const column_box *weight1 = box_of(weighted_layout, 1);
+            const column_box *weight3 = box_of(weighted_layout, 2);
+            const float weighted_space = weighted_box.w - 2.0F * metrics.margin_x -
+                                         100.0F - 2.0F * metrics.column_gap;
+            check("flex weights split remaining width proportionally",
+                  weight1 != nullptr && weight3 != nullptr &&
+                      nearly(weight1->rect.w, weighted_space * 0.25F) &&
+                      nearly(weight3->rect.w, weighted_space * 0.75F) &&
+                      nearly(weight1->rect.x + weight1->rect.w + metrics.column_gap,
+                             weight3->rect.x));
+
+            auto changed = default_view;
+            changed.columns[0].factor = column_layout_factor::fixed(320.0F);
+            const auto changed_layout = layout_table_columns(table_box, changed, metrics);
+            const column_box *changed_process = box_of(changed_layout, 0);
+            check("layout factor change regenerates column boxes",
+                  process != nullptr && changed_process != nullptr &&
+                      nearly(changed_process->rect.w, 320.0F) &&
+                      !nearly(changed_process->rect.w, process->rect.w));
+
+            std::println("[table2 layout] {} failed", fails);
+            return fails;
         }
     } // namespace table2
 
     auto make_table2()
     {
+        using column_types =
+            std::tuple<table2::process_column::impl, table2::resource_column::impl>;
+        constexpr std::size_t max_table_columns = std::tuple_size_v<column_types>;
+        static constexpr auto table_columns =
+            table2::make_table_columns<max_table_columns>(column_types{});
+
         using input::Trait_click;
         using input::Trait_double_click;
         using input::Trait_triple_click;
@@ -17938,7 +18486,7 @@ namespace table_ui
 
                 auto env =
                     table2::make_render_env(screen, owner, object_id, ctx.cmdBuilder);
-                table2::render_table(env);
+                table2::render_table<column_types, table_columns>(env);
             }),
 
             method<"tick">([](auto &&self, ui_new::ScreenWidget *screen,
@@ -18464,6 +19012,7 @@ try
     {
         int failed = table_ui::selftest();
         failed += table_ui::table2_dataflow_experiment();
+        failed += table_ui::table2::selftest();
         failed += shader_instance::selftest();
         return failed;
     }
