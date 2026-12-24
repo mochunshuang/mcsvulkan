@@ -16196,48 +16196,61 @@ namespace table_ui
             glm::vec4 shadow{0.0F, 0.0F, 0.0F, 0.38F};
         };
 
-        // 列的水平布局因子：fixed 宽度或 flex 权重。由 table 持有并在
-        // table_layout 之前解析成最终 factor。列容量由 make_table2 通过
-        // 模板参数下传给 table2，不在内部写死全局最大值。
-
-        struct column_layout_factor
+        // 列的布局意图：宽度是 min/preferred/max + flex，而不是最终列宽。
+        // 最终宽度由 table 协议求解；列容量由 make_table2 模板下传。
+        struct column_layout_intent
         {
-            float width{};
+            float min_width{};
+            float preferred_width{};
+            float max_width{1.0e30F};
             float flex{};
 
-            static constexpr column_layout_factor fixed(float value) noexcept
+            static constexpr column_layout_intent fixed(float value) noexcept
             {
-                return {value > 0.0F ? value : 0.0F, 0.0F};
+                const float width = value > 0.0F ? value : 0.0F;
+                return {width, width, width, 0.0F};
             }
-            static constexpr column_layout_factor flexible(float weight) noexcept
+            static constexpr column_layout_intent flexible(float weight) noexcept
             {
-                return {0.0F, weight > 0.0F ? weight : 0.0F};
+                return {0.0F, 0.0F, 1.0e30F, weight > 0.0F ? weight : 0.0F};
             }
             [[nodiscard]] constexpr bool is_flexible() const noexcept
             {
                 return flex > 0.0F;
             }
+            [[nodiscard]] constexpr float effective_min_width() const noexcept
+            {
+                return min_width > 0.0F ? min_width : 0.0F;
+            }
+            [[nodiscard]] constexpr float effective_max_width() const noexcept
+            {
+                return std::max(effective_min_width(), max_width);
+            }
+            [[nodiscard]] constexpr float base_width() const noexcept
+            {
+                return std::max(effective_min_width(),
+                                std::min(preferred_width, effective_max_width()));
+            }
         };
 
-        // 列的布局 selector 策略：base 是默认因子，selected 在列内存在选中
-        // 行时覆盖 base。生产策略保持两者同为 fixed 448，只建立真实通路；
-        // 是否启用宽度变化或 flex 是对策略数据的修改，不改变布局架构。
+        // 布局 selector 策略：base 是默认意图，selected 在列内存在选中行时
+        // 覆盖 base。生产策略保持两者同为 fixed 448，只建立真实通路。
         struct column_layout_policy
         {
-            column_layout_factor base{};
-            column_layout_factor selected{};
+            column_layout_intent base{};
+            column_layout_intent selected{};
         };
 
         struct column_layout_selector_state
         {
-            column_layout_factor factor{};
+            column_layout_intent intent{};
         };
 
-        inline constexpr auto apply_layout_factor_selector = [](void *state,
+        inline constexpr auto apply_layout_intent_selector = [](void *state,
                                                                 void *layer) {
             const auto &s = *static_cast<column_layout_selector_state *>(state);
-            auto &factor = *static_cast<column_layout_factor *>(layer);
-            factor = s.factor;
+            auto &intent = *static_cast<column_layout_intent *>(layer);
+            intent = s.intent;
         };
 
         enum class column_layout_selector_slot : std::size_t
@@ -16250,24 +16263,33 @@ namespace table_ui
         using column_layout_selector_engine = selector_engine_template<2, 1>;
 
         // 列内布局 selector：先应用 base，再按列内状态应用 selected。该结果
-        // 在 table layout 之前由 table 读取并写入 table 持有的 factor。
-        inline column_layout_factor resolve_column_layout_factor(
+        // 在 table layout 之前由 table 读取并写入 table 持有的 intent。
+        inline column_layout_intent resolve_column_layout_intent(
             const column_layout_policy &policy, bool any_selected) noexcept
         {
             column_layout_selector_state base{policy.base};
             column_layout_selector_state selected{policy.selected};
             column_layout_selector_engine selector;
             selector.set(column_layout_selector_slot::base, 0, &base,
-                         apply_layout_factor_selector);
+                         apply_layout_intent_selector);
             selector.set(column_layout_selector_slot::selected, 0, &selected,
-                         apply_layout_factor_selector);
+                         apply_layout_intent_selector);
 
-            column_layout_factor factor{};
-            selector.apply(column_layout_selector_slot::base, 0, &factor);
+            column_layout_intent intent{};
+            selector.apply(column_layout_selector_slot::base, 0, &intent);
             if (any_selected)
-                selector.apply(column_layout_selector_slot::selected, 0, &factor);
-            return factor;
+                selector.apply(column_layout_selector_slot::selected, 0, &intent);
+            return intent;
         }
+
+        // 列在最终宽度确定后提交的高度贡献；行高数组是可选的，默认行为不
+        // 解释共享 row 轴，具体行高策略由 table protocol / impl 决定。
+        struct column_height_contribution
+        {
+            float preferred_height{};
+            const float *row_heights{};
+            std::size_t row_count{};
+        };
 
         struct column_box
         {
@@ -16280,6 +16302,11 @@ namespace table_ui
         struct table_layout
         {
             rect_ui box{};
+            ui_new::Size content_size{};
+            // protocol 扩展通道：默认独立列协议留空；共享 row / 行高策略由
+            // 自定义 protocol 填写，table 只原样传给列。
+            std::vector<float> row_heights{};
+            const void *context{};
             std::array<column_box, MaxColumns> boxes{};
             std::size_t count{};
         };
@@ -16287,7 +16314,7 @@ namespace table_ui
         struct table_column_spec
         {
             std::size_t column{};
-            column_layout_factor factor{};
+            column_layout_intent intent{};
             bool visible{true};
         };
 
@@ -16314,9 +16341,9 @@ namespace table_ui
             float card_shadow_spread = 0.97F;
         };
 
-        // 唯一的列盒生产者：输入 table 盒、table 持有的列视图和 margin/gap，
+        // 默认宽度求解器：输入 table 盒、table 持有的列视图和 margin/gap，
         // 输出有序 column boxes。隐藏列不占盒也不占 gap；flex 按权重分配
-        // 剩余宽度。列自身不参与列盒计算。
+        // 剩余宽度；空间不足时 preferred 收缩到 min。列自身不参与列盒计算。
         template <std::size_t MaxColumns>
         inline table_layout<MaxColumns> layout_table_columns(
             const rect_ui &table_box, const table_column_view<MaxColumns> &view,
@@ -16327,7 +16354,9 @@ namespace table_ui
                 return layout;
             layout.box = table_box;
 
-            float fixed_width = 0.0F;
+            std::array<float, MaxColumns> widths{};
+            std::array<bool, MaxColumns> flexible{};
+            float requested_width = 0.0F;
             float flex_weight = 0.0F;
             std::size_t visible_count = 0;
             for (std::size_t i = 0; i < view.count; ++i)
@@ -16336,10 +16365,11 @@ namespace table_ui
                 if (!spec.visible)
                     continue;
                 ++visible_count;
-                if (spec.factor.is_flexible())
-                    flex_weight += spec.factor.flex;
-                else
-                    fixed_width += spec.factor.width;
+                widths[i] = spec.intent.base_width();
+                flexible[i] = spec.intent.is_flexible();
+                requested_width += widths[i];
+                if (flexible[i])
+                    flex_weight += spec.intent.flex;
             }
 
             const float inner_width =
@@ -16349,24 +16379,102 @@ namespace table_ui
             const float gap_total =
                 metrics.column_gap *
                 static_cast<float>(visible_count > 0 ? visible_count - 1 : 0);
-            const float flex_space =
-                std::max(0.0F, inner_width - fixed_width - gap_total);
 
+            // 空间不足时先把 preferred 收缩到 min；固定宽度/min=preferred 的列
+            // 不可收缩，收缩到底后仍放不下时允许溢出 table box。
+            if (requested_width + gap_total > inner_width)
+            {
+                float deficit = requested_width + gap_total - inner_width;
+                for (std::size_t pass = 0; pass < MaxColumns && deficit > 0.0001F; ++pass)
+                {
+                    float active_reducible = 0.0F;
+                    for (std::size_t i = 0; i < view.count; ++i)
+                    {
+                        const table_column_spec &spec = view.columns[i];
+                        if (!spec.visible)
+                            continue;
+                        const float reducible =
+                            widths[i] - spec.intent.effective_min_width();
+                        if (reducible > 0.0001F)
+                            active_reducible += reducible;
+                    }
+                    if (active_reducible <= 0.0F)
+                        break;
+
+                    const float pass_deficit = deficit;
+                    float reduced = 0.0F;
+                    for (std::size_t i = 0; i < view.count; ++i)
+                    {
+                        const table_column_spec &spec = view.columns[i];
+                        if (!spec.visible)
+                            continue;
+                        const float reducible =
+                            widths[i] - spec.intent.effective_min_width();
+                        if (reducible <= 0.0001F)
+                            continue;
+                        const float share = pass_deficit * reducible / active_reducible;
+                        const float sub = std::min(share, reducible);
+                        widths[i] -= sub;
+                        reduced += sub;
+                    }
+                    if (reduced <= 0.0001F)
+                        break;
+                    deficit = std::max(0.0F, deficit - reduced);
+                }
+            }
+
+            requested_width = 0.0F;
+            for (std::size_t i = 0; i < view.count; ++i)
+                if (view.columns[i].visible)
+                    requested_width += widths[i];
+            float free_width = std::max(0.0F, inner_width - requested_width - gap_total);
+
+            // 剩余宽度按 flex 权重分配；触及 max_width 的列退出本轮，剩余
+            // 宽度在下一轮继续分给仍有余量的 flex 列。
+            for (std::size_t pass = 0;
+                 pass < MaxColumns && free_width > 0.0001F && flex_weight > 0.0F; ++pass)
+            {
+                float active_weight = 0.0F;
+                for (std::size_t i = 0; i < view.count; ++i)
+                {
+                    const table_column_spec &spec = view.columns[i];
+                    if (!spec.visible || !flexible[i])
+                        continue;
+                    if (widths[i] + 0.0001F < spec.intent.effective_max_width())
+                        active_weight += spec.intent.flex;
+                }
+                if (active_weight <= 0.0F)
+                    break;
+
+                const float pass_free = free_width;
+                float allocated = 0.0F;
+                for (std::size_t i = 0; i < view.count; ++i)
+                {
+                    const table_column_spec &spec = view.columns[i];
+                    if (!spec.visible || !flexible[i])
+                        continue;
+                    const float capacity = spec.intent.effective_max_width() - widths[i];
+                    if (capacity <= 0.0F)
+                        continue;
+                    const float share = pass_free * spec.intent.flex / active_weight;
+                    const float add = std::min(share, capacity);
+                    widths[i] += add;
+                    allocated += add;
+                }
+                if (allocated <= 0.0001F)
+                    break;
+                free_width = std::max(0.0F, free_width - allocated);
+            }
+
+            float content_width = 2.0F * metrics.margin_x + gap_total;
             float cursor = 0.0F;
-            float flex_remaining = flex_weight;
-            float flex_space_remaining = flex_space;
             for (std::size_t i = 0; i < view.count; ++i)
             {
                 const table_column_spec &spec = view.columns[i];
                 if (!spec.visible)
                     continue;
-                float width = spec.factor.width;
-                if (spec.factor.is_flexible() && flex_remaining > 0.0F)
-                {
-                    width = flex_space_remaining * spec.factor.flex / flex_remaining;
-                    flex_space_remaining -= width;
-                    flex_remaining -= spec.factor.flex;
-                }
+                const float width = widths[i];
+                content_width += width;
                 column_box &box = layout.boxes[layout.count];
                 box.column = spec.column;
                 box.rect = {table_box.x + metrics.margin_x + cursor,
@@ -16376,6 +16484,7 @@ namespace table_ui
                 if (layout.count < visible_count)
                     cursor += metrics.column_gap;
             }
+            layout.content_size = {content_width, 0.0F};
             return layout;
         }
 
@@ -16638,6 +16747,9 @@ namespace table_ui
             std::uint32_t column_index{};
             // 列的 origin、宽高和裁剪范围全部来自 table 生成的 box；列只读。
             rect_ui column_box{};
+            // table layout protocol 到列的可选数据通道；默认独立列协议为空。
+            std::span<const float> row_heights{};
+            const void *layout_context{};
 
             [[nodiscard]] constexpr rect_ui clip_rect() const noexcept
             {
@@ -16710,22 +16822,24 @@ namespace table_ui
             struct impl
             {
               public:
-                // 表流程只使用 refresh/render 和 layout factor；
+                // 表流程只使用 refresh/render、layout intent 和 height contribution；
                 // 列内 selector/layer/plan 元数据全部在 private 区。
                 static void refresh(column_render_env &env);
                 static void render(column_render_env &env);
                 static constexpr column_layout_policy default_layout_policy() noexcept
                 {
-                    return {column_layout_factor::fixed(448.0F),
-                            column_layout_factor::fixed(448.0F)};
+                    return {column_layout_intent::fixed(448.0F),
+                            column_layout_intent::fixed(448.0F)};
                 }
-                static constexpr column_layout_factor default_layout_factor() noexcept
+                static constexpr column_layout_intent default_layout_intent() noexcept
                 {
                     return default_layout_policy().base;
                 }
-                static column_layout_factor resolve_layout_factor() noexcept;
-                static column_layout_factor resolve_layout_factor(
+                static column_layout_intent resolve_layout_intent() noexcept;
+                static column_layout_intent resolve_layout_intent(
                     const column_layout_policy &policy) noexcept;
+                static column_height_contribution measure_height(
+                    float final_width) noexcept;
 
               private:
                 struct process_backend
@@ -17393,12 +17507,12 @@ namespace table_ui
                 run_views(view, by_usage);
             }
 
-            inline column_layout_factor impl::resolve_layout_factor() noexcept
+            inline column_layout_intent impl::resolve_layout_intent() noexcept
             {
-                return resolve_layout_factor(default_layout_policy());
+                return resolve_layout_intent(default_layout_policy());
             }
 
-            inline column_layout_factor impl::resolve_layout_factor(
+            inline column_layout_intent impl::resolve_layout_intent(
                 const column_layout_policy &policy) noexcept
             {
                 auto &view = process_view();
@@ -17409,7 +17523,22 @@ namespace table_ui
                         any_selected = true;
                         break;
                     }
-                return resolve_column_layout_factor(policy, any_selected);
+                return resolve_column_layout_intent(policy, any_selected);
+            }
+
+            inline column_height_contribution impl::measure_height(
+                float final_width) noexcept
+            {
+                (void)final_width;
+                auto &view = process_view();
+                const std::size_t rows = view.size();
+                if (rows == 0)
+                    return {};
+                const float row_h = table_meta::layout.row_height;
+                const float gap = table_meta::layout.cell_gap;
+                return {static_cast<float>(rows) * row_h +
+                            static_cast<float>(rows - 1) * gap,
+                        nullptr, 0};
             }
 
             inline void impl::render(column_render_env &env)
@@ -17462,22 +17591,24 @@ namespace table_ui
             struct impl
             {
               public:
-                // 表流程只使用 refresh/render 和 layout factor；
+                // 表流程只使用 refresh/render、layout intent 和 height contribution；
                 // 列内 selector/layer/plan 元数据全部在 private 区。
                 static void refresh(column_render_env &env);
                 static void render(column_render_env &env);
                 static constexpr column_layout_policy default_layout_policy() noexcept
                 {
-                    return {column_layout_factor::fixed(448.0F),
-                            column_layout_factor::fixed(448.0F)};
+                    return {column_layout_intent::fixed(448.0F),
+                            column_layout_intent::fixed(448.0F)};
                 }
-                static constexpr column_layout_factor default_layout_factor() noexcept
+                static constexpr column_layout_intent default_layout_intent() noexcept
                 {
                     return default_layout_policy().base;
                 }
-                static column_layout_factor resolve_layout_factor() noexcept;
-                static column_layout_factor resolve_layout_factor(
+                static column_layout_intent resolve_layout_intent() noexcept;
+                static column_layout_intent resolve_layout_intent(
                     const column_layout_policy &policy) noexcept;
+                static column_height_contribution measure_height(
+                    float final_width) noexcept;
 
               private:
                 struct resource_backend
@@ -18019,12 +18150,12 @@ namespace table_ui
                 run_views(view, by_value);
             }
 
-            inline column_layout_factor impl::resolve_layout_factor() noexcept
+            inline column_layout_intent impl::resolve_layout_intent() noexcept
             {
-                return resolve_layout_factor(default_layout_policy());
+                return resolve_layout_intent(default_layout_policy());
             }
 
-            inline column_layout_factor impl::resolve_layout_factor(
+            inline column_layout_intent impl::resolve_layout_intent(
                 const column_layout_policy &policy) noexcept
             {
                 auto &view = resource_view();
@@ -18035,7 +18166,22 @@ namespace table_ui
                         any_selected = true;
                         break;
                     }
-                return resolve_column_layout_factor(policy, any_selected);
+                return resolve_column_layout_intent(policy, any_selected);
+            }
+
+            inline column_height_contribution impl::measure_height(
+                float final_width) noexcept
+            {
+                (void)final_width;
+                auto &view = resource_view();
+                const std::size_t rows = view.size();
+                if (rows == 0)
+                    return {};
+                const float row_h = table_meta::layout.row_height;
+                const float gap = table_meta::layout.cell_gap;
+                return {static_cast<float>(rows) * row_h +
+                            static_cast<float>(rows - 1) * gap,
+                        nullptr, 0};
             }
 
             inline void impl::render(column_render_env &env)
@@ -18078,14 +18224,15 @@ namespace table_ui
         } // namespace resource_column
 
         // 具体列类型与 table_columns 由外层 make_table2 决定并作为模板参数下传；
-        // 列内部只暴露 refresh/render 和 layout factor。
+        // 列内部只暴露 refresh/render、layout intent 和 height contribution。
 
         template <class Column>
         concept ColumnImpl = requires(column_render_env &env) {
             { Column::refresh(env) } -> std::same_as<void>;
             { Column::render(env) } -> std::same_as<void>;
-            { Column::default_layout_factor() } -> std::same_as<column_layout_factor>;
-            { Column::resolve_layout_factor() } -> std::same_as<column_layout_factor>;
+            { Column::default_layout_intent() } -> std::same_as<column_layout_intent>;
+            { Column::resolve_layout_intent() } -> std::same_as<column_layout_intent>;
+            { Column::measure_height(0.0F) } -> std::same_as<column_height_contribution>;
         };
 
         template <class Column>
@@ -18104,7 +18251,8 @@ namespace table_ui
         {
             void (*refresh)(column_render_env &){};
             void (*render)(column_render_env &){};
-            column_layout_factor (*resolve_layout_factor)(){};
+            column_layout_intent (*resolve_layout_intent)(){};
+            column_height_contribution (*measure_height)(float){};
         };
 
         template <std::size_t MaxColumns>
@@ -18125,10 +18273,11 @@ namespace table_ui
             model.view.count = sizeof...(Columns);
             model.handle_count = sizeof...(Columns);
             ((model.view.columns[I] =
-                  table_column_spec{I, Columns::default_layout_factor(), true},
+                  table_column_spec{I, Columns::default_layout_intent(), true},
               model.handles[I] = table_column_handle{&refresh_column_handle<Columns>,
                                                      &render_column_handle<Columns>,
-                                                     &Columns::resolve_layout_factor}),
+                                                     &Columns::resolve_layout_intent,
+                                                     &Columns::measure_height}),
              ...);
             return model;
         }
@@ -18141,11 +18290,11 @@ namespace table_ui
                 std::tuple<Columns...>{}, std::index_sequence_for<Columns...>{});
         }
 
-        // 布局因子阶段：在 table layout 之前向每个列 handle 取当前布局因子，
-        // 写入 table 持有的列视图。列内布局 selector 的结果在这里进入 factor；
+        // 布局意图阶段：在 table layout 之前向每个列 handle 取当前布局意图，
+        // 写入 table 持有的列视图。列内 layout selector 的结果在这里进入 intent；
         // render 阶段的样式 selector 不参与列盒。
         template <std::size_t MaxColumns>
-        inline table_column_view<MaxColumns> resolve_layout_factors(
+        inline table_column_view<MaxColumns> resolve_layout_intents(
             const table_column_model<MaxColumns> &model) noexcept
         {
             table_column_view<MaxColumns> view = model.view;
@@ -18154,9 +18303,9 @@ namespace table_ui
                 table_column_spec &spec = view.columns[i];
                 if (spec.column >= model.handle_count)
                     continue;
-                const auto resolve = model.handles[spec.column].resolve_layout_factor;
+                const auto resolve = model.handles[spec.column].resolve_layout_intent;
                 if (resolve != nullptr)
-                    spec.factor = resolve();
+                    spec.intent = resolve();
             }
             return view;
         }
@@ -18179,6 +18328,8 @@ namespace table_ui
             env.column_index = static_cast<std::uint32_t>(column);
             const column_box *box = find_column_box(layout, column);
             env.column_box = box != nullptr ? box->rect : rect_ui{};
+            env.row_heights = std::span<const float>{layout.row_heights};
+            env.layout_context = layout.context;
         }
 
         template <std::size_t MaxColumns>
@@ -18194,6 +18345,8 @@ namespace table_ui
                 // refresh 是状态阶段，发生在 layout 之前；此时不消费列盒。
                 env.column_index = static_cast<std::uint32_t>(spec.column);
                 env.column_box = {};
+                env.row_heights = {};
+                env.layout_context = nullptr;
                 if (model.handles[spec.column].refresh != nullptr)
                     model.handles[spec.column].refresh(env);
             }
@@ -18216,8 +18369,56 @@ namespace table_ui
             }
         }
 
-        // 表入口：refresh/state -> 布局因子 -> 唯一 table_layout -> 表背板 -> 列。
-        template <class ColumnTypes, auto TableColumns>
+        // 默认 table protocol：宽度由 layout_table_columns 求解；最终宽度确定后，
+        // 再通过列 handle 的 measure_height 函数指针取高度贡献，默认按独立列
+        // 处理（内容高度取各列贡献的最大值）。自定义 impl 可以替换 protocol 的
+        // solve 函数指针，自行决定 row 轴/行高策略。
+        template <std::size_t MaxColumns>
+        inline table_layout<MaxColumns> default_solve_table_layout(
+            const rect_ui &table_box, const table_column_model<MaxColumns> &model,
+            const table_column_view<MaxColumns> &view,
+            const table_layout_metrics &metrics, void *context) noexcept
+        {
+            table_layout<MaxColumns> layout =
+                layout_table_columns(table_box, view, metrics);
+            layout.context = context;
+            float preferred_height = 0.0F;
+            for (std::size_t i = 0; i < view.count; ++i)
+            {
+                const table_column_spec &spec = view.columns[i];
+                if (!spec.visible || spec.column >= model.handle_count)
+                    continue;
+                const auto measure = model.handles[spec.column].measure_height;
+                if (measure == nullptr)
+                    continue;
+                const column_box *box = find_column_box(layout, spec.column);
+                if (box == nullptr)
+                    continue;
+                const column_height_contribution contribution = measure(box->rect.w);
+                preferred_height =
+                    std::max(preferred_height, contribution.preferred_height);
+            }
+            layout.content_size.height = 2.0F * metrics.margin_y + preferred_height;
+            return layout;
+        }
+
+        // table 侧唯一的列盒生产入口是 protocol.solve，每次布局只调用一次。
+        // 默认实现经由 default_solve_table_layout 调用 layout_table_columns；
+        // 自定义 protocol 可以替换宽度布局，因此“单一生产者”指该唯一入口。
+        template <std::size_t MaxColumns>
+        struct table_layout_protocol
+        {
+            using solve_fn = table_layout<MaxColumns> (*)(
+                const rect_ui &, const table_column_model<MaxColumns> &,
+                const table_column_view<MaxColumns> &, const table_layout_metrics &,
+                void *);
+            solve_fn solve{&default_solve_table_layout<MaxColumns>};
+            void *context{};
+        };
+
+        // 表入口：refresh/state -> layout intent -> protocol -> 唯一 table_layout
+        // -> 表背板 -> 列。
+        template <class ColumnTypes, auto TableColumns, auto LayoutProtocol>
         inline void render_table(column_render_env &env)
         {
             static_assert(std::tuple_size_v<ColumnTypes> == TableColumns.handle_count);
@@ -18230,28 +18431,80 @@ namespace table_ui
                 last_view_update = now;
             }
 
-            const auto view = resolve_layout_factors(TableColumns);
+            const auto view = resolve_layout_intents(TableColumns);
             const auto layout =
-                layout_table_columns(env.table_box, view, table_meta::layout);
+                LayoutProtocol.solve(env.table_box, TableColumns, view,
+                                     table_meta::layout, LayoutProtocol.context);
 
             render_backdrop(env);
             render_columns(TableColumns, view, layout, env);
         }
 
-        // selftest 用列：证明 table 布局因子阶段确实通过 handle 读取列内 selector。
+        // selftest 用列：证明 table 布局意图阶段确实通过 handle 读取列内 selector，
+        // 且高度贡献可以依赖最终宽度。
         struct layout_probe_column
         {
             static void refresh(column_render_env &) {}
             static void render(column_render_env &) {}
-            static constexpr column_layout_factor default_layout_factor() noexcept
+            static constexpr column_layout_intent default_layout_intent() noexcept
             {
-                return column_layout_factor::fixed(100.0F);
+                return column_layout_intent::fixed(100.0F);
             }
-            static column_layout_factor resolve_layout_factor() noexcept
+            static column_layout_intent resolve_layout_intent() noexcept
             {
-                return column_layout_factor::flexible(2.0F);
+                return column_layout_intent::flexible(2.0F);
+            }
+            static constexpr std::array<float, 2> row_heights{40.0F, 60.0F};
+            static column_height_contribution measure_height(float final_width) noexcept
+            {
+                return {final_width * 0.5F, row_heights.data(), row_heights.size()};
             }
         };
+
+        // selftest 用 protocol：证明 table 可以在外层替换默认 solve 函数指针。
+        template <std::size_t MaxColumns>
+        inline table_layout<MaxColumns> probe_table_layout_solve(
+            const rect_ui &table_box, const table_column_model<MaxColumns> &model,
+            const table_column_view<MaxColumns> &view,
+            const table_layout_metrics &metrics, void *context) noexcept
+        {
+            table_layout<MaxColumns> layout =
+                default_solve_table_layout(table_box, model, view, metrics, context);
+            layout.content_size.height = 42.0F;
+            for (std::size_t i = 0; i < view.count; ++i)
+            {
+                const table_column_spec &spec = view.columns[i];
+                if (!spec.visible || spec.column >= model.handle_count)
+                    continue;
+                const auto measure = model.handles[spec.column].measure_height;
+                const column_box *box = find_column_box(layout, spec.column);
+                if (measure == nullptr || box == nullptr)
+                    continue;
+                const column_height_contribution contribution = measure(box->rect.w);
+                if (contribution.row_count > 0 && contribution.row_heights != nullptr)
+                {
+                    layout.row_heights.assign(contribution.row_heights,
+                                              contribution.row_heights +
+                                                  contribution.row_count);
+                    break;
+                }
+            }
+            return layout;
+        }
+
+        // selftest 用 protocol：证明协议入口可以替换宽度布局，而不仅扩展高度。
+        template <std::size_t MaxColumns>
+        inline table_layout<MaxColumns> probe_width_replacing_solve(
+            const rect_ui &table_box, const table_column_model<MaxColumns> &model,
+            const table_column_view<MaxColumns> &view,
+            const table_layout_metrics &metrics, void *context) noexcept
+        {
+            table_layout<MaxColumns> layout =
+                default_solve_table_layout(table_box, model, view, metrics, context);
+            if (layout.count > 0)
+                layout.boxes[0].rect.w = 123.0F;
+            return layout;
+        }
 
         inline int selftest()
         {
@@ -18288,10 +18541,10 @@ namespace table_ui
             check("default view: two visible fixed 448 columns",
                   default_view.count == 2 && default_view.columns[0].visible &&
                       default_view.columns[1].visible &&
-                      !default_view.columns[0].factor.is_flexible() &&
-                      !default_view.columns[1].factor.is_flexible() &&
-                      nearly(default_view.columns[0].factor.width, 448.0F) &&
-                      nearly(default_view.columns[1].factor.width, 448.0F));
+                      !default_view.columns[0].intent.is_flexible() &&
+                      !default_view.columns[1].intent.is_flexible() &&
+                      nearly(default_view.columns[0].intent.preferred_width, 448.0F) &&
+                      nearly(default_view.columns[1].intent.preferred_width, 448.0F));
             check("default layout: fixed widths exact, margin/gap correct",
                   base.count == 2 && nearly(base.box.w, table_box.w) &&
                       nearly(base.box.h, table_box.h) && process != nullptr &&
@@ -18304,39 +18557,149 @@ namespace table_ui
                                                    metrics.column_gap) &&
                       nearly(resource->rect.w, 448.0F));
 
-            // 布局 selector 阶段：列内 selector 结果进入 factor，再进入列盒。
+            {
+                auto intent_view = default_view;
+                intent_view.columns[0].intent = {50.0F, 200.0F, 150.0F, 0.0F};
+                intent_view.columns[1].intent = column_layout_intent::fixed(100.0F);
+                const auto intent_layout =
+                    layout_table_columns(table_box, intent_view, metrics);
+                const column_box *clamped = box_of(intent_layout, 0);
+                check("column intent clamps preferred width to min/max",
+                      clamped != nullptr && nearly(clamped->rect.w, 150.0F));
+
+                auto min_view = default_view;
+                min_view.columns[0].intent = {150.0F, 100.0F, 300.0F, 0.0F};
+                const auto min_layout =
+                    layout_table_columns(table_box, min_view, metrics);
+                const column_box *min_clamped = box_of(min_layout, 0);
+                check("column intent raises preferred width to min",
+                      min_clamped != nullptr && nearly(min_clamped->rect.w, 150.0F));
+
+                auto invalid_view = default_view;
+                invalid_view.columns[0].intent = {200.0F, 100.0F, 150.0F, 0.0F};
+                const auto invalid_layout =
+                    layout_table_columns(table_box, invalid_view, metrics);
+                const column_box *invalid_box = box_of(invalid_layout, 0);
+                check("column intent normalizes min > max so min wins",
+                      invalid_box != nullptr && nearly(invalid_box->rect.w, 200.0F));
+
+                table_column_view<1> narrow_view{};
+                narrow_view.count = 1;
+                narrow_view.columns[0].column = 0;
+                narrow_view.columns[0].intent = {100.0F, 200.0F, 300.0F, 0.0F};
+                narrow_view.columns[0].visible = true;
+                const rect_ui narrow_box{0.0F, 0.0F, 2.0F * metrics.margin_x + 50.0F,
+                                         100.0F};
+                const auto narrow_layout =
+                    layout_table_columns(narrow_box, narrow_view, metrics);
+                check("insufficient table space shrinks preferred toward min",
+                      narrow_layout.count == 1 &&
+                          nearly(narrow_layout.boxes[0].rect.w, 100.0F));
+
+                auto cap_view = default_view;
+                cap_view.columns[0].intent = {0.0F, 0.0F, 100.0F, 1.0F};
+                cap_view.columns[1].intent = {0.0F, 0.0F, 1.0e30F, 1.0F};
+                const rect_ui cap_box{0.0F, 0.0F, 600.0F, 400.0F};
+                const auto cap_layout = layout_table_columns(cap_box, cap_view, metrics);
+                const column_box *cap0 = box_of(cap_layout, 0);
+                const column_box *cap1 = box_of(cap_layout, 1);
+                check("flex max_width redistributes remaining width to siblings",
+                      cap0 != nullptr && cap1 != nullptr &&
+                          nearly(cap0->rect.w, 100.0F) && nearly(cap1->rect.w, 448.0F));
+            }
+            {
+                const auto probe = make_table_column_model<1>(
+                    std::tuple<layout_probe_column>{}, std::index_sequence<0>{});
+                table_column_view<1> probe_view{};
+                probe_view.count = 1;
+                probe_view.columns[0] =
+                    table_column_spec{0, column_layout_intent::fixed(200.0F), true};
+                const table_layout_protocol<1> protocol{};
+                const auto probe_layout = protocol.solve(table_box, probe, probe_view,
+                                                         metrics, protocol.context);
+                check("height contribution receives final column width via function "
+                      "pointer",
+                      probe_layout.count == 1 &&
+                          nearly(probe_layout.boxes[0].rect.w, 200.0F) &&
+                          nearly(probe_layout.content_size.height,
+                                 2.0F * metrics.margin_y + 100.0F));
+
+                table_layout_protocol<1> custom{};
+                custom.solve = &probe_table_layout_solve<1>;
+                const auto custom_layout =
+                    custom.solve(table_box, probe, probe_view, metrics, custom.context);
+                check("table layout protocol can replace default solve function pointer",
+                      nearly(custom_layout.content_size.height, 42.0F));
+
+                static int context_token = 7;
+                table_layout_protocol<1> row_custom{};
+                row_custom.solve = &probe_table_layout_solve<1>;
+                row_custom.context = &context_token;
+                const auto row_layout = row_custom.solve(table_box, probe, probe_view,
+                                                         metrics, row_custom.context);
+                column_render_env env{};
+                assign_column_box(env, row_layout, 0);
+                check("table row axis and context reach column env",
+                      env.row_heights.size() == 2 && nearly(env.row_heights[0], 40.0F) &&
+                          nearly(env.row_heights[1], 60.0F) &&
+                          env.layout_context == &context_token);
+
+                table_layout_protocol<1> width_custom{};
+                width_custom.solve = &probe_width_replacing_solve<1>;
+                const auto width_layout = width_custom.solve(
+                    table_box, probe, probe_view, metrics, width_custom.context);
+                check("custom protocol solve can replace column boxes",
+                      width_layout.count == 1 &&
+                          nearly(width_layout.boxes[0].rect.w, 123.0F));
+            }
+            {
+                const table_layout_protocol<max_columns> protocol{};
+                const auto protocol_layout = protocol.solve(
+                    table_box, table_columns, default_view, metrics, protocol.context);
+                check("default protocol computes intrinsic table content size",
+                      nearly(protocol_layout.content_size.width,
+                             2.0F * metrics.margin_x + 2.0F * 448.0F +
+                                 metrics.column_gap) &&
+                          nearly(protocol_layout.content_size.height,
+                                 2.0F * metrics.margin_y + 5.0F * metrics.row_height +
+                                     4.0F * metrics.cell_gap));
+            }
+
+            // 布局 selector 阶段：列内 selector 结果进入 intent，再进入列盒。
             {
                 const column_layout_policy selector_policy{
-                    column_layout_factor::fixed(300.0F),
-                    column_layout_factor::fixed(360.0F)};
-                check("layout selector: base factor when condition is false",
-                      nearly(resolve_column_layout_factor(selector_policy, false).width,
+                    column_layout_intent::fixed(300.0F),
+                    column_layout_intent::fixed(360.0F)};
+                check("layout selector: base intent when condition is false",
+                      nearly(resolve_column_layout_intent(selector_policy, false)
+                                 .preferred_width,
                              300.0F));
-                check("layout selector: selected state overrides base factor",
-                      nearly(resolve_column_layout_factor(selector_policy, true).width,
+                check("layout selector: selected state overrides base intent",
+                      nearly(resolve_column_layout_intent(selector_policy, true)
+                                 .preferred_width,
                              360.0F));
 
-                const column_layout_factor process_factor =
-                    process_column::impl::resolve_layout_factor(selector_policy);
-                const column_layout_factor resource_factor =
-                    resource_column::impl::resolve_layout_factor(selector_policy);
+                const column_layout_intent process_intent =
+                    process_column::impl::resolve_layout_intent(selector_policy);
+                const column_layout_intent resource_intent =
+                    resource_column::impl::resolve_layout_intent(selector_policy);
                 check("column layout selector reads selected rows from column state",
-                      nearly(process_factor.width, 360.0F) &&
-                          nearly(resource_factor.width, 360.0F));
+                      nearly(process_intent.preferred_width, 360.0F) &&
+                          nearly(resource_intent.preferred_width, 360.0F));
 
                 const column_layout_policy flex_policy{
-                    column_layout_factor::fixed(100.0F),
-                    column_layout_factor::flexible(1.0F)};
-                const column_layout_factor selected_flex =
-                    process_column::impl::resolve_layout_factor(flex_policy);
+                    column_layout_intent::fixed(100.0F),
+                    column_layout_intent::flexible(1.0F)};
+                const column_layout_intent selected_flex =
+                    process_column::impl::resolve_layout_intent(flex_policy);
                 const rect_ui selector_box{0.0F, 0.0F, 600.0F, 400.0F};
                 auto selector_view = default_view;
-                selector_view.columns[0].factor = selected_flex;
-                selector_view.columns[1].factor = column_layout_factor::fixed(100.0F);
+                selector_view.columns[0].intent = selected_flex;
+                selector_view.columns[1].intent = column_layout_intent::fixed(100.0F);
                 const auto selector_layout =
                     layout_table_columns(selector_box, selector_view, metrics);
                 const column_box *selector_flex_box = box_of(selector_layout, 0);
-                check("selector-produced flex factor enters table layout",
+                check("selector-produced flex intent enters table layout",
                       selected_flex.is_flexible() && nearly(selected_flex.flex, 1.0F) &&
                           selector_flex_box != nullptr &&
                           nearly(selector_flex_box->rect.w,
@@ -18346,18 +18709,18 @@ namespace table_ui
             {
                 const auto probe = make_table_column_model<1>(
                     std::tuple<layout_probe_column>{}, std::index_sequence<0>{});
-                const auto resolved = resolve_layout_factors(probe);
-                check("table factor phase calls column selector handle",
-                      resolved.count == 1 && resolved.columns[0].factor.is_flexible() &&
-                          nearly(resolved.columns[0].factor.flex, 2.0F));
+                const auto resolved = resolve_layout_intents(probe);
+                check("table intent phase calls column selector handle",
+                      resolved.count == 1 && resolved.columns[0].intent.is_flexible() &&
+                          nearly(resolved.columns[0].intent.flex, 2.0F));
             }
             {
-                const auto resolved = resolve_layout_factors(table_columns);
-                check("production layout selector policy keeps fixed 448 factors",
-                      resolved.count == 2 && !resolved.columns[0].factor.is_flexible() &&
-                          !resolved.columns[1].factor.is_flexible() &&
-                          nearly(resolved.columns[0].factor.width, 448.0F) &&
-                          nearly(resolved.columns[1].factor.width, 448.0F));
+                const auto resolved = resolve_layout_intents(table_columns);
+                check("production layout selector policy keeps fixed 448 intents",
+                      resolved.count == 2 && !resolved.columns[0].intent.is_flexible() &&
+                          !resolved.columns[1].intent.is_flexible() &&
+                          nearly(resolved.columns[0].intent.preferred_width, 448.0F) &&
+                          nearly(resolved.columns[1].intent.preferred_width, 448.0F));
             }
 
             const rect_ui moved_box{50.0F, 70.0F, 900.0F, 500.0F};
@@ -18394,8 +18757,8 @@ namespace table_ui
                            table_box.x + metrics.margin_x + 448.0F + metrics.column_gap));
 
             auto flex_view = default_view;
-            flex_view.columns[0].factor = column_layout_factor::fixed(100.0F);
-            flex_view.columns[1].factor = column_layout_factor::flexible(1.0F);
+            flex_view.columns[0].intent = column_layout_intent::fixed(100.0F);
+            flex_view.columns[1].intent = column_layout_intent::flexible(1.0F);
             const rect_ui flex_box{0.0F, 0.0F, 600.0F, 400.0F};
             const auto flex_layout = layout_table_columns(flex_box, flex_view, metrics);
             const column_box *flex_fixed = box_of(flex_layout, 0);
@@ -18410,11 +18773,11 @@ namespace table_ui
                                                     metrics.column_gap));
 
             auto flex_changed = flex_view;
-            flex_changed.columns[0].factor = column_layout_factor::fixed(140.0F);
+            flex_changed.columns[0].intent = column_layout_intent::fixed(140.0F);
             const auto flex_changed_layout =
                 layout_table_columns(flex_box, flex_changed, metrics);
             const column_box *flex_changed_auto = box_of(flex_changed_layout, 1);
-            check("fixed factor change redistributes the flex sibling",
+            check("fixed intent change redistributes the flex sibling",
                   flex_changed_auto != nullptr && flex_auto != nullptr &&
                       nearly(flex_changed_layout.boxes[0].rect.w, 140.0F) &&
                       nearly(flex_changed_auto->rect.w, flex_auto->rect.w - 40.0F));
@@ -18422,11 +18785,11 @@ namespace table_ui
             table_column_view<3> weighted{};
             weighted.count = 3;
             weighted.columns[0] =
-                table_column_spec{0, column_layout_factor::fixed(100.0F), true};
+                table_column_spec{0, column_layout_intent::fixed(100.0F), true};
             weighted.columns[1] =
-                table_column_spec{1, column_layout_factor::flexible(1.0F), true};
+                table_column_spec{1, column_layout_intent::flexible(1.0F), true};
             weighted.columns[2] =
-                table_column_spec{2, column_layout_factor::flexible(3.0F), true};
+                table_column_spec{2, column_layout_intent::flexible(3.0F), true};
             const rect_ui weighted_box{0.0F, 0.0F, 700.0F, 400.0F};
             const auto weighted_layout =
                 layout_table_columns(weighted_box, weighted, metrics);
@@ -18442,10 +18805,10 @@ namespace table_ui
                              weight3->rect.x));
 
             auto changed = default_view;
-            changed.columns[0].factor = column_layout_factor::fixed(320.0F);
+            changed.columns[0].intent = column_layout_intent::fixed(320.0F);
             const auto changed_layout = layout_table_columns(table_box, changed, metrics);
             const column_box *changed_process = box_of(changed_layout, 0);
-            check("layout factor change regenerates column boxes",
+            check("layout intent change regenerates column boxes",
                   process != nullptr && changed_process != nullptr &&
                       nearly(changed_process->rect.w, 320.0F) &&
                       !nearly(changed_process->rect.w, process->rect.w));
@@ -18462,6 +18825,8 @@ namespace table_ui
         constexpr std::size_t max_table_columns = std::tuple_size_v<column_types>;
         static constexpr auto table_columns =
             table2::make_table_columns<max_table_columns>(column_types{});
+        static constexpr auto layout_protocol =
+            table2::table_layout_protocol<max_table_columns>{};
 
         using input::Trait_click;
         using input::Trait_double_click;
@@ -18486,7 +18851,7 @@ namespace table_ui
 
                 auto env =
                     table2::make_render_env(screen, owner, object_id, ctx.cmdBuilder);
-                table2::render_table<column_types, table_columns>(env);
+                table2::render_table<column_types, table_columns, layout_protocol>(env);
             }),
 
             method<"tick">([](auto &&self, ui_new::ScreenWidget *screen,
