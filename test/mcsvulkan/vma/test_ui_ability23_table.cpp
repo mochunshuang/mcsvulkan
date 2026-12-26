@@ -1,4 +1,4 @@
-#include <any>
+﻿#include <any>
 #include <array>
 #include <algorithm>
 #include <bit>
@@ -18,6 +18,7 @@
 #include <memory>
 #include <optional>
 #include <print>
+#include <ranges>
 #include <chrono>
 #include <random>
 #include <span>
@@ -28,6 +29,7 @@
 #include <tuple>
 #include <type_traits>
 #include <typeindex>
+#include <typeinfo>
 #include <unordered_map>
 #include <utility>
 #include <variant>
@@ -592,7 +594,7 @@ struct mesh_data
         return vertexCount != 0 && indexCount != 0;
     }
 };
-inline constexpr mesh_data kQuadMesh{4, 0, 0, 6};
+constexpr mesh_data kQuadMesh{4, 0, 0, 6};
 
 #include "test_ui_ability19_dao.hpp"
 #include "test_ui_ability7_shader_buffers.hpp"
@@ -683,7 +685,7 @@ namespace shader_instance
         Hit hit{};
     };
 
-    [[nodiscard]] inline ShapeLayers split(const shader_data::Shape &in) noexcept
+    [[nodiscard]] constexpr ShapeLayers split(const shader_data::Shape &in) noexcept
     {
         ShapeLayers out{};
         out.mvp.model = in.model;
@@ -706,7 +708,7 @@ namespace shader_instance
         return out;
     }
 
-    [[nodiscard]] inline shader_data::Shape assemble(const ShapeLayers &in) noexcept
+    [[nodiscard]] constexpr shader_data::Shape assemble(const ShapeLayers &in) noexcept
     {
         shader_data::Shape out{};
         out.model = in.mvp.model;
@@ -769,7 +771,7 @@ namespace shader_instance
         Hit hit{};
     };
 
-    [[nodiscard]] inline PathFillLayers split(const shader_data::PathFill &in) noexcept
+    [[nodiscard]] constexpr PathFillLayers split(const shader_data::PathFill &in) noexcept
     {
         PathFillLayers out{};
         out.mvp.model = in.model;
@@ -786,7 +788,8 @@ namespace shader_instance
         return out;
     }
 
-    [[nodiscard]] inline shader_data::PathFill assemble(const PathFillLayers &in) noexcept
+    [[nodiscard]] constexpr shader_data::PathFill assemble(
+        const PathFillLayers &in) noexcept
     {
         shader_data::PathFill out{};
         out.model = in.mvp.model;
@@ -845,7 +848,7 @@ namespace shader_instance
         Hit hit{};
     };
 
-    [[nodiscard]] inline PathStrokeLayers split(
+    [[nodiscard]] constexpr PathStrokeLayers split(
         const shader_data::PathStroke &in) noexcept
     {
         PathStrokeLayers out{};
@@ -865,7 +868,7 @@ namespace shader_instance
         return out;
     }
 
-    [[nodiscard]] inline shader_data::PathStroke assemble(
+    [[nodiscard]] constexpr shader_data::PathStroke assemble(
         const PathStrokeLayers &in) noexcept
     {
         shader_data::PathStroke out{};
@@ -941,7 +944,7 @@ namespace shader_instance
         Hit hit{};
     };
 
-    [[nodiscard]] inline TexQuadLayers split(const shader_data::TexQuad &in) noexcept
+    [[nodiscard]] constexpr TexQuadLayers split(const shader_data::TexQuad &in) noexcept
     {
         TexQuadLayers out{};
         out.mvp.model = in.model;
@@ -967,7 +970,8 @@ namespace shader_instance
         return out;
     }
 
-    [[nodiscard]] inline shader_data::TexQuad assemble(const TexQuadLayers &in) noexcept
+    [[nodiscard]] constexpr shader_data::TexQuad assemble(
+        const TexQuadLayers &in) noexcept
     {
         shader_data::TexQuad out{};
         out.model = in.mvp.model;
@@ -1036,7 +1040,7 @@ namespace shader_instance
         Hit hit{};
     };
 
-    [[nodiscard]] inline BlurQuadLayers split(const shader_data::BlurQuad &in) noexcept
+    [[nodiscard]] constexpr BlurQuadLayers split(const shader_data::BlurQuad &in) noexcept
     {
         BlurQuadLayers out{};
         out.mvp.model = in.model;
@@ -1052,7 +1056,8 @@ namespace shader_instance
         return out;
     }
 
-    [[nodiscard]] inline shader_data::BlurQuad assemble(const BlurQuadLayers &in) noexcept
+    [[nodiscard]] constexpr shader_data::BlurQuad assemble(
+        const BlurQuadLayers &in) noexcept
     {
         shader_data::BlurQuad out{};
         out.model = in.mvp.model;
@@ -1108,7 +1113,7 @@ namespace shader_instance
         Hit hit{};
     };
 
-    [[nodiscard]] inline ColorMatrixLayers split(
+    [[nodiscard]] constexpr ColorMatrixLayers split(
         const shader_data::ColorMatrix &in) noexcept
     {
         ColorMatrixLayers out{};
@@ -1126,7 +1131,7 @@ namespace shader_instance
         return out;
     }
 
-    [[nodiscard]] inline shader_data::ColorMatrix assemble(
+    [[nodiscard]] constexpr shader_data::ColorMatrix assemble(
         const ColorMatrixLayers &in) noexcept
     {
         shader_data::ColorMatrix out{};
@@ -1183,7 +1188,8 @@ namespace shader_instance
         Hit hit{};
     };
 
-    [[nodiscard]] inline NoiseQuadLayers split(const shader_data::NoiseQuad &in) noexcept
+    [[nodiscard]] constexpr NoiseQuadLayers split(
+        const shader_data::NoiseQuad &in) noexcept
     {
         NoiseQuadLayers out{};
         out.mvp.model = in.model;
@@ -1199,7 +1205,7 @@ namespace shader_instance
         return out;
     }
 
-    [[nodiscard]] inline shader_data::NoiseQuad assemble(
+    [[nodiscard]] constexpr shader_data::NoiseQuad assemble(
         const NoiseQuadLayers &in) noexcept
     {
         shader_data::NoiseQuad out{};
@@ -1253,7 +1259,7 @@ namespace shader_instance
         Hit hit{};
     };
 
-    [[nodiscard]] inline GradientQuadLayers split(
+    [[nodiscard]] constexpr GradientQuadLayers split(
         const shader_data::GradientQuad &in) noexcept
     {
         GradientQuadLayers out{};
@@ -1272,7 +1278,7 @@ namespace shader_instance
         return out;
     }
 
-    [[nodiscard]] inline shader_data::GradientQuad assemble(
+    [[nodiscard]] constexpr shader_data::GradientQuad assemble(
         const GradientQuadLayers &in) noexcept
     {
         shader_data::GradientQuad out{};
@@ -1338,7 +1344,7 @@ namespace shader_instance
         Hit hit{};
     };
 
-    [[nodiscard]] inline FilterQuadLayers split(
+    [[nodiscard]] constexpr FilterQuadLayers split(
         const shader_data::FilterQuad &in) noexcept
     {
         FilterQuadLayers out{};
@@ -1359,7 +1365,7 @@ namespace shader_instance
         return out;
     }
 
-    [[nodiscard]] inline shader_data::FilterQuad assemble(
+    [[nodiscard]] constexpr shader_data::FilterQuad assemble(
         const FilterQuadLayers &in) noexcept
     {
         shader_data::FilterQuad out{};
@@ -1424,7 +1430,7 @@ namespace shader_instance
         Hit hit{};
     };
 
-    [[nodiscard]] inline MeshQuadLayers split(const shader_data::MeshQuad &in) noexcept
+    [[nodiscard]] constexpr MeshQuadLayers split(const shader_data::MeshQuad &in) noexcept
     {
         MeshQuadLayers out{};
         out.mvp.model = in.model;
@@ -1441,7 +1447,8 @@ namespace shader_instance
         return out;
     }
 
-    [[nodiscard]] inline shader_data::MeshQuad assemble(const MeshQuadLayers &in) noexcept
+    [[nodiscard]] constexpr shader_data::MeshQuad assemble(
+        const MeshQuadLayers &in) noexcept
     {
         shader_data::MeshQuad out{};
         out.model = in.mvp.model;
@@ -1465,14 +1472,14 @@ namespace shader_instance
 
     namespace test
     {
-        inline void fill_matrix(glm::mat4 &m, float base) noexcept
+        constexpr void fill_matrix(glm::mat4 &m, float base) noexcept
         {
             for (int c = 0; c < 4; ++c)
                 for (int r = 0; r < 4; ++r)
                     m[c][r] = base + static_cast<float>(c * 4 + r);
         }
 
-        inline void fill_uv(UvTransform &uv, float base) noexcept
+        constexpr void fill_uv(UvTransform &uv, float base) noexcept
         {
             uv.scale = {base, base + 1.0F};
             uv.offset = {base + 2.0F, base + 3.0F};
@@ -1660,7 +1667,7 @@ namespace shader_instance
         }
     } // namespace test
 
-    inline int selftest()
+    constexpr int selftest()
     {
         int fails = 0;
         const auto check = [&](std::string_view what, bool ok) {
@@ -2635,7 +2642,7 @@ namespace command
     };
 
     // 单线程录制：一个 recorder 顺序录每帧；GPU 侧按 frame 槽隔离。
-    inline command_recorder &globalRecorder() noexcept
+    constexpr command_recorder &globalRecorder() noexcept
     {
         static command_recorder value{};
         return value;
@@ -2695,7 +2702,7 @@ namespace command
     };
 
     template <class Tag>
-    inline constexpr outer_op op_v{outer_codec<Tag>::type, outer_codec<Tag>::parse};
+    constexpr outer_op op_v{outer_codec<Tag>::type, outer_codec<Tag>::parse};
 
     struct command_recorder_outer
     {
@@ -2874,7 +2881,7 @@ namespace command
     };
 
     // ── 帧级：[beginRendering, endRendering] 及 outer 记录 ──────────────────
-    inline constexpr std::uint32_t no_scope = 0xFFFFFFFFu;
+    constexpr std::uint32_t no_scope = 0xFFFFFFFFu;
 
     struct scope_info
     {
@@ -4260,13 +4267,13 @@ struct text_line
 {
     std::vector<text_glyph> glyphs;
 };
-inline std::unordered_map<char32_t, text_glyph> &uiAsciiGlyphs() noexcept
+constexpr std::unordered_map<char32_t, text_glyph> &uiAsciiGlyphs() noexcept
 {
     static std::unordered_map<char32_t, text_glyph> glyphs;
     return glyphs;
 }
 
-inline std::array<text_line, 4> &uiUnicodeLines() noexcept
+constexpr std::array<text_line, 4> &uiUnicodeLines() noexcept
 {
     static std::array<text_line, 4> lines;
     return lines;
@@ -10162,7 +10169,7 @@ namespace intent
     //   也不要让人撞一屏模板展开。要放宽：先把 validate 的 Kahn 改成 O(n+E)，
     //   再把这个数调大。
     // ═══════════════════════════════════════════════════════════════════
-    inline constexpr std::size_t max_kinds = 64;
+    constexpr std::size_t max_kinds = 64;
 
     // ═══════════════════════════════════════════════════════════════════
     // 4.5 传递闭包（位行 Warshall）：i→k、k→j ⇒ i→j
@@ -10755,7 +10762,7 @@ namespace gesture
     };
 
     template <class T>
-    inline constexpr bool is_none_payload = std::is_same_v<T, none_payload>;
+    constexpr bool is_none_payload = std::is_same_v<T, none_payload>;
 
     namespace state
     {
@@ -11485,10 +11492,10 @@ namespace render
 //diff: [test_intent] end
 namespace app
 {
-    inline constexpr std::int64_t click_max_ms = 250;
-    inline constexpr std::int64_t dbl_gap_ms = 300;
-    inline constexpr std::int64_t triple_gap_ms = 250;
-    inline constexpr double drag_slop_px = 4.0;
+    constexpr std::int64_t click_max_ms = 250;
+    constexpr std::int64_t dbl_gap_ms = 300;
+    constexpr std::int64_t triple_gap_ms = 250;
+    constexpr double drag_slop_px = 4.0;
     using intent::time_point;
 
     struct policy
@@ -11542,7 +11549,7 @@ namespace app
         };
     };
 
-    inline time_point elapsed_ms() noexcept
+    constexpr time_point elapsed_ms() noexcept
     {
         static const auto t0 = std::chrono::steady_clock::now();
         return std::chrono::duration_cast<time_point>(std::chrono::steady_clock::now() -
@@ -11707,7 +11714,7 @@ namespace table_ui
         }
     };
 
-    inline constexpr std::string_view kBackendResponseJson = R"json(
+    constexpr std::string_view kBackendResponseJson = R"json(
     {
     "columns": [
         { "key": "id",          "title": "ID",       "type": "int" },
@@ -11758,14 +11765,14 @@ namespace table_ui
     namespace field_detail
     {
         template <class T>
-        inline constexpr bool is_char_array_v = false;
+        constexpr bool is_char_array_v = false;
         template <std::size_t N>
-        inline constexpr bool is_char_array_v<char[N]> = true;
+        constexpr bool is_char_array_v<char[N]> = true;
 
         template <class T>
-        inline constexpr bool is_optional_v = false;
+        constexpr bool is_optional_v = false;
         template <class T>
-        inline constexpr bool is_optional_v<std::optional<T>> = true;
+        constexpr bool is_optional_v<std::optional<T>> = true;
     } // namespace field_detail
 
     // ═════════════════════════════════════════════════════════════════════
@@ -11958,7 +11965,7 @@ namespace table_ui
     // 解释权在 CPU：这三个数怎么读，由写 [column, element] 的人决定。
     // 着色器对这四个字一个字节的解释都没有，只做 outPicking = inst.hover。
     // ═══════════════════════════════════════════════════════════════════════
-    inline constexpr std::uint32_t hover_no_index = shader_data::hover_invalid;
+    constexpr std::uint32_t hover_no_index = shader_data::hover_invalid;
 
     // ═══════════════════════════════════════════════════════════════════════
     // 表格滚动 / resize 总纲
@@ -12048,12 +12055,12 @@ namespace table_ui
         table_policy policy{};
     };
 
-    inline constexpr std::uint32_t column_bar = 8;
-    inline constexpr std::uint32_t bar_track = 0;
-    inline constexpr std::uint32_t bar_thumb = 1;
-    inline constexpr std::uint32_t hbar_track = 2;
-    inline constexpr std::uint32_t hbar_thumb = 3;
-    inline constexpr std::uint32_t resize_grip = 4;
+    constexpr std::uint32_t column_bar = 8;
+    constexpr std::uint32_t bar_track = 0;
+    constexpr std::uint32_t bar_thumb = 1;
+    constexpr std::uint32_t hbar_track = 2;
+    constexpr std::uint32_t hbar_thumb = 3;
+    constexpr std::uint32_t resize_grip = 4;
 
     using rect_ui = ui_dao::rect_px;
 
@@ -12162,7 +12169,7 @@ namespace table_ui
 
         // hover_data 的唯一合成函数：table 拥有 element/row/column/object 协议。
         // 0 是合法值；hover_no_index (0xFFFFFFFF) 才表示该维不存在。
-        [[nodiscard]] inline constexpr shader_data::hover_data make_hover(
+        [[nodiscard]] constexpr shader_data::hover_data make_hover(
             std::uint32_t element, std::uint32_t row, std::uint32_t column,
             std::uint32_t object) noexcept
         {
@@ -12170,7 +12177,7 @@ namespace table_ui
         }
 
         // hover_data → 逻辑组件 part；只有 column_bar 段才算 chrome。
-        [[nodiscard]] inline part part_from_hover(
+        [[nodiscard]] constexpr part part_from_hover(
             const shader_data::hover_data &r) noexcept
         {
             if (r.z != column_bar)
@@ -12193,7 +12200,7 @@ namespace table_ui
         }
 
         // hover_data → cell(row,column)；chrome 不算 cell；header 用 row=no_index。
-        [[nodiscard]] inline cell cell_from_hover(
+        [[nodiscard]] constexpr cell cell_from_hover(
             const shader_data::hover_data &r) noexcept
         {
             if (r.z == hover_no_index || r.z == column_bar)
@@ -12228,7 +12235,7 @@ namespace table_ui
         using target = std::variant<none_target, surface_target, header_target,
                                     body_target, bar_target, grip_target>;
 
-        [[nodiscard]] inline target target_from_hover(
+        [[nodiscard]] constexpr target target_from_hover(
             const shader_data::hover_data &r) noexcept
         {
             if (r.w == hover_no_index)
@@ -12856,7 +12863,7 @@ namespace table_ui
 
     // 列数从输入的 columns 数组推出：backend 不用再为框架声明 column_count。
     template <class Impl>
-    inline constexpr std::size_t table_input_column_count =
+    constexpr std::size_t table_input_column_count =
         std::tuple_size_v<std::remove_cvref_t<decltype(std::declval<Impl &>().columns)>>;
 
     namespace table
@@ -13174,9 +13181,9 @@ namespace table_ui
     namespace table_geometry
     {
         // UI 逻辑矩形 → framebuffer scissor；fb 与 screen 不同尺寸时按比例换算。
-        [[nodiscard]] inline VkRect2D to_scissor(const rect_ui &r, float screen_w,
-                                                 float screen_h, float fb_w,
-                                                 float fb_h) noexcept
+        [[nodiscard]] constexpr VkRect2D to_scissor(const rect_ui &r, float screen_w,
+                                                    float screen_h, float fb_w,
+                                                    float fb_h) noexcept
         {
             const float sx = fb_w > 0.0F ? fb_w / screen_w : 1.0F;
             const float sy = fb_h > 0.0F ? fb_h / screen_h : 1.0F;
@@ -13194,7 +13201,7 @@ namespace table_ui
         // 内容事实：view 的行数 + 选中列宽 → rows/content_w/content_h/col_w。
         // 不写 layout、不写 columns、不读 scroll。
         template <class View, std::size_t N, table::core::Schema Specs>
-        [[nodiscard]] inline table_content_metrics<N> metrics(
+        [[nodiscard]] constexpr table_content_metrics<N> metrics(
             const View &view, const table_columns<N> &columns, const Specs &column_specs,
             const table_style &layout) noexcept
         {
@@ -13215,7 +13222,7 @@ namespace table_ui
         // resize 输出：表框/表体/列位置/两个 scissor。
         // 输入只有 owner + size + metrics + columns；不读 scroll。
         template <std::size_t N>
-        [[nodiscard]] inline table_layout<N> layout(
+        [[nodiscard]] constexpr table_layout<N> layout(
             const ui_new::Widget *owner, const table_size_intent &size,
             const table_content_metrics<N> &metrics, const table_columns<N> &columns,
             const table_style &cfg, float screen_w, float screen_h, float fb_w,
@@ -13249,7 +13256,7 @@ namespace table_ui
 
         // layout + scroll_x → 屏幕列几何；只读派生，不写 frame。
         template <std::size_t N>
-        [[nodiscard]] inline table_column_geometry<N> column_geometry(
+        [[nodiscard]] constexpr table_column_geometry<N> column_geometry(
             const table_layout<N> &vp, const table_content_metrics<N> &metrics,
             float scroll_x) noexcept
         {
@@ -13264,7 +13271,7 @@ namespace table_ui
 
         // 滚动上限：content - viewport；同时给出是否出现两条滚动条。
         template <std::size_t N>
-        [[nodiscard]] inline scroll_limits limits(
+        [[nodiscard]] constexpr scroll_limits limits(
             const table_layout<N> &vp, const table_content_metrics<N> &metrics) noexcept
         {
             scroll_limits e{};
@@ -13276,8 +13283,8 @@ namespace table_ui
         }
 
         // 每帧归一化：先 clamp 当前/目标，再向目标缓动；只改 scroll intent。
-        inline void normalize_scroll(table_scroll_intent &s, const scroll_limits &e,
-                                     float dt, const table_policy &policy) noexcept
+        constexpr void normalize_scroll(table_scroll_intent &s, const scroll_limits &e,
+                                        float dt, const table_policy &policy) noexcept
         {
             s.target_x = std::clamp(s.target_x, 0.0, double(e.max_scroll_x));
             s.target_y = std::clamp(s.target_y, 0.0, double(e.max_scroll_y));
@@ -13296,7 +13303,7 @@ namespace table_ui
         // view + layout + scroll → 可见/预渲染窗口 [first, count)。
         // 像素滚动靠 first/frac_y；capacity+1 是 overscan，不是内容。
         template <class View, std::size_t N>
-        [[nodiscard]] inline range_window<View> window(
+        [[nodiscard]] constexpr range_window<View> window(
             const View &view, const table_layout<N> &vp,
             const table_content_metrics<N> &metrics, const table_scroll_intent &s,
             const table_style &cfg, const table_policy &policy) noexcept
@@ -13322,10 +13329,11 @@ namespace table_ui
         // 单个滚动条组件：layout + limits + scroll → track/thumb。
         // 几何与状态分离：这里只算几何，hover/active 由 frame 从 pointer 派生。
         template <std::size_t N>
-        [[nodiscard]] inline scroll_bar bar(bar_axis axis, const table_layout<N> &layout,
-                                            const scroll_limits &limits,
-                                            const table_scroll_intent &scroll,
-                                            const table_style &cfg) noexcept
+        [[nodiscard]] constexpr scroll_bar bar(bar_axis axis,
+                                               const table_layout<N> &layout,
+                                               const scroll_limits &limits,
+                                               const table_scroll_intent &scroll,
+                                               const table_style &cfg) noexcept
         {
             scroll_bar bar{};
             bar.axis = axis;
@@ -13364,8 +13372,8 @@ namespace table_ui
 
         // resize 手柄几何：只依赖 layout；右下角固定 config.layout.corner。
         template <std::size_t N>
-        [[nodiscard]] inline table_resize_grip grip(const table_layout<N> &layout,
-                                                    const table_style &cfg) noexcept
+        [[nodiscard]] constexpr table_resize_grip grip(const table_layout<N> &layout,
+                                                       const table_style &cfg) noexcept
         {
             table_resize_grip grip{};
             grip.rect = {layout.table.x + layout.table.w - cfg.corner,
@@ -13381,13 +13389,13 @@ namespace table_ui
         // 一帧的组合根：metrics → layout → limits → normalize → window → bars/grip → pointer 派生。
         // 只有这里按依赖顺序调用；render/hit 不再派生。
         template <class View, std::size_t N, table::core::Schema Specs>
-        inline void update(const ui_new::Widget *owner, const View &view,
-                           const table_columns<N> &columns, const Specs &column_specs,
-                           const table_config &config, const table_size_intent &size,
-                           table_scroll_intent &scroll,
-                           const table_protocol::pointer_state &pointer,
-                           table_frame<View, N> &frame, float screen_w, float screen_h,
-                           float fb_w, float fb_h, float dt) noexcept
+        constexpr void update(const ui_new::Widget *owner, const View &view,
+                              const table_columns<N> &columns, const Specs &column_specs,
+                              const table_config &config, const table_size_intent &size,
+                              table_scroll_intent &scroll,
+                              const table_protocol::pointer_state &pointer,
+                              table_frame<View, N> &frame, float screen_w, float screen_h,
+                              float fb_w, float fb_h, float dt) noexcept
         {
             frame.metrics = metrics(view, columns, column_specs, config.layout);
             frame.layout = layout(owner, size, frame.metrics, columns, config.layout,
@@ -13434,7 +13442,7 @@ namespace table_ui
     {
         // 纯几何命中：grip；有效命中 z=column_bar，未命中返回 hover_none。
         template <class View, std::size_t N>
-        [[nodiscard]] inline shader_data::hover_data hit_grip(
+        [[nodiscard]] constexpr shader_data::hover_data hit_grip(
             const table_frame<View, N> &f, double x, double y,
             std::uint32_t object) noexcept
         {
@@ -13449,7 +13457,7 @@ namespace table_ui
 
         // 纯几何命中：先 track，再判断 thumb；未命中返回 hover_none。
         template <class View, std::size_t N>
-        [[nodiscard]] inline shader_data::hover_data hit_bars(
+        [[nodiscard]] constexpr shader_data::hover_data hit_bars(
             const table_frame<View, N> &f, double x, double y,
             std::uint32_t object) noexcept
         {
@@ -13470,14 +13478,14 @@ namespace table_ui
         }
 
         template <class Self>
-        [[nodiscard]] inline auto &bar_for(Self &self, bar_axis axis) noexcept
+        [[nodiscard]] constexpr auto &bar_for(Self &self, bar_axis axis) noexcept
         {
             return axis == bar_axis::vertical ? self.table.frame.vbar
                                               : self.table.frame.hbar;
         }
 
         template <class Self, class Event>
-        inline void wheel(Self &self, const Event &e, bool horizontal) noexcept
+        constexpr void wheel(Self &self, const Event &e, bool horizontal) noexcept
         {
             auto &f = self.table.frame;
             if (!f.valid)
@@ -13495,7 +13503,7 @@ namespace table_ui
         }
 
         template <class Self, class Event>
-        inline void page(Self &self, bar_axis axis, const Event &e) noexcept
+        constexpr void page(Self &self, bar_axis axis, const Event &e) noexcept
         {
             auto &f = self.table.frame;
             if (!f.valid)
@@ -13508,7 +13516,7 @@ namespace table_ui
 
         // 每个 on_xxx 只转发到 target；target 由 hover_data 解释。
         template <class Self, class Event, class Target>
-        inline void on_wheel(Self &self, const Target &target, const Event &e) noexcept
+        constexpr void on_wheel(Self &self, const Target &target, const Event &e) noexcept
         {
             if constexpr (std::is_same_v<Target, table_protocol::none_target> ||
                           std::is_same_v<Target, table_protocol::grip_target>)
@@ -13520,7 +13528,7 @@ namespace table_ui
         }
 
         template <class Self, class Event, class Target>
-        inline void on_click(Self &self, const Target &target, const Event &e) noexcept
+        constexpr void on_click(Self &self, const Target &target, const Event &e) noexcept
         {
             if constexpr (std::is_same_v<Target, table_protocol::bar_target>)
             {
@@ -13538,8 +13546,8 @@ namespace table_ui
         }
 
         template <class Self, class Event, class Target>
-        inline void on_right_click(Self &self, const Target &target,
-                                   const Event &e) noexcept
+        constexpr void on_right_click(Self &self, const Target &target,
+                                      const Event &e) noexcept
         {
             if constexpr (std::is_same_v<Target, table_protocol::header_target> ||
                           std::is_same_v<Target, table_protocol::body_target>)
@@ -13552,8 +13560,8 @@ namespace table_ui
         }
 
         template <class Self, class Event, class Target>
-        inline void on_triple_click(Self &self, const Target &target,
-                                    const Event &e) noexcept
+        constexpr void on_triple_click(Self &self, const Target &target,
+                                       const Event &e) noexcept
         {
             if constexpr (std::is_same_v<Target, table_protocol::bar_target>)
             {
@@ -13571,8 +13579,8 @@ namespace table_ui
         }
 
         template <class Self, class Event, class Target>
-        inline void on_double_click(Self &self, const Target &target,
-                                    const Event &e) noexcept
+        constexpr void on_double_click(Self &self, const Target &target,
+                                       const Event &e) noexcept
         {
             if constexpr (std::is_same_v<Target, table_protocol::bar_target>)
             {
@@ -13590,8 +13598,8 @@ namespace table_ui
         }
 
         template <class Self, class Event, class Target>
-        inline void on_drag_begin(Self &self, const Target &target,
-                                  const Event &e) noexcept
+        constexpr void on_drag_begin(Self &self, const Target &target,
+                                     const Event &e) noexcept
         {
             auto &d = self.table.drag_intent;
             d = {};
@@ -13622,8 +13630,8 @@ namespace table_ui
         }
 
         template <class Self, class Event, class Target>
-        inline void on_drag_move(Self &self, const Target &target,
-                                 const Event &e) noexcept
+        constexpr void on_drag_move(Self &self, const Target &target,
+                                    const Event &e) noexcept
         {
             if constexpr (std::is_same_v<Target, table_protocol::bar_target>)
             {
@@ -13648,7 +13656,8 @@ namespace table_ui
         }
 
         template <class Self, class Event, class Target>
-        inline void on_drag_end(Self &self, const Target &target, const Event &e) noexcept
+        constexpr void on_drag_end(Self &self, const Target &target,
+                                   const Event &e) noexcept
         {
             if constexpr (std::is_same_v<Target, table_protocol::bar_target>)
             {
@@ -13666,7 +13675,7 @@ namespace table_ui
 
         // 命中顺序是表格 chrome 规则：grip 优先，其次 bars；否则回退 GPU hover。
         template <class View, std::size_t N>
-        [[nodiscard]] inline shader_data::hover_data table_hit_chrome(
+        [[nodiscard]] constexpr shader_data::hover_data table_hit_chrome(
             const table_frame<View, N> &f, double x, double y,
             std::uint32_t object) noexcept
         {
@@ -13678,7 +13687,7 @@ namespace table_ui
 
         // 按下才固化 press target：click/drag/active 都以它为起点。
         template <class Self>
-        inline void pointer_down(Self &self, double x, double y) noexcept
+        constexpr void pointer_down(Self &self, double x, double y) noexcept
         {
             const std::uint32_t object =
                 self.hover_fn ? self.hover_fn.entity() : hover_no_index;
@@ -13689,14 +13698,14 @@ namespace table_ui
         }
 
         template <class Self>
-        inline void pointer_up(Self &self) noexcept
+        constexpr void pointer_up(Self &self) noexcept
         {
             self.table.pointer_state.pressed = false;
         }
 
         // 原始 button event 只维护 press 相位；click/drag/right_click 在之后再转发。
         template <class Self, class Event>
-        inline void pointer_button(Self &self, const Event &e) noexcept
+        constexpr void pointer_button(Self &self, const Event &e) noexcept
         {
             const bool left = e.button == MouseButtons::eMOUSE_BUTTON_LEFT;
             const bool right = e.button == MouseButtons::eMOUSE_BUTTON_RIGHT;
@@ -13729,7 +13738,7 @@ namespace table_ui
     }
 
     template <class Row>
-    inline constexpr std::size_t table_column_count =
+    constexpr std::size_t table_column_count =
         mcs::vulkan::meta::static_nsdms_of(^^Row).size();
 
     // row_type 的成员名 → 列下标；列 id 不再手写。
@@ -14659,7 +14668,7 @@ namespace table_ui
     // header→body 相位顺序；Impl 只生产两个相位的内容，经同一个 DrawSink 提交。
     // 也供 headless 测试直接传入 mock sink 验证 UI + 非 UI 命令边界。
     template <class Self, class Sink>
-    inline void table_render(Self &self, ui_new::ScreenWidget *screen, Sink &sink)
+    constexpr void table_render(Self &self, ui_new::ScreenWidget *screen, Sink &sink)
     {
         static_assert(table::DrawSink<Sink>);
         using Backend = std::remove_cvref_t<decltype(self.table.impl)>;
@@ -14706,8 +14715,8 @@ namespace table_ui
     // 再由 table 统一处理列子集、递增 revision、重建 view_cache、清
     // pointer_state、更新 frame。Impl 不接触 revision/view 缓存/指针状态。
     template <class Self>
-    inline void table_tick(Self &self, ui_new::ScreenWidget *screen,
-                           ui_new::Widget *owner, render_context &ctx)
+    constexpr void table_tick(Self &self, ui_new::ScreenWidget *screen,
+                              ui_new::Widget *owner, render_context &ctx)
     {
         using Backend = std::remove_cvref_t<decltype(self.table.impl)>;
 
@@ -14902,7 +14911,7 @@ namespace table_ui
     static_assert(table::impl::Events<test_backend>);
     static_assert(table::impl::Input<test_backend>);
 
-    inline test_backend make_test_backend()
+    constexpr test_backend make_test_backend()
     {
         test_backend impl{};
         impl.columns[0] = {"id", 80.0F, false};
@@ -15106,7 +15115,7 @@ namespace table_ui
     // --selftest：table 框架 headless 自测。
     // 不创建 GLFW 窗口、不创建 Vulkan 设备，直接驱动 aggregate 方法。
     // ═══════════════════════════════════════════════════════════════════════
-    inline int selftest()
+    constexpr int selftest()
     {
         int fails = 0;
         const auto check = [&](std::string_view what, bool ok) {
@@ -15381,7 +15390,7 @@ namespace table_ui
             float h;
         };
 
-        inline float measure_ascii(std::string_view text, float px)
+        constexpr float measure_ascii(std::string_view text, float px)
         {
             const auto &glyphs = uiAsciiGlyphs();
             float total = 0.0F;
@@ -15397,9 +15406,9 @@ namespace table_ui
             return total * px;
         }
 
-        inline void emit_ascii(std::string_view text, float x, float baseline, float px,
-                               glm::vec4 color, const ui_dao::view &view,
-                               render_context &ctx)
+        constexpr void emit_ascii(std::string_view text, float x, float baseline,
+                                  float px, glm::vec4 color, const ui_dao::view &view,
+                                  render_context &ctx)
         {
             const auto &glyphs = uiAsciiGlyphs();
             float pen = x;
@@ -15441,9 +15450,9 @@ namespace table_ui
             }
         }
 
-        inline void emit_fitted(std::string_view text, float x, float baseline, float px,
-                                float max_w, glm::vec4 color, const ui_dao::view &view,
-                                render_context &ctx)
+        constexpr void emit_fitted(std::string_view text, float x, float baseline,
+                                   float px, float max_w, glm::vec4 color,
+                                   const ui_dao::view &view, render_context &ctx)
         {
             if (text.empty() || max_w <= 0.0F)
                 return;
@@ -15586,15 +15595,15 @@ namespace table_ui
             std::string value_text;
         };
 
-        inline process_render_row compose_cell(const process_row &raw,
-                                               const process_recipe &recipe)
+        constexpr process_render_row compose_cell(const process_row &raw,
+                                                  const process_recipe &recipe)
         {
             return process_render_row{raw, recipe.meta, recipe.format, recipe.style,
                                       recipe.format(raw.usage)};
         }
 
-        inline resource_render_row compose_cell(const resource_row &raw,
-                                                const resource_recipe &recipe)
+        constexpr resource_render_row compose_cell(const resource_row &raw,
+                                                   const resource_recipe &recipe)
         {
             return resource_render_row{raw, recipe.meta, recipe.format, recipe.style,
                                        recipe.format(raw.value)};
@@ -15625,10 +15634,10 @@ namespace table_ui
             }
         };
 
-        inline void paint_process_column(const process_data &data,
-                                         const process_recipe &recipe,
-                                         const column_layout &layout, render_context &ctx,
-                                         const ui_dao::view &view)
+        constexpr void paint_process_column(const process_data &data,
+                                            const process_recipe &recipe,
+                                            const column_layout &layout,
+                                            render_context &ctx, const ui_dao::view &view)
         {
             const float pad = 12.0F;
             const float header_h = 30.0F;
@@ -15918,10 +15927,11 @@ namespace table_ui
             }
         }
 
-        inline void paint_resource_column(const resource_data &data,
-                                          const resource_recipe &recipe,
-                                          const column_layout &layout,
-                                          render_context &ctx, const ui_dao::view &view)
+        constexpr void paint_resource_column(const resource_data &data,
+                                             const resource_recipe &recipe,
+                                             const column_layout &layout,
+                                             render_context &ctx,
+                                             const ui_dao::view &view)
         {
             const float pad = 12.0F;
             const float header_h = 30.0F;
@@ -16104,7 +16114,7 @@ namespace table_ui
             }
         }
 
-        inline process_recipe make_process_recipe(texture_ref avatar)
+        constexpr process_recipe make_process_recipe(texture_ref avatar)
         {
             return process_recipe{
                 column_meta{"PROCESS", "name"},
@@ -16123,7 +16133,7 @@ namespace table_ui
             };
         }
 
-        inline resource_recipe make_resource_recipe()
+        constexpr resource_recipe make_resource_recipe()
         {
             return resource_recipe{
                 column_meta{"RESOURCES", "label"},
@@ -16153,8 +16163,7 @@ namespace table_ui
         std::array<std::array<selector_fn_t, lane_count>, selector_count> fn{};
         // fn == nullptr 表示该 selector 在此 lane 上为恒等投影。
 
-        void set(auto slot, auto lane, void *state,
-                 selector_fn_t callback) noexcept
+        void set(auto slot, auto lane, void *state, selector_fn_t callback) noexcept
         {
             const auto s = static_cast<std::size_t>(slot);
             const auto l = static_cast<std::size_t>(lane);
@@ -16170,6 +16179,558 @@ namespace table_ui
                 fn[s][l](data[s][l], layer);
         }
     };
+    // ═════════════════════════════════════════════════════════════════════
+    // 通用 table view/range 访问层。
+    //
+    // 这里只定义“表/列如何被外部只读访问”的公共形状，不出现
+    // process_column / resource_column / table2 私有实现类型：
+    //   table_access::table_view<MaxColumns>  表实例上的非拥有、有界列视图
+    //   table_access::column_view             当前可见列（物理 id / 可见位置 / row 数）
+    //   table_access::row_view                列内 0-based 行访问入口
+    //   table_access::access_result           统一类型擦除只读结果（借用）
+    //   table_access::access_key              static_string / 函数指针 / slot 三种 key
+    //   table_access::table_view_like         不依赖具体列类型的 view/range 概念
+    //
+    // 可访问列集合由 column_types / max_table_columns / table_columns（列 handle
+    // 注册 access descriptor）与 table 当前可见列配置共同决定；table_view /
+    // column_view 不硬编码 process/resource 业务字段，也不从 impl 类型名或
+    // 运行时字符串表推断可访问项。
+    //
+    // 生命周期与语义（所有新类型共同契约）：
+    //   * 所有 view / result 都是借用：不拥有 table、列、行、layer 或 impl 数据。
+    //   * table_view 在取得时快照当前可见列配置、列顺序与各列 row 数；之后列
+    //     顺序、可见性或列视图变化不会自动更新这份元数据，调用方必须重新取得
+    //     view。行数据本身在 access 时从 impl 当前数据借用，不复制进 view。
+    //   * view 绑定取得它的 table_impl 对象地址；table 被移动、销毁或列数据
+    //     重建后，旧 view 与旧 access_result 失效，调用方不得继续使用。
+    //   * access_result 借用 impl 当前持有的只读对象，不拥有、不复制；impl 重建
+    //     数据后旧 result 失效。调用方按 access key 的约定用 as<T>() 取值，类型
+    //     不匹配或无效时 as<T>() 返回 nullptr。
+    //   * 无效访问（越界可见列 / 把隐藏列物理 id 当可见索引 / 越界 row / 未知
+    //     key / 空函数指针 / 不匹配的列 handle）一律返回确定的无效结果：不抛
+    //     异常、不崩溃、不做堆分配。
+    //   * MaxColumns 只约束列容量（列维度定长数组）。行是列内运行时 0-based
+    //     下标，不同列允许有不同 row 数，不共享 row 轴，也不用 MaxColumns 定长化。
+    //   * 取得 view、迭代、按索引访问和 access 的路由层不做堆分配；impl 自己
+    //     构建/持有静态列视图时若需分配，由 impl 负责，不计入路由层。
+    //   * 本任务不实现共享 row 轴、table 级 layer store 或统一 plan；这些语义
+    //     不属于 view/access 层。
+    // ═════════════════════════════════════════════════════════════════════
+    namespace table_access
+    {
+        // 统一类型擦除只读访问结果。
+        // pointer/type 借用 impl 当前数据；valid 表示访问成功。
+        // 不拥有数据、不做堆分配、不暴露 column 私有类型。
+        struct access_result
+        {
+            const void *pointer{};
+            const std::type_info *type{};
+            bool valid{};
+
+            [[nodiscard]] constexpr explicit operator bool() const noexcept
+            {
+                return valid;
+            }
+            [[nodiscard]] constexpr bool has_value() const noexcept
+            {
+                return valid;
+            }
+            [[nodiscard]] constexpr const void *opaque() const noexcept
+            {
+                return valid ? pointer : nullptr;
+            }
+            template <class T>
+            [[nodiscard]] constexpr const T *as() const noexcept
+            {
+                if (!valid || pointer == nullptr || type == nullptr)
+                    return nullptr;
+                if (*type != typeid(T))
+                    return nullptr;
+                return static_cast<const T *>(pointer);
+            }
+        };
+
+        // 借用一个已存在的只读对象；值的具体类型只写入 result 的 type_info，
+        // 不写进公共接口签名。
+        template <class T>
+        [[nodiscard]] constexpr access_result borrow(const T &value) noexcept
+        {
+            return {std::addressof(value), &typeid(T), true};
+        }
+
+        // access key：外部指定“想访问 impl 内部哪一项”。三种形式都按 descriptor
+        // 的路由落到同一个 accessor 函数指针上，因此同一数据的不同 key 形式语义
+        // 完全一致。key 本身不硬编码任何列的业务字段，可访问项由各列 impl 的
+        // access_descriptor 声明。
+        // name 字段是借用 string_view，不复制字符串：编译期 make_access_entry
+        // 指向静态字符串；运行时 named() 的调用方必须保证该字符串存活到 access
+        // 调用结束（推荐直接用编译期 static_string 重载）。
+        struct access_key
+        {
+            enum class form : std::uint8_t
+            {
+                none = 0,
+                name,
+                function,
+                slot,
+            };
+
+            form kind{form::none};
+            std::string_view name{};
+            access_result (*read)(std::size_t row) noexcept {};
+            std::uint16_t slot_id{};
+
+            // 编译期 static_string key 的运行时载体（也允许显式传 string_view）。
+            [[nodiscard]] static constexpr access_key named(
+                std::string_view value) noexcept
+            {
+                return {form::name, value, nullptr, 0};
+            }
+            [[nodiscard]] static constexpr access_key function(
+                access_result (*fn)(std::size_t) noexcept) noexcept
+            {
+                return {form::function, {}, fn, 0};
+            }
+            [[nodiscard]] static constexpr access_key slot(std::uint16_t id) noexcept
+            {
+                return {form::slot, {}, nullptr, id};
+            }
+            [[nodiscard]] constexpr bool valid() const noexcept
+            {
+                switch (kind)
+                {
+                case form::name:
+                    return !name.empty();
+                case form::function:
+                    return read != nullptr;
+                case form::slot:
+                    return true;
+                default:
+                    return false;
+                }
+            }
+        };
+
+        // 一条可访问项：name（编译期注册）/ slot（固定容量 id）/ 非拥有只读
+        // accessor 函数指针。三者描述同一个 impl 内部对象。
+        struct access_entry
+        {
+            std::string_view name{};
+            access_result (*read)(std::size_t row) noexcept {};
+            std::uint16_t slot{};
+        };
+
+        // 一列的只读访问描述符：由 column impl 自己声明并注册到 table_column_handle。
+        // 行数也由列 impl 提供（列内 row 轴，不要求各列相同）。
+        struct column_access_descriptor
+        {
+            const access_entry *entries{};
+            std::size_t entry_count{};
+            std::size_t (*row_count)() noexcept {};
+        };
+
+        template <static_string Name>
+        [[nodiscard]] constexpr access_entry make_access_entry(
+            access_result (*read)(std::size_t) noexcept, std::uint16_t slot) noexcept
+        {
+            return {Name.view(), read, slot};
+        }
+
+        [[nodiscard]] constexpr access_result dispatch_entry(const access_entry &entry,
+                                                             std::size_t row) noexcept
+        {
+            if (entry.read == nullptr)
+                return {};
+            access_result result = entry.read(row);
+            if (!result.valid || result.pointer == nullptr || result.type == nullptr)
+                return {};
+            return result;
+        }
+
+        // 按 name / function / slot 找到同一描述符项再调用其 accessor。
+        // 先按 impl 当前 row_count 判断边界，旧 view 的 row 在数据重建后也不会
+        // 越界调用 impl。
+        [[nodiscard]] constexpr access_result dispatch_access(
+            const column_access_descriptor &descriptor, std::size_t row,
+            const access_key &key) noexcept
+        {
+            if (!key.valid() || descriptor.entries == nullptr ||
+                descriptor.entry_count == 0 || descriptor.row_count == nullptr)
+                return {};
+            if (row >= descriptor.row_count())
+                return {};
+            switch (key.kind)
+            {
+            case access_key::form::name: {
+                for (std::size_t i = 0; i < descriptor.entry_count; ++i)
+                    if (descriptor.entries[i].name == key.name)
+                        return dispatch_entry(descriptor.entries[i], row);
+                return {};
+            }
+            case access_key::form::function: {
+                if (key.read == nullptr)
+                    return {};
+                for (std::size_t i = 0; i < descriptor.entry_count; ++i)
+                    if (descriptor.entries[i].read == key.read)
+                        return dispatch_entry(descriptor.entries[i], row);
+                return {};
+            }
+            case access_key::form::slot: {
+                for (std::size_t i = 0; i < descriptor.entry_count; ++i)
+                    if (descriptor.entries[i].slot == key.slot_id)
+                        return dispatch_entry(descriptor.entries[i], row);
+                return {};
+            }
+            default:
+                return {};
+            }
+        }
+
+        // 列内一行（0-based row index）的只读访问入口。借用 table identity 与
+        // 列 descriptor；行为与 column_view::access 完全一致。
+        class row_view
+        {
+          public:
+            row_view() = default;
+            row_view(const void *table_identity,
+                     const column_access_descriptor *descriptor,
+                     std::size_t physical_column, std::size_t row) noexcept
+                : table_identity_(table_identity), descriptor_(descriptor),
+                  physical_column_(physical_column), row_(row),
+                  valid_(table_identity != nullptr && descriptor != nullptr)
+            {
+            }
+
+            [[nodiscard]] bool valid() const noexcept
+            {
+                return valid_;
+            }
+            [[nodiscard]] explicit operator bool() const noexcept
+            {
+                return valid_;
+            }
+            [[nodiscard]] std::size_t index() const noexcept
+            {
+                return row_;
+            }
+            [[nodiscard]] std::size_t physical_column() const noexcept
+            {
+                return physical_column_;
+            }
+            [[nodiscard]] const void *table_identity() const noexcept
+            {
+                return table_identity_;
+            }
+
+            [[nodiscard]] access_result access(const access_key &key) const noexcept
+            {
+                if (!valid_ || descriptor_ == nullptr)
+                    return {};
+                return dispatch_access(*descriptor_, row_, key);
+            }
+
+            template <static_string Key>
+            [[nodiscard]] access_result access() const noexcept
+            {
+                return access(access_key::named(Key.view()));
+            }
+
+          private:
+            const void *table_identity_{};
+            const column_access_descriptor *descriptor_{};
+            std::size_t physical_column_{};
+            std::size_t row_{};
+            bool valid_{};
+        };
+
+        template <std::size_t MaxColumns>
+        class table_view;
+
+        // 一个当前可见列的只读非拥有视图元素。
+        //   physical_column()  物理列 id（column_types 中的原始列下标）
+        //   visible_position() 在 table_view 可见列顺序中的位置
+        //   row_count()        取得 view 时该列的行数快照
+        //   operator[](row)    0-based row 访问入口
+        class column_view
+        {
+          public:
+            column_view() = default;
+            column_view(const void *table_identity,
+                        const column_access_descriptor *descriptor,
+                        std::size_t physical_column, std::size_t visible_position,
+                        std::size_t rows) noexcept
+                : table_identity_(table_identity), descriptor_(descriptor),
+                  physical_column_(physical_column), visible_position_(visible_position),
+                  rows_(rows),
+                  valid_(table_identity != nullptr && descriptor != nullptr &&
+                         descriptor->row_count != nullptr)
+            {
+            }
+
+            [[nodiscard]] bool valid() const noexcept
+            {
+                return valid_;
+            }
+            [[nodiscard]] explicit operator bool() const noexcept
+            {
+                return valid_;
+            }
+            [[nodiscard]] std::size_t physical_column() const noexcept
+            {
+                return physical_column_;
+            }
+            [[nodiscard]] std::size_t visible_position() const noexcept
+            {
+                return visible_position_;
+            }
+            [[nodiscard]] std::size_t row_count() const noexcept
+            {
+                return rows_;
+            }
+            [[nodiscard]] std::size_t size() const noexcept
+            {
+                return rows_;
+            }
+            [[nodiscard]] const void *table_identity() const noexcept
+            {
+                return table_identity_;
+            }
+
+            // row 是列内当前行数组的 0-based index；越界返回无效 row_view。
+            [[nodiscard]] row_view operator[](std::size_t row) const noexcept
+            {
+                if (!valid_ || row >= rows_)
+                    return {};
+                return row_view{table_identity_, descriptor_, physical_column_, row};
+            }
+
+            [[nodiscard]] access_result access(std::size_t row,
+                                               const access_key &key) const noexcept
+            {
+                if (!valid_ || row >= rows_)
+                    return {};
+                return dispatch_access(*descriptor_, row, key);
+            }
+
+            template <static_string Key>
+            [[nodiscard]] access_result access(std::size_t row) const noexcept
+            {
+                return access(row, access_key::named(Key.view()));
+            }
+
+          private:
+            template <std::size_t>
+            friend class table_view;
+
+            const void *table_identity_{};
+            const column_access_descriptor *descriptor_{};
+            std::size_t physical_column_{};
+            std::size_t visible_position_{};
+            std::size_t rows_{};
+            bool valid_{};
+        };
+
+        // 具体 table_impl 上的非拥有、有界、带实例身份的表视图。
+        //   * 元素是取得 view 时当前可见列的 column_view 快照；隐藏列不进入
+        //     range、size 或可见顺序索引。可见位置与物理列 id 严格区分。
+        //   * MaxColumns 是列容量，只用于这里的列数组；行数不在模板里定长化。
+        //   * table_identity() 是取得 view 的 table_impl 对象地址；不同 table
+        //     实例的 view 身份不同。列 handle 跨实例传给 access 会被拒绝。
+        //   * 取得 view / 迭代 / 索引 / access 都不调用 layout protocol、render
+        //     或 command builder，也不做堆分配。
+        template <std::size_t MaxColumns>
+        class table_view
+        {
+          public:
+            using column_view_type = column_view;
+            using iterator = const column_view *;
+            using const_iterator = const column_view *;
+
+            table_view() = default;
+            explicit table_view(const void *table_identity) noexcept
+                : table_identity_(table_identity)
+            {
+            }
+
+            [[nodiscard]] const void *table_identity() const noexcept
+            {
+                return table_identity_;
+            }
+            [[nodiscard]] std::size_t size() const noexcept
+            {
+                return count_;
+            }
+            [[nodiscard]] bool empty() const noexcept
+            {
+                return count_ == 0;
+            }
+            [[nodiscard]] const column_view *data() const noexcept
+            {
+                return columns_.data();
+            }
+            [[nodiscard]] std::span<const column_view> columns() const noexcept
+            {
+                return {columns_.data(), count_};
+            }
+            [[nodiscard]] const_iterator begin() const noexcept
+            {
+                return columns_.data();
+            }
+            [[nodiscard]] const_iterator end() const noexcept
+            {
+                return columns_.data() + count_;
+            }
+            // 按可见顺序取列；越界返回无效 column_view，不把索引解释成物理 id。
+            [[nodiscard]] column_view operator[](std::size_t visible_index) const noexcept
+            {
+                if (visible_index >= count_)
+                    return {};
+                return columns_[visible_index];
+            }
+
+            // 供 table2 的 view builder 使用；只接受绑定同一 table 实例的有效列。
+            [[nodiscard]] bool append(const column_view &column) noexcept
+            {
+                if (count_ >= MaxColumns || !column.valid() ||
+                    column.table_identity() != table_identity_)
+                    return false;
+                columns_[count_] = column;
+                ++count_;
+                return true;
+            }
+
+            // table 级快捷访问：等价于 operator[](visible_index).access(row, key)。
+            [[nodiscard]] access_result access(std::size_t row, std::size_t visible_index,
+                                               const access_key &key) const noexcept
+            {
+                if (visible_index >= count_)
+                    return {};
+                return columns_[visible_index].access(row, key);
+            }
+
+            template <static_string Key>
+            [[nodiscard]] access_result access(std::size_t row,
+                                               std::size_t visible_index) const noexcept
+            {
+                return access(row, visible_index, access_key::named(Key.view()));
+            }
+
+            // 用外部持有的 column_view handle 访问；handle 必须来自本 table 的
+            // 当前快照（实例身份、可见位置、物理列和 descriptor 全部匹配），
+            // 否则返回无效结果（跨实例 / 旧配置 handle 不匹配）。
+            [[nodiscard]] access_result access(std::size_t row, const column_view &column,
+                                               const access_key &key) const noexcept
+            {
+                if (!column.valid() || column.table_identity_ != table_identity_ ||
+                    column.visible_position_ >= count_)
+                    return {};
+                const column_view &expected = columns_[column.visible_position_];
+                if (expected.physical_column_ != column.physical_column_ ||
+                    expected.descriptor_ != column.descriptor_)
+                    return {};
+                return expected.access(row, key);
+            }
+
+            template <static_string Key>
+            [[nodiscard]] access_result access(std::size_t row,
+                                               const column_view &column) const noexcept
+            {
+                return access(row, column, access_key::named(Key.view()));
+            }
+
+          private:
+            const void *table_identity_{};
+            std::array<column_view, MaxColumns> columns_{};
+            std::size_t count_{};
+        };
+
+        template <class Row>
+        concept row_view_like = requires(const Row &row, const access_key &key) {
+            { row.valid() } -> std::convertible_to<bool>;
+            { row.access(key) } -> std::same_as<access_result>;
+        };
+
+        template <class Column>
+        concept column_view_like =
+            requires(const Column &column, std::size_t row, const access_key &key) {
+                { column.valid() } -> std::convertible_to<bool>;
+                { column.physical_column() } -> std::convertible_to<std::size_t>;
+                { column.visible_position() } -> std::convertible_to<std::size_t>;
+                { column.row_count() } -> std::convertible_to<std::size_t>;
+                { column[row] };
+                requires row_view_like<std::remove_cvref_t<decltype(column[row])>>;
+                { column.access(row, key) } -> std::same_as<access_result>;
+            };
+
+        // 通用 table view/range 概念：不依赖 table2 的具体列类型。
+        // 覆盖：可见列 range（迭代 / size / 可见索引）、列 row 数与 row 索引访问、
+        // 按 key 的只读 access，以及非拥有类型擦除结果。
+        template <class Table>
+        concept table_view_like =
+            std::ranges::input_range<const Table> &&
+            requires(const Table &table, std::size_t index, std::size_t row,
+                     const access_key &key) {
+                requires column_view_like<std::ranges::range_value_t<const Table>>;
+                { table.size() } -> std::convertible_to<std::size_t>;
+                { table.begin() };
+                { table.end() };
+                { table[index] };
+                requires column_view_like<std::remove_cvref_t<decltype(table[index])>>;
+                { table.access(row, index, key) } -> std::same_as<access_result>;
+            };
+
+        struct visit_result
+        {
+            std::size_t visible{};
+            std::size_t column_accesses{};
+            std::size_t table_accesses{};
+        };
+
+        // 只依赖 table_view_like 的泛型访问：遍历当前可见列，按 key 执行只读
+        // access（列→row 与 table 级快捷路径各一次）。代码中没有 process /
+        // resource / table2 具体类型分支。
+        template <table_view_like Table>
+        [[nodiscard]] constexpr visit_result generic_visit_and_access(
+            const Table &table, const access_key &key) noexcept
+        {
+            visit_result out{};
+            for (const auto &column : table)
+            {
+                ++out.visible;
+                if (column.row_count() == 0)
+                    continue;
+                const auto row = column[0];
+                if (!row.valid())
+                    continue;
+                if (row.access(key).valid)
+                    ++out.column_accesses;
+            }
+            if (table.size() > 0 && table.access(0, 0, key).valid)
+                ++out.table_accesses;
+            return out;
+        }
+
+        // table1 映射说明（本任务不改造 table1）：
+        //   table1 的 table 对象根是 make_aggregate<"table"> 中 field "table"
+        //   持有的 table_interface<Impl>；当前可见列由
+        //   table_view_spec<N>::columns（table::table_columns<N> 的 order/count）
+        //   决定，隐藏列不在 order 前缀中；行由 table_interface::view_cache 的
+        //   views_type（table_views<Row>）统一提供，行号是 views_type 的
+        //   0-based 下标；cell 读取发生在 Impl::apply_render / table_render 内，
+        //   通过 views_type[row] 与 column_specs/order 组合。
+        //   若正式适配 table1：
+        //     1) 在 table1 table_interface 上增加 table_view 入口，把
+        //        order[0..count) 映射成 column_view 的 physical_column；
+        //     2) 每个 column_view 的 row_count 取自 view_cache.views_type::size()，
+        //        row 访问路由到 views_type[row]（table1 所有列共享该行轴，概念
+        //        允许各列报告相同 row_count，不强制共享）；
+        //     3) 为 table1 的列配置/Impl 补 access_descriptor 和窄 accessor；
+        //     4) table identity 取自 table_interface 所属具体 table 对象地址。
+        //   本次不修改 table1 的原因：任务明确 table1 的布局、渲染、数据模型与
+        //   内部实现不在范围内；table1 目前没有可复用的只读 accessor/descriptor，
+        //   强行接入会改变其 typed cell 渲染数据入口，超出本任务边界。
+    } // namespace table_access
+
     // 表级共享：5-lane 协议、所有列共用的 selector/text/坐标机制和 table flow。
     // 列私有元数据收在各自 impl 的 private 区；table2 的列顺序、可见性和
     // 布局因子由 table 层持有。
@@ -16246,8 +16807,7 @@ namespace table_ui
             column_layout_intent intent{};
         };
 
-        inline constexpr auto apply_layout_intent_selector = [](void *state,
-                                                                void *layer) {
+        constexpr auto apply_layout_intent_selector = [](void *state, void *layer) {
             const auto &s = *static_cast<column_layout_selector_state *>(state);
             auto &intent = *static_cast<column_layout_intent *>(layer);
             intent = s.intent;
@@ -16264,7 +16824,7 @@ namespace table_ui
 
         // 列内布局 selector：先应用 base，再按列内状态应用 selected。该结果
         // 在 table layout 之前由 table 读取并写入 table 持有的 intent。
-        inline column_layout_intent resolve_column_layout_intent(
+        constexpr column_layout_intent resolve_column_layout_intent(
             const column_layout_policy &policy, bool any_selected) noexcept
         {
             column_layout_selector_state base{policy.base};
@@ -16345,7 +16905,7 @@ namespace table_ui
         // 输出有序 column boxes。隐藏列不占盒也不占 gap；flex 按权重分配
         // 剩余宽度；空间不足时 preferred 收缩到 min。列自身不参与列盒计算。
         template <std::size_t MaxColumns>
-        inline table_layout<MaxColumns> layout_table_columns(
+        constexpr table_layout<MaxColumns> layout_table_columns(
             const rect_ui &table_box, const table_column_view<MaxColumns> &view,
             const table_layout_metrics &metrics) noexcept
         {
@@ -16555,7 +17115,7 @@ namespace table_ui
         {
             glm::vec4 color{};
         };
-        inline constexpr auto apply_shape_border = [](void *state, void *layer) {
+        constexpr auto apply_shape_border = [](void *state, void *layer) {
             auto &s = *static_cast<selector_color_state *>(state);
             auto &shape = *static_cast<shader_instance::ShapeLayers *>(layer);
             shape.style.border_color = s.color;
@@ -16566,7 +17126,7 @@ namespace table_ui
             float alpha{};
             glm::vec4 accent{};
         };
-        inline constexpr auto apply_shape_accent_border = [](void *state, void *layer) {
+        constexpr auto apply_shape_accent_border = [](void *state, void *layer) {
             auto &s = *static_cast<selector_accent_border_state *>(state);
             auto &shape = *static_cast<shader_instance::ShapeLayers *>(layer);
             shape.style.border_color = {s.accent.r, s.accent.g, s.accent.b, s.alpha};
@@ -16577,44 +17137,44 @@ namespace table_ui
             ui_dao::view viewport{};
             rect_ui target_rect{};
         };
-        inline constexpr auto apply_shape_layout = [](void *state, void *layer) {
+        constexpr auto apply_shape_layout = [](void *state, void *layer) {
             auto &s = *static_cast<selector_layout_state *>(state);
             auto &l = *static_cast<shader_instance::ShapeLayers *>(layer);
             l.mvp.model = ui_dao::model_for(s.target_rect, s.viewport);
             l.geometry.px_size = {s.target_rect.w, s.target_rect.h};
         };
-        inline constexpr auto apply_tex_layout = [](void *state, void *layer) {
+        constexpr auto apply_tex_layout = [](void *state, void *layer) {
             auto &s = *static_cast<selector_layout_state *>(state);
             auto &l = *static_cast<shader_instance::TexQuadLayers *>(layer);
             l.mvp.model = ui_dao::model_for(s.target_rect, s.viewport);
             l.geometry.px_size = {s.target_rect.w, s.target_rect.h};
         };
-        inline constexpr auto apply_path_layout = [](void *state, void *layer) {
+        constexpr auto apply_path_layout = [](void *state, void *layer) {
             auto &s = *static_cast<selector_layout_state *>(state);
             auto &l = *static_cast<shader_instance::PathStrokeLayers *>(layer);
             l.mvp.model = ui_dao::model_for(s.target_rect, s.viewport);
             l.geometry.px_size = {s.target_rect.w, s.target_rect.h};
         };
 
-        inline constexpr auto apply_shape_hit = [](void *data, void *layer) {
+        constexpr auto apply_shape_hit = [](void *data, void *layer) {
             auto &s = *static_cast<selector_hit_state *>(data);
             auto &l = *static_cast<shape_layer *>(layer);
             l.hit.hover = s.hover;
         };
-        inline constexpr auto apply_tex_hit = [](void *data, void *layer) {
+        constexpr auto apply_tex_hit = [](void *data, void *layer) {
             auto &s = *static_cast<selector_hit_state *>(data);
             auto &l = *static_cast<tex_layer *>(layer);
             l.hit.hover = s.hover;
         };
-        inline constexpr auto apply_path_hit = [](void *data, void *layer) {
+        constexpr auto apply_path_hit = [](void *data, void *layer) {
             auto &s = *static_cast<selector_hit_state *>(data);
             auto &l = *static_cast<path_layer *>(layer);
             l.hit.hover = s.hover;
         };
 
         template <class SelectorEngine, class Slot>
-        inline void register_layout(SelectorEngine &selector, Slot slot,
-                                    selector_layout_state &state)
+        constexpr void register_layout(SelectorEngine &selector, Slot slot,
+                                       selector_layout_state &state)
         {
             selector.set(slot, layer_lane::background, &state, apply_shape_layout);
             selector.set(slot, layer_lane::path, &state, apply_path_layout);
@@ -16624,8 +17184,8 @@ namespace table_ui
         }
 
         template <class SelectorEngine, class Slot>
-        inline void register_hit_rule(SelectorEngine &selector, Slot slot,
-                                      selector_hit_state &state)
+        constexpr void register_hit_rule(SelectorEngine &selector, Slot slot,
+                                         selector_hit_state &state)
         {
             selector.set(slot, layer_lane::background, &state, apply_shape_hit);
             selector.set(slot, layer_lane::path, &state, apply_path_hit);
@@ -16635,17 +17195,18 @@ namespace table_ui
         }
 
         template <class BuildData, class SelectorEngine>
-        inline void apply_layout(BuildData &build, SelectorEngine &selector,
-                                 layer_lane lane, const rect_ui &target_rect,
-                                 void *layer) noexcept
+        constexpr void apply_layout(BuildData &build, SelectorEngine &selector,
+                                    layer_lane lane, const rect_ui &target_rect,
+                                    void *layer) noexcept
         {
             build.layout_state->target_rect = target_rect;
             selector.apply(BuildData::layout_slot, lane, layer);
         }
 
         template <class BuildData, class SelectorEngine>
-        inline void apply_hit(BuildData &build, SelectorEngine &selector, layer_lane lane,
-                              const shader_data::hover_data &hover, void *layer) noexcept
+        constexpr void apply_hit(BuildData &build, SelectorEngine &selector,
+                                 layer_lane lane, const shader_data::hover_data &hover,
+                                 void *layer) noexcept
         {
             build.hit_state->hover = hover;
             selector.apply(BuildData::hit_slot, lane, layer);
@@ -16664,7 +17225,7 @@ namespace table_ui
             SelectorSlot hit_slot{};
         };
 
-        inline float measure_text(std::string_view text, float px)
+        constexpr float measure_text(std::string_view text, float px)
         {
             const auto &glyphs = uiAsciiGlyphs();
             float total = 0.0F;
@@ -16684,7 +17245,7 @@ namespace table_ui
         }
 
         template <class SelectorEngine, class SelectorSlot>
-        inline void append_text(
+        constexpr void append_text(
             text_build_context_type<SelectorEngine, SelectorSlot> &ctx,
             std::vector<tex_layer> &out, std::string_view text, float x0, float baseline,
             float px, const glm::vec4 &color, std::size_t visible_row,
@@ -16731,7 +17292,8 @@ namespace table_ui
         }
 
         template <class Layer>
-        inline void submit_span(command::record_builder &builder, std::span<Layer> span)
+        constexpr void submit_span(command::record_builder &builder,
+                                   std::span<Layer> span)
         {
             for (const Layer &layer : span)
                 builder.addInsteance(shader_instance::assemble(layer));
@@ -16757,10 +17319,10 @@ namespace table_ui
             }
         };
 
-        inline column_render_env make_render_env(ui_new::ScreenWidget *screen,
-                                                 ui_new::Widget *owner,
-                                                 std::uint32_t object_id,
-                                                 command::record_builder *cmd_builder)
+        constexpr column_render_env make_render_env(ui_new::ScreenWidget *screen,
+                                                    ui_new::Widget *owner,
+                                                    std::uint32_t object_id,
+                                                    command::record_builder *cmd_builder)
         {
             const auto [sw, sh] = screen->size();
             column_render_env env{};
@@ -16775,9 +17337,9 @@ namespace table_ui
             return env;
         }
 
-        inline shader_data::hover_data make_cell_hover(const column_render_env &env,
-                                                       std::uint32_t element,
-                                                       std::size_t visible_row) noexcept
+        constexpr shader_data::hover_data make_cell_hover(
+            const column_render_env &env, std::uint32_t element,
+            std::size_t visible_row) noexcept
         {
             return table_protocol::make_hover(element,
                                               static_cast<std::uint32_t>(visible_row),
@@ -16785,7 +17347,7 @@ namespace table_ui
         }
 
         // 表背景由表自己渲染，先于所有列提交，不属于任何列元数据。
-        inline void render_backdrop(column_render_env &env)
+        constexpr void render_backdrop(column_render_env &env)
         {
             const auto &metrics = table_surface_meta::metrics;
             const auto &theme = table_surface_meta::panel_theme;
@@ -16810,13 +17372,14 @@ namespace table_ui
             env.cmd_builder->addInsteance(shader_instance::assemble(layer));
         }
 
-        inline std::mt19937 &update_rng()
+        constexpr std::mt19937 &update_rng()
         {
             static std::mt19937 rng{std::random_device{}()};
             return rng;
         }
 
-        // process 列：public 只暴露 impl::{refresh,render}，其余元数据全部 private。
+        // process 列：public 暴露 impl::{refresh,render}、layout/height 入口和
+        // 只读 access descriptor；selector/layer/plan 等元数据全部 private。
         namespace process_column
         {
             struct impl
@@ -16840,6 +17403,38 @@ namespace table_ui
                     const column_layout_policy &policy) noexcept;
                 static column_height_contribution measure_height(
                     float final_width) noexcept;
+
+                // ── 只读访问描述符 ──────────────────────────────────────────
+                // 可访问项由本列 impl 自己声明；table_view 只按 descriptor 路由，
+                // 不硬编码 process 的业务字段。name（编译期字符串）、slot（固定
+                // 容量 id）和 accessor 函数指针三种 key 指向同一份 impl 数据。
+                // accessor 只读当前 process_view() 的行数据，不修改 selector /
+                // layer / plan，也不分配内存。
+                // result.as<T>() 约定：name/detail/badge -> std::string_view，
+                // usage -> float，accent -> glm::vec4，selected/hovered ->
+                // std::uint32_t。
+                static std::size_t row_count() noexcept;
+                static table_access::access_result read_name(std::size_t row) noexcept;
+                static table_access::access_result read_detail(std::size_t row) noexcept;
+                static table_access::access_result read_badge(std::size_t row) noexcept;
+                static table_access::access_result read_usage(std::size_t row) noexcept;
+                static table_access::access_result read_accent(std::size_t row) noexcept;
+                static table_access::access_result read_selected(
+                    std::size_t row) noexcept;
+                static table_access::access_result read_hovered(std::size_t row) noexcept;
+
+                static constexpr std::array<table_access::access_entry, 7> access_entries{
+                    {
+                        table_access::make_access_entry<"name">(&read_name, 0),
+                        table_access::make_access_entry<"detail">(&read_detail, 1),
+                        table_access::make_access_entry<"badge">(&read_badge, 2),
+                        table_access::make_access_entry<"usage">(&read_usage, 3),
+                        table_access::make_access_entry<"accent">(&read_accent, 4),
+                        table_access::make_access_entry<"selected">(&read_selected, 5),
+                        table_access::make_access_entry<"hovered">(&read_hovered, 6),
+                    }};
+                static constexpr table_access::column_access_descriptor access_descriptor{
+                    access_entries.data(), access_entries.size(), &row_count};
 
               private:
                 struct process_backend
@@ -17489,7 +18084,7 @@ namespace table_ui
             constexpr impl::process_theme impl::process_colors{};
             constexpr impl::selector_defaults impl::selector_css{};
 
-            inline void impl::refresh(column_render_env &)
+            void impl::refresh(column_render_env &)
             {
                 auto &view = process_view();
                 auto &state = process_state();
@@ -17507,12 +18102,12 @@ namespace table_ui
                 run_views(view, by_usage);
             }
 
-            inline column_layout_intent impl::resolve_layout_intent() noexcept
+            column_layout_intent impl::resolve_layout_intent() noexcept
             {
                 return resolve_layout_intent(default_layout_policy());
             }
 
-            inline column_layout_intent impl::resolve_layout_intent(
+            column_layout_intent impl::resolve_layout_intent(
                 const column_layout_policy &policy) noexcept
             {
                 auto &view = process_view();
@@ -17526,8 +18121,7 @@ namespace table_ui
                 return resolve_column_layout_intent(policy, any_selected);
             }
 
-            inline column_height_contribution impl::measure_height(
-                float final_width) noexcept
+            column_height_contribution impl::measure_height(float final_width) noexcept
             {
                 (void)final_width;
                 auto &view = process_view();
@@ -17541,7 +18135,68 @@ namespace table_ui
                         nullptr, 0};
             }
 
-            inline void impl::render(column_render_env &env)
+            std::size_t impl::row_count() noexcept
+            {
+                return process_view().size();
+            }
+
+            table_access::access_result impl::read_name(std::size_t row) noexcept
+            {
+                auto &view = process_view();
+                if (row >= view.size())
+                    return {};
+                return table_access::borrow(view[row].name);
+            }
+
+            table_access::access_result impl::read_detail(std::size_t row) noexcept
+            {
+                auto &view = process_view();
+                if (row >= view.size())
+                    return {};
+                return table_access::borrow(view[row].detail);
+            }
+
+            table_access::access_result impl::read_badge(std::size_t row) noexcept
+            {
+                auto &view = process_view();
+                if (row >= view.size())
+                    return {};
+                return table_access::borrow(view[row].badge);
+            }
+
+            table_access::access_result impl::read_usage(std::size_t row) noexcept
+            {
+                auto &view = process_view();
+                if (row >= view.size())
+                    return {};
+                return table_access::borrow(view[row].usage);
+            }
+
+            table_access::access_result impl::read_accent(std::size_t row) noexcept
+            {
+                auto &view = process_view();
+                if (row >= view.size())
+                    return {};
+                return table_access::borrow(view[row].accent);
+            }
+
+            table_access::access_result impl::read_selected(std::size_t row) noexcept
+            {
+                auto &view = process_view();
+                if (row >= view.size())
+                    return {};
+                return table_access::borrow(view[row].selected);
+            }
+
+            table_access::access_result impl::read_hovered(std::size_t row) noexcept
+            {
+                auto &view = process_view();
+                if (row >= view.size())
+                    return {};
+                return table_access::borrow(view[row].hovered);
+            }
+
+            void impl::render(column_render_env &env)
             {
                 process_shape_data shape_ctx{};
                 shape_ctx.layout = &table_meta::layout;
@@ -17585,7 +18240,8 @@ namespace table_ui
             }
         } // namespace process_column
 
-        // resource 列：public 只暴露 impl::{refresh,render}，其余元数据全部 private。
+        // resource 列：public 暴露 impl::{refresh,render}、layout/height 入口和
+        // 只读 access descriptor；selector/layer/plan 等元数据全部 private。
         namespace resource_column
         {
             struct impl
@@ -17609,6 +18265,33 @@ namespace table_ui
                     const column_layout_policy &policy) noexcept;
                 static column_height_contribution measure_height(
                     float final_width) noexcept;
+
+                // ── 只读访问描述符 ──────────────────────────────────────────
+                // 与 process 列同样的窄 accessor 协议：name / slot / 函数指针
+                // 三种 key 都落到同一份 resource_view() 数据。只读、不分配。
+                // result.as<T>() 约定：label/delta -> std::string_view，
+                // value -> float，trend -> std::array<float, 8>，accent ->
+                // glm::vec4，selected -> std::uint32_t。
+                static std::size_t row_count() noexcept;
+                static table_access::access_result read_label(std::size_t row) noexcept;
+                static table_access::access_result read_value(std::size_t row) noexcept;
+                static table_access::access_result read_delta(std::size_t row) noexcept;
+                static table_access::access_result read_trend(std::size_t row) noexcept;
+                static table_access::access_result read_accent(std::size_t row) noexcept;
+                static table_access::access_result read_selected(
+                    std::size_t row) noexcept;
+
+                static constexpr std::array<table_access::access_entry, 6> access_entries{
+                    {
+                        table_access::make_access_entry<"label">(&read_label, 0),
+                        table_access::make_access_entry<"value">(&read_value, 1),
+                        table_access::make_access_entry<"delta">(&read_delta, 2),
+                        table_access::make_access_entry<"trend">(&read_trend, 3),
+                        table_access::make_access_entry<"accent">(&read_accent, 4),
+                        table_access::make_access_entry<"selected">(&read_selected, 5),
+                    }};
+                static constexpr table_access::column_access_descriptor access_descriptor{
+                    access_entries.data(), access_entries.size(), &row_count};
 
               private:
                 struct resource_backend
@@ -18134,7 +18817,7 @@ namespace table_ui
             constexpr impl::resource_theme impl::resource_colors{};
             constexpr impl::selector_defaults impl::selector_css{};
 
-            inline void impl::refresh(column_render_env &)
+            void impl::refresh(column_render_env &)
             {
                 auto &view = resource_view();
                 auto &state = resource_state();
@@ -18150,12 +18833,12 @@ namespace table_ui
                 run_views(view, by_value);
             }
 
-            inline column_layout_intent impl::resolve_layout_intent() noexcept
+            column_layout_intent impl::resolve_layout_intent() noexcept
             {
                 return resolve_layout_intent(default_layout_policy());
             }
 
-            inline column_layout_intent impl::resolve_layout_intent(
+            column_layout_intent impl::resolve_layout_intent(
                 const column_layout_policy &policy) noexcept
             {
                 auto &view = resource_view();
@@ -18169,8 +18852,7 @@ namespace table_ui
                 return resolve_column_layout_intent(policy, any_selected);
             }
 
-            inline column_height_contribution impl::measure_height(
-                float final_width) noexcept
+            column_height_contribution impl::measure_height(float final_width) noexcept
             {
                 (void)final_width;
                 auto &view = resource_view();
@@ -18184,7 +18866,60 @@ namespace table_ui
                         nullptr, 0};
             }
 
-            inline void impl::render(column_render_env &env)
+            std::size_t impl::row_count() noexcept
+            {
+                return resource_view().size();
+            }
+
+            table_access::access_result impl::read_label(std::size_t row) noexcept
+            {
+                auto &view = resource_view();
+                if (row >= view.size())
+                    return {};
+                return table_access::borrow(view[row].label);
+            }
+
+            table_access::access_result impl::read_value(std::size_t row) noexcept
+            {
+                auto &view = resource_view();
+                if (row >= view.size())
+                    return {};
+                return table_access::borrow(view[row].value);
+            }
+
+            table_access::access_result impl::read_delta(std::size_t row) noexcept
+            {
+                auto &view = resource_view();
+                if (row >= view.size())
+                    return {};
+                return table_access::borrow(view[row].delta);
+            }
+
+            table_access::access_result impl::read_trend(std::size_t row) noexcept
+            {
+                auto &view = resource_view();
+                if (row >= view.size())
+                    return {};
+                return table_access::borrow(view[row].trend);
+            }
+
+            table_access::access_result impl::read_accent(std::size_t row) noexcept
+            {
+                auto &view = resource_view();
+                if (row >= view.size())
+                    return {};
+                return table_access::borrow(view[row].accent);
+            }
+
+            table_access::access_result impl::read_selected(std::size_t row) noexcept
+            {
+                auto &view = resource_view();
+                if (row >= view.size())
+                    return {};
+                return table_access::borrow(view[row].selected);
+            }
+
+            void impl::render(column_render_env &env)
             {
                 resource_shape_data shape_ctx{};
                 shape_ctx.layout = &table_meta::layout;
@@ -18224,10 +18959,18 @@ namespace table_ui
         } // namespace resource_column
 
         // 具体列类型与 table_columns 由外层 make_table2 决定并作为模板参数下传；
-        // 列内部只暴露 refresh/render、layout intent 和 height contribution。
+        // 列内部只暴露 refresh/render、layout intent、height contribution 和
+        // 只读 access descriptor。
 
         template <class Column>
-        concept ColumnImpl = requires(column_render_env &env) {
+        concept ColumnAccess = requires {
+            Column::access_descriptor.entries;
+            Column::access_descriptor.entry_count;
+            Column::access_descriptor.row_count;
+        };
+
+        template <class Column>
+        concept ColumnImpl = ColumnAccess<Column> && requires(column_render_env &env) {
             { Column::refresh(env) } -> std::same_as<void>;
             { Column::render(env) } -> std::same_as<void>;
             { Column::default_layout_intent() } -> std::same_as<column_layout_intent>;
@@ -18236,13 +18979,13 @@ namespace table_ui
         };
 
         template <class Column>
-        inline void refresh_column_handle(column_render_env &env)
+        constexpr void refresh_column_handle(column_render_env &env)
         {
             Column::refresh(env);
         }
 
         template <class Column>
-        inline void render_column_handle(column_render_env &env)
+        constexpr void render_column_handle(column_render_env &env)
         {
             Column::render(env);
         }
@@ -18253,6 +18996,8 @@ namespace table_ui
             void (*render)(column_render_env &){};
             column_layout_intent (*resolve_layout_intent)(){};
             column_height_contribution (*measure_height)(float){};
+            // 列的只读 access 注册：由 make_table_column_model 从具体列类型填入。
+            const table_access::column_access_descriptor *access{};
         };
 
         template <std::size_t MaxColumns>
@@ -18264,7 +19009,7 @@ namespace table_ui
         };
 
         template <std::size_t MaxColumns, class... Columns, std::size_t... I>
-        inline constexpr table_column_model<MaxColumns> make_table_column_model(
+        constexpr table_column_model<MaxColumns> make_table_column_model(
             std::tuple<Columns...>, std::index_sequence<I...>)
         {
             static_assert((ColumnImpl<Columns> && ...));
@@ -18277,42 +19022,82 @@ namespace table_ui
               model.handles[I] = table_column_handle{&refresh_column_handle<Columns>,
                                                      &render_column_handle<Columns>,
                                                      &Columns::resolve_layout_intent,
-                                                     &Columns::measure_height}),
+                                                     &Columns::measure_height,
+                                                     &Columns::access_descriptor}),
              ...);
             return model;
         }
 
         template <std::size_t MaxColumns, class... Columns>
-        inline constexpr table_column_model<MaxColumns> make_table_columns(
+        constexpr table_column_model<MaxColumns> make_table_columns(
             std::tuple<Columns...>)
         {
             return make_table_column_model<MaxColumns>(
                 std::tuple<Columns...>{}, std::index_sequence_for<Columns...>{});
         }
 
+        // 从具体 table 实例 + 当前列配置 + 列模型构建 table_view。
+        // 路由层只读、不分配；row_count 由 impl 提供（impl 首次构建自己的
+        // 静态列视图时如需分配，由 impl 负责）。不调用 layout protocol /
+        // render / command builder。
+        // 可见列按 view 中的顺序生成 column_view；隐藏列、越界物理列或缺少
+        // access descriptor 的列不进入 range。visible_position 取生成时的
+        // 可见序号，physical_column 保留 column_types 中的原始下标。
+        template <std::size_t MaxColumns>
+        constexpr table_access::table_view<MaxColumns> make_table_view(
+            const void *table_instance, const table_column_model<MaxColumns> &model,
+            const table_column_view<MaxColumns> &view) noexcept
+        {
+            table_access::table_view<MaxColumns> out{table_instance};
+            const std::size_t limit = std::min(view.count, MaxColumns);
+            for (std::size_t i = 0; i < limit; ++i)
+            {
+                const table_column_spec &spec = view.columns[i];
+                if (!spec.visible || spec.column >= model.handle_count ||
+                    spec.column >= MaxColumns)
+                    continue;
+                const table_access::column_access_descriptor *access =
+                    model.handles[spec.column].access;
+                if (access == nullptr || access->row_count == nullptr)
+                    continue;
+                (void)out.append(table_access::column_view{table_instance, access,
+                                                           spec.column, out.size(),
+                                                           access->row_count()});
+            }
+            return out;
+        }
+
         // 布局意图阶段：在 table layout 之前向每个列 handle 取当前布局意图，
         // 写入 table 持有的列视图。列内 layout selector 的结果在这里进入 intent；
         // render 阶段的样式 selector 不参与列盒。
         template <std::size_t MaxColumns>
-        inline table_column_view<MaxColumns> resolve_layout_intents(
-            const table_column_model<MaxColumns> &model) noexcept
+        constexpr table_column_view<MaxColumns> resolve_layout_intents(
+            const table_column_model<MaxColumns> &model,
+            const table_column_view<MaxColumns> &view) noexcept
         {
-            table_column_view<MaxColumns> view = model.view;
-            for (std::size_t i = 0; i < view.count; ++i)
+            table_column_view<MaxColumns> out = view;
+            for (std::size_t i = 0; i < out.count; ++i)
             {
-                table_column_spec &spec = view.columns[i];
+                table_column_spec &spec = out.columns[i];
                 if (spec.column >= model.handle_count)
                     continue;
                 const auto resolve = model.handles[spec.column].resolve_layout_intent;
                 if (resolve != nullptr)
                     spec.intent = resolve();
             }
-            return view;
+            return out;
         }
 
         template <std::size_t MaxColumns>
-        inline const column_box *find_column_box(const table_layout<MaxColumns> &layout,
-                                                 std::size_t column) noexcept
+        constexpr table_column_view<MaxColumns> resolve_layout_intents(
+            const table_column_model<MaxColumns> &model) noexcept
+        {
+            return resolve_layout_intents(model, model.view);
+        }
+
+        template <std::size_t MaxColumns>
+        constexpr const column_box *find_column_box(
+            const table_layout<MaxColumns> &layout, std::size_t column) noexcept
         {
             for (std::size_t i = 0; i < layout.count; ++i)
                 if (layout.boxes[i].column == column)
@@ -18321,9 +19106,9 @@ namespace table_ui
         }
 
         template <std::size_t MaxColumns>
-        inline void assign_column_box(column_render_env &env,
-                                      const table_layout<MaxColumns> &layout,
-                                      std::size_t column)
+        constexpr void assign_column_box(column_render_env &env,
+                                         const table_layout<MaxColumns> &layout,
+                                         std::size_t column)
         {
             env.column_index = static_cast<std::uint32_t>(column);
             const column_box *box = find_column_box(layout, column);
@@ -18333,9 +19118,9 @@ namespace table_ui
         }
 
         template <std::size_t MaxColumns>
-        inline void refresh_columns(const table_column_model<MaxColumns> &model,
-                                    const table_column_view<MaxColumns> &view,
-                                    column_render_env &env)
+        constexpr void refresh_columns(const table_column_model<MaxColumns> &model,
+                                       const table_column_view<MaxColumns> &view,
+                                       column_render_env &env)
         {
             for (std::size_t i = 0; i < view.count; ++i)
             {
@@ -18353,10 +19138,10 @@ namespace table_ui
         }
 
         template <std::size_t MaxColumns>
-        inline void render_columns(const table_column_model<MaxColumns> &model,
-                                   const table_column_view<MaxColumns> &view,
-                                   const table_layout<MaxColumns> &layout,
-                                   column_render_env &env)
+        constexpr void render_columns(const table_column_model<MaxColumns> &model,
+                                      const table_column_view<MaxColumns> &view,
+                                      const table_layout<MaxColumns> &layout,
+                                      column_render_env &env)
         {
             for (std::size_t i = 0; i < view.count; ++i)
             {
@@ -18374,7 +19159,7 @@ namespace table_ui
         // 处理（内容高度取各列贡献的最大值）。自定义 impl 可以替换 protocol 的
         // solve 函数指针，自行决定 row 轴/行高策略。
         template <std::size_t MaxColumns>
-        inline table_layout<MaxColumns> default_solve_table_layout(
+        constexpr table_layout<MaxColumns> default_solve_table_layout(
             const rect_ui &table_box, const table_column_model<MaxColumns> &model,
             const table_column_view<MaxColumns> &view,
             const table_layout_metrics &metrics, void *context) noexcept
@@ -18417,9 +19202,12 @@ namespace table_ui
         };
 
         // 表入口：refresh/state -> layout intent -> protocol -> 唯一 table_layout
-        // -> 表背板 -> 列。
+        // -> 表背板 -> 列。columns 是 table 当前持有的列视图（默认全部可见）；
+        // 不传时沿用 TableColumns.view，保持原有调用路径与默认渲染结果。
         template <class ColumnTypes, auto TableColumns, auto LayoutProtocol>
-        inline void render_table(column_render_env &env)
+        constexpr void render_table(
+            column_render_env &env,
+            const table_column_view<std::tuple_size_v<ColumnTypes>> &columns)
         {
             static_assert(std::tuple_size_v<ColumnTypes> == TableColumns.handle_count);
             static auto last_view_update = std::chrono::steady_clock::now();
@@ -18427,17 +19215,24 @@ namespace table_ui
             if (now - last_view_update >=
                 table_flow_config::update_config.view_refresh_interval)
             {
-                refresh_columns(TableColumns, TableColumns.view, env);
+                refresh_columns(TableColumns, columns, env);
                 last_view_update = now;
             }
 
-            const auto view = resolve_layout_intents(TableColumns);
+            const auto view = resolve_layout_intents(TableColumns, columns);
             const auto layout =
                 LayoutProtocol.solve(env.table_box, TableColumns, view,
                                      table_meta::layout, LayoutProtocol.context);
 
             render_backdrop(env);
             render_columns(TableColumns, view, layout, env);
+        }
+
+        template <class ColumnTypes, auto TableColumns, auto LayoutProtocol>
+        constexpr void render_table(column_render_env &env)
+        {
+            render_table<ColumnTypes, TableColumns, LayoutProtocol>(env,
+                                                                    TableColumns.view);
         }
 
         // selftest 用列：证明 table 布局意图阶段确实通过 handle 读取列内 selector，
@@ -18459,11 +19254,96 @@ namespace table_ui
             {
                 return {final_width * 0.5F, row_heights.data(), row_heights.size()};
             }
+            static std::size_t access_row_count() noexcept
+            {
+                return row_heights.size();
+            }
+            static table_access::access_result read_height(std::size_t row) noexcept
+            {
+                if (row >= row_heights.size())
+                    return {};
+                return table_access::borrow(row_heights[row]);
+            }
+            static constexpr std::array<table_access::access_entry, 1> access_entries{{
+                table_access::make_access_entry<"height">(&read_height, 0),
+            }};
+            static constexpr table_access::column_access_descriptor access_descriptor{
+                access_entries.data(), access_entries.size(), &access_row_count};
+        };
+
+        // selftest 用列：两列声明不同的 row 数，证明 table_view 不假设共享 row 轴，
+        // 也不把行维度塞进 MaxColumns 定长结构。
+        struct view_probe_column_a
+        {
+            static void refresh(column_render_env &) {}
+            static void render(column_render_env &) {}
+            static constexpr column_layout_intent default_layout_intent() noexcept
+            {
+                return column_layout_intent::fixed(100.0F);
+            }
+            static column_layout_intent resolve_layout_intent() noexcept
+            {
+                return default_layout_intent();
+            }
+            static column_height_contribution measure_height(float) noexcept
+            {
+                return {};
+            }
+            static constexpr std::array<float, 2> values{11.0F, 12.0F};
+            static std::size_t access_row_count() noexcept
+            {
+                return values.size();
+            }
+            static table_access::access_result read_value(std::size_t row) noexcept
+            {
+                if (row >= values.size())
+                    return {};
+                return table_access::borrow(values[row]);
+            }
+            static constexpr std::array<table_access::access_entry, 1> access_entries{{
+                table_access::make_access_entry<"value">(&read_value, 0),
+            }};
+            static constexpr table_access::column_access_descriptor access_descriptor{
+                access_entries.data(), access_entries.size(), &access_row_count};
+        };
+
+        struct view_probe_column_b
+        {
+            static void refresh(column_render_env &) {}
+            static void render(column_render_env &) {}
+            static constexpr column_layout_intent default_layout_intent() noexcept
+            {
+                return column_layout_intent::fixed(120.0F);
+            }
+            static column_layout_intent resolve_layout_intent() noexcept
+            {
+                return default_layout_intent();
+            }
+            static column_height_contribution measure_height(float) noexcept
+            {
+                return {};
+            }
+            static constexpr std::array<float, 3> values{21.0F, 22.0F, 23.0F};
+            static std::size_t access_row_count() noexcept
+            {
+                return values.size();
+            }
+            static table_access::access_result read_value(std::size_t row) noexcept
+            {
+                if (row >= values.size())
+                    return {};
+                return table_access::borrow(values[row]);
+            }
+            static constexpr std::array<table_access::access_entry, 1> access_entries{{
+                table_access::make_access_entry<"value">(&read_value, 0),
+            }};
+            static constexpr table_access::column_access_descriptor access_descriptor{
+                access_entries.data(), access_entries.size(), &access_row_count};
         };
 
         // selftest 用 protocol：证明 table 可以在外层替换默认 solve 函数指针。
         template <std::size_t MaxColumns>
-        inline table_layout<MaxColumns> probe_table_layout_solve(
+        constexpr table_layout<MaxColumns> probe_table_layout_solve(
             const rect_ui &table_box, const table_column_model<MaxColumns> &model,
             const table_column_view<MaxColumns> &view,
             const table_layout_metrics &metrics, void *context) noexcept
@@ -18494,7 +19374,7 @@ namespace table_ui
 
         // selftest 用 protocol：证明协议入口可以替换宽度布局，而不仅扩展高度。
         template <std::size_t MaxColumns>
-        inline table_layout<MaxColumns> probe_width_replacing_solve(
+        constexpr table_layout<MaxColumns> probe_width_replacing_solve(
             const rect_ui &table_box, const table_column_model<MaxColumns> &model,
             const table_column_view<MaxColumns> &view,
             const table_layout_metrics &metrics, void *context) noexcept
@@ -18506,7 +19386,7 @@ namespace table_ui
             return layout;
         }
 
-        inline int selftest()
+        constexpr int selftest()
         {
             int fails = 0;
             const auto check = [&](std::string_view what, bool ok) {
@@ -18841,6 +19721,15 @@ namespace table_ui
             field<"size_intent">(table_size_intent{}),
             field<"scroll_intent">(table_scroll_intent{}),
             field<"drag_intent">(table_drag_intent{}),
+            // 当前可见列配置：从 table_columns.view 初始化，view 与 render
+            // 都读取这一份 table 实例状态；顺序/可见性变化后重新取得 view。
+            field<"columns">(table_columns.view),
+            // 公开 view 入口：table.invoke<"view">() 返回绑定本 table 实例的
+            // table_view；不要求 render_context、command builder 或 layout protocol。
+            method<"view">([](auto &&self) noexcept {
+                return table2::make_table_view<max_table_columns>(
+                    static_cast<const void *>(&self), table_columns, self.columns);
+            }),
             method<"render">([](auto &&self, ui_new::ScreenWidget *screen,
                                 ui_new::Widget *owner, render_context &ctx) {
                 self.owner = owner;
@@ -18851,7 +19740,8 @@ namespace table_ui
 
                 auto env =
                     table2::make_render_env(screen, owner, object_id, ctx.cmdBuilder);
-                table2::render_table<column_types, table_columns, layout_protocol>(env);
+                table2::render_table<column_types, table_columns, layout_protocol>(
+                    env, self.columns);
             }),
 
             method<"tick">([](auto &&self, ui_new::ScreenWidget *screen,
@@ -18903,6 +19793,262 @@ namespace table_ui
         );
     }
 
+    namespace table2
+    {
+        // --selftest：table2 table_impl 的 table_view / column_view 访问概念。
+        // 只读取不拥有；不需要 render_context / command builder / layout 求解。
+        constexpr int view_selftest()
+        {
+            int fails = 0;
+            const auto check = [&](std::string_view what, bool ok) {
+                std::println("  {} [table2 view] {}", ok ? "PASS" : "FAIL", what);
+                if (!ok)
+                    ++fails;
+            };
+            using key = table_access::access_key;
+            const auto same_table_columns = [](const auto &lhs,
+                                               const auto &rhs) noexcept {
+                if (lhs.count != rhs.count)
+                    return false;
+                for (std::size_t i = 0; i < lhs.count; ++i)
+                {
+                    const table_column_spec &l = lhs.columns[i];
+                    const table_column_spec &r = rhs.columns[i];
+                    if (l.column != r.column || l.visible != r.visible ||
+                        l.intent.min_width != r.intent.min_width ||
+                        l.intent.preferred_width != r.intent.preferred_width ||
+                        l.intent.max_width != r.intent.max_width ||
+                        l.intent.flex != r.intent.flex)
+                        return false;
+                }
+                return true;
+            };
+
+            auto table_a = make_table2();
+            auto table_b = make_table2();
+            using view_type = std::remove_cvref_t<decltype(table_a.invoke<"view">())>;
+            static_assert(table_access::table_view_like<view_type>);
+            static_assert(std::is_trivially_copyable_v<view_type>);
+            static_assert(std::is_trivially_copyable_v<table_access::column_view>);
+            static_assert(std::is_trivially_copyable_v<table_access::row_view>);
+            static_assert(std::is_trivially_copyable_v<table_access::access_result>);
+            static_assert(std::is_trivially_copyable_v<table_access::access_key>);
+            static_assert(std::is_trivially_copyable_v<table_access::access_entry>);
+            static_assert(
+                std::is_trivially_copyable_v<table_access::column_access_descriptor>);
+
+            // 先读取 impl 当前数据，再取得 view；取得 view 不应改变任何 impl 数据。
+            const auto before_name = process_column::impl::read_name(0);
+            const auto before_value = resource_column::impl::read_value(0);
+            const auto columns_before = table_a.columns;
+
+            const auto view_a = table_a.invoke<"view">();
+            const auto view_b = table_b.invoke<"view">();
+
+            std::size_t iterated = 0;
+            for (const auto &column : view_a)
+                if (column.valid())
+                    ++iterated;
+
+            check("table_impl exposes a table_view bound to its own instance",
+                  view_a.table_identity() == static_cast<const void *>(&table_a) &&
+                      view_b.table_identity() == static_cast<const void *>(&table_b) &&
+                      view_a.table_identity() != view_b.table_identity());
+            check("acquiring a view needs no render path and leaves state untouched",
+                  same_table_columns(columns_before, table_a.columns) &&
+                      before_name.valid && before_value.valid &&
+                      before_name.pointer == process_column::impl::read_name(0).pointer &&
+                      before_value.pointer ==
+                          resource_column::impl::read_value(0).pointer);
+            check("visible column range matches table_columns order and size",
+                  view_a.size() == 2 && view_a.columns().size() == 2 && iterated == 2 &&
+                      view_a[0].valid() && view_a[1].valid() &&
+                      view_a[0].physical_column() == 0 &&
+                      view_a[0].visible_position() == 0 &&
+                      view_a[1].physical_column() == 1 &&
+                      view_a[1].visible_position() == 1);
+
+            const std::size_t process_rows = process_column::impl::row_count();
+            const std::size_t resource_rows = resource_column::impl::row_count();
+            check("each column reports its own current row count",
+                  view_a[0].row_count() == process_rows &&
+                      view_a[1].row_count() == resource_rows && process_rows == 5 &&
+                      resource_rows == 5);
+
+            const auto row0 = view_a[0][0];
+            const auto last_row = view_a[0][process_rows - 1];
+            check("row access is 0-based and out-of-range rows are invalid",
+                  row0.valid() && row0.index() == 0 && row0.physical_column() == 0 &&
+                      last_row.valid() && last_row.index() == process_rows - 1 &&
+                      !view_a[0][process_rows].valid() &&
+                      !view_a[0].access(process_rows, key::slot(0)).valid &&
+                      !view_a.access(process_rows, 0, key::slot(0)).valid);
+
+            const auto name_compile = view_a[0].access<"name">(0);
+            const auto name_named = view_a[0].access(0, key::named("name"));
+            const auto name_fn =
+                view_a[0].access(0, key::function(&process_column::impl::read_name));
+            const auto name_slot = view_a[0].access(0, key::slot(0));
+            const auto name_row = view_a[0][0].access<"name">();
+            const auto name_table = view_a.access(0, 0, key::named("name"));
+            const auto name_table_fn =
+                view_a.access(0, 0, key::function(&process_column::impl::read_name));
+            const auto name_table_handle =
+                view_a.access(0, view_a[0], key::named("name"));
+            const auto direct_name = process_column::impl::read_name(0);
+            const auto name_row1 = view_a[0].access<"name">(1);
+            const auto *name_value = name_compile.as<std::string_view>();
+            const auto *direct_name_value = direct_name.as<std::string_view>();
+            const auto *name_value1 = name_row1.as<std::string_view>();
+            check("compile-time static_string key reads the live production accessor",
+                  name_compile.valid && name_value != nullptr && direct_name.valid &&
+                      direct_name_value != nullptr && *name_value == *direct_name_value &&
+                      !name_value->empty() && name_value1 != nullptr &&
+                      *name_value1 != *name_value);
+            check("function-pointer, slot and runtime-name keys agree",
+                  name_named.valid && name_fn.valid && name_slot.valid &&
+                      name_named.pointer == name_compile.pointer &&
+                      name_fn.pointer == name_compile.pointer &&
+                      name_slot.pointer == name_compile.pointer &&
+                      name_named.type == name_compile.type &&
+                      name_fn.type == name_compile.type &&
+                      name_slot.type == name_compile.type);
+            check("table-level and row-level shortcuts match column access",
+                  name_row.valid && name_table.valid && name_table_fn.valid &&
+                      name_table_handle.valid &&
+                      name_row.pointer == name_compile.pointer &&
+                      name_table.pointer == name_compile.pointer &&
+                      name_table_fn.pointer == name_compile.pointer &&
+                      name_table_handle.pointer == name_compile.pointer);
+
+            const auto label_compile = view_a[1].access<"label">(0);
+            const auto label_fn =
+                view_a[1].access(0, key::function(&resource_column::impl::read_label));
+            const auto label_slot = view_a[1].access(0, key::slot(0));
+            const auto value_compile = view_a[1].access<"value">(0);
+            const auto value_slot = view_a[1].access(0, key::slot(1));
+            const auto direct_label = resource_column::impl::read_label(0);
+            const auto label_row1 = view_a[1].access<"label">(1);
+            const auto *label_value = label_compile.as<std::string_view>();
+            const auto *direct_label_value = direct_label.as<std::string_view>();
+            const auto *label_value1 = label_row1.as<std::string_view>();
+            check("resource column exposes its real readonly accessor through view",
+                  label_compile.valid && label_value != nullptr && direct_label.valid &&
+                      direct_label_value != nullptr &&
+                      *label_value == *direct_label_value && !label_value->empty() &&
+                      label_value1 != nullptr && *label_value1 != *label_value &&
+                      label_fn.pointer == label_compile.pointer &&
+                      label_slot.pointer == label_compile.pointer);
+            check("resource numeric key forms resolve to the same current value",
+                  value_compile.valid &&
+                      value_compile.as<float>() ==
+                          resource_column::impl::read_value(0).as<float>() &&
+                      value_compile.as<float>() != nullptr &&
+                      value_slot.as<float>() != nullptr &&
+                      *value_slot.as<float>() == *value_compile.as<float>());
+
+            const auto unknown_compile = view_a[0].access<"does_not_exist">(0);
+            const auto unknown_slot = view_a[0].access(0, key::slot(99));
+            const auto unknown_fn =
+                view_a[0].access(0, key::function(&resource_column::impl::read_label));
+            const auto empty_fn = view_a[0].access(0, key::function(nullptr));
+            check("unknown keys, empty accessor and mismatched handles are invalid",
+                  !unknown_compile.valid && !unknown_slot.valid && !unknown_fn.valid &&
+                      !empty_fn.valid &&
+                      !view_a.access(0, view_b[0], key::named("name")).valid &&
+                      !view_b.access(0, view_a[0], key::named("name")).valid);
+            check("static impl data is shared while view identity still differs",
+                  view_a[0].access<"name">(0).pointer ==
+                          view_b[0].access<"name">(0).pointer &&
+                      view_a.table_identity() != view_b.table_identity());
+
+            // 可见性 / 顺序 / 快照：必须重新取得 view，旧 view 不自动跟随。
+            auto hidden_table = make_table2();
+            hidden_table.columns.columns[0].visible = false;
+            const auto hidden_view = hidden_table.invoke<"view">();
+            check("hidden columns leave range and visible index space",
+                  hidden_view.size() == 1 && hidden_view[0].physical_column() == 1 &&
+                      hidden_view[0].visible_position() == 0 && !hidden_view[1].valid() &&
+                      hidden_view[0].access<"label">(0).valid &&
+                      hidden_view.access(0, 0, key::named("label")).valid &&
+                      !hidden_view.access(0, 1, key::named("label")).valid);
+            check("a hidden physical id is not silently used as a visible index",
+                  !hidden_view.access(0, 0, key::named("name")).valid &&
+                      hidden_view[0].physical_column() != 0);
+
+            auto reordered_table = make_table2();
+            std::swap(reordered_table.columns.columns[0],
+                      reordered_table.columns.columns[1]);
+            const auto reordered_before = reordered_table.invoke<"view">();
+            reordered_table.columns.columns[0].visible = false;
+            const auto reordered_after = reordered_table.invoke<"view">();
+            check("reacquired view follows table column order",
+                  reordered_before.size() == 2 &&
+                      reordered_before[0].physical_column() == 1 &&
+                      reordered_before[1].physical_column() == 0 &&
+                      reordered_before[0].visible_position() == 0 &&
+                      reordered_before[1].visible_position() == 1);
+            check("view snapshots wait for reacquisition after config changes",
+                  reordered_before.size() == 2 &&
+                      reordered_before[1].physical_column() == 0 &&
+                      reordered_after.size() == 1 &&
+                      reordered_after[0].physical_column() == 0 &&
+                      reordered_after[0].visible_position() == 0);
+            check("stale column handles from a previous config are rejected",
+                  !reordered_after.access(0, reordered_before[0], key::named("name"))
+                          .valid &&
+                      reordered_after.access(0, reordered_after[0], key::named("name"))
+                          .valid);
+
+            // 每列不同 row 数：table_view 不共享 row 轴，也不以 MaxColumns 定长行。
+            int identity_token = 0;
+            using probe_types = std::tuple<view_probe_column_a, view_probe_column_b>;
+            const auto probe_columns = make_table_columns<2>(probe_types{});
+            const auto probe_view =
+                make_table_view<2>(&identity_token, probe_columns, probe_columns.view);
+            static_assert(
+                table_access::table_view_like<std::remove_cvref_t<decltype(probe_view)>>);
+            check("columns may have different row counts without a shared row axis",
+                  probe_view.size() == 2 && probe_view[0].row_count() == 2 &&
+                      probe_view[1].row_count() == 3 && probe_view[0][1].valid() &&
+                      !probe_view[0][2].valid() && probe_view[1][2].valid() &&
+                      !probe_view[1][3].valid() &&
+                      probe_view[0].access<"value">(0).as<float>() != nullptr &&
+                      *probe_view[0].access<"value">(0).as<float>() == 11.0F);
+
+            const auto generic_probe =
+                table_access::generic_visit_and_access(probe_view, key::slot(0));
+            const auto generic_production =
+                table_access::generic_visit_and_access(view_a, key::slot(0));
+            check("generic concept-only traversal accesses visible columns",
+                  generic_probe.visible == 2 && generic_probe.column_accesses == 2 &&
+                      generic_probe.table_accesses == 1 &&
+                      generic_production.visible == 2 &&
+                      generic_production.column_accesses == 2 &&
+                      generic_production.table_accesses == 1);
+
+            using production_types =
+                std::tuple<process_column::impl, resource_column::impl>;
+            const auto production_columns = make_table_columns<2>(production_types{});
+            check("column access descriptors are registered on column handles",
+                  production_columns.handles[0].access ==
+                          &process_column::impl::access_descriptor &&
+                      production_columns.handles[1].access ==
+                          &resource_column::impl::access_descriptor);
+
+            const auto layout_after =
+                layout_table_columns(rect_ui{0.0F, 0.0F, 1000.0F, 600.0F},
+                                     table_a.columns, table_meta::layout);
+            const column_box *process_box = find_column_box(layout_after, 0);
+            check("view acquisition leaves layout inputs and fixed 448 widths intact",
+                  layout_after.count == 2 && process_box != nullptr &&
+                      process_box->rect.w == 448.0F);
+
+            std::println("[table2 view] {} failed", fails);
+            return fails;
+        }
+    } // namespace table2
+
     auto makeTableRenderObject2()
     {
         return render::asRenderObject(make_table2());
@@ -18910,7 +20056,7 @@ namespace table_ui
 
     // 两个 table 的屏幕占比：左 14/25 + 右 11/25。
     // 版面是宿主/输入的一部分；table 框架只拿 owner 的 size，不关心自己占多少。
-    inline ui_new::ScreenWidget make_screen()
+    constexpr ui_new::ScreenWidget make_screen()
     {
         auto row = ui_new::Row("tables");
         row.mainAxisSize(ui_new::MainAxisSize::max);
@@ -18940,7 +20086,7 @@ namespace table_ui
     //   也不通过 measure/build/plan 或 layer 与 column 发生额外关系。
     //   单 column 如何渲染、列内布局、layer/plan 不在这个实验里。
     // ═══════════════════════════════════════════════════════════════════════
-    inline int table2_dataflow_experiment()
+    constexpr int table2_dataflow_experiment()
     {
         int fails = 0;
         const auto check = [&](std::string_view what, bool ok) {
@@ -19378,6 +20524,7 @@ try
         int failed = table_ui::selftest();
         failed += table_ui::table2_dataflow_experiment();
         failed += table_ui::table2::selftest();
+        failed += table_ui::table2::view_selftest();
         failed += shader_instance::selftest();
         return failed;
     }
